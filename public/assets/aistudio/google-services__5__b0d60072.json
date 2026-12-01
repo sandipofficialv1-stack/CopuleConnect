@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "187784441834",
+    "project_id": "gen-lang-client-0689956100",
+    "storage_bucket": "gen-lang-client-0689956100.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:187784441834:android:2c2efebb237f2f23c30c93",
+        "android_client_info": {
+          "package_name": "com.sandip.copuleconnect"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "187784441834-3elooqtj4fs5s4c6f5c87l5lpnjh5scu.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.sandip.copuleconnect",
+            "certificate_hash": "409f78a7e0398ef746be722ebf8b547f6756a501"
+          }
+        },
+        {
+          "client_id": "187784441834-iglhi0r2adfbmp862e5qm9ha7ej44190.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBp8xMZIsVALrVmDm9QOnBRQ3-XlTZC11Y"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "187784441834-iglhi0r2adfbmp862e5qm9ha7ej44190.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

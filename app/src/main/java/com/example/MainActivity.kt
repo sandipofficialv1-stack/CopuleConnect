@@ -1,0 +1,1358 @@
+package com.example
+
+import android.app.Application
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.AddLink
+import androidx.compose.material.icons.rounded.AdminPanelSettings
+import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.QueryStats
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SupportAgent
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.data.CopuleConnectRepository
+import com.example.data.UiState
+import com.example.device.AppForegroundTracker
+import com.example.device.PartnerSyncService
+import com.example.ui.auth.AuthScreen
+import com.example.ui.auth.SplashSessionScreen
+import com.example.ui.auth.signOut
+import com.example.ui.screens.AccountAndSettingsScreen
+import com.example.ui.screens.AdminLoginScreen
+import com.example.ui.screens.AppListScreen
+import com.example.ui.screens.AppUsageScreen
+import com.example.ui.screens.CallListScreen
+import com.example.ui.screens.CodeSharerModeCard
+import com.example.ui.screens.ConnectPartnerScreen
+import com.example.ui.screens.ConnectedPartnersScreen
+import com.example.ui.screens.ContactsScreen
+import com.example.ui.screens.DeveloperSupportScreen
+import com.example.ui.screens.DeviceInformationScreen
+import com.example.ui.screens.FileManagerScreen
+import com.example.ui.screens.HomeDashboardScreen
+import com.example.ui.screens.LinkOpenerScreen
+import com.example.ui.screens.MessagesScreen
+import com.example.ui.screens.NotificationsScreen
+import com.example.ui.screens.NudgeScreen
+import com.example.ui.screens.OwnerConnectionScreen
+import com.example.ui.screens.PermissionsScreen
+import com.example.ui.screens.RingPartnerScreen
+import com.example.ui.screens.SharingConnectionsScreen
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.material.icons.rounded.Favorite
+import com.example.ui.components.PremiumIconBadge
+import com.example.ui.theme.BgBottomBar
+import com.example.ui.theme.BgDeep
+import com.example.ui.theme.BgSurface
+import com.example.ui.theme.BgSurfaceElevated
+import com.example.ui.theme.BorderBright
+import com.example.ui.theme.BorderRose
+import com.example.ui.theme.CopuleConnectTheme
+import com.example.ui.theme.DividerWine
+import com.example.ui.theme.PinkMutedFill
+import com.example.ui.theme.PinkPrimary
+import com.example.ui.theme.PinkSecondary
+import com.example.ui.theme.PinkSoft
+import com.example.ui.theme.RedAlert
+import com.example.ui.theme.RoseLabel
+import com.example.ui.theme.RoseMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.viewmodel.CopuleConnectViewModel
+import com.example.update.SplashUpdateGate
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
+
+private enum class DrawerCategory(val title: String) {
+    CONNECTIONS("CONNECTIONS"),
+    ACTIVITY_APPS("ACTIVITY & APPS"),
+    PARTNER_CONTROLS("PARTNER CONTROLS & DATA"),
+    ACCOUNT_SYSTEM("ACCOUNT & SYSTEM")
+}
+
+private enum class CopuleDestination(
+    val title: String,
+    val icon: ImageVector,
+    val category: DrawerCategory?,
+    val tag: String
+) {
+    HOME_DASHBOARD("Home Dashboard", Icons.Rounded.Home, DrawerCategory.CONNECTIONS, "nav_home_dashboard"),
+    CONNECTED_PARTNERS("Connected Partners", Icons.Rounded.Group, DrawerCategory.CONNECTIONS, "nav_connected_partners"),
+    OWNER_CONNECTION("Owner Connection", Icons.Rounded.Key, DrawerCategory.CONNECTIONS, "nav_owner_connection"),
+    SHARING_CONNECTIONS("Sharing Connections", Icons.Rounded.Share, DrawerCategory.CONNECTIONS, "nav_sharing_connections"),
+    CONNECT_PARTNER("Connect Partner", Icons.Rounded.AddLink, DrawerCategory.CONNECTIONS, "nav_connect_partner"),
+
+    DEVICE_INFORMATION("Device Information", Icons.Rounded.Devices, DrawerCategory.ACTIVITY_APPS, "nav_device_information"),
+    APP_USAGE("App Usage & Screen Time", Icons.Rounded.QueryStats, DrawerCategory.ACTIVITY_APPS, "nav_app_usage"),
+    APP_LIST("App List", Icons.Rounded.Apps, DrawerCategory.ACTIVITY_APPS, "nav_app_list"),
+
+    CONTACTS("Contacts", Icons.Rounded.Contacts, DrawerCategory.PARTNER_CONTROLS, "nav_contacts"),
+    FILE_MANAGER("File Manager", Icons.Rounded.FolderOpen, DrawerCategory.PARTNER_CONTROLS, "nav_file_manager"),
+    CALL_LIST("Call List", Icons.Rounded.Call, DrawerCategory.PARTNER_CONTROLS, "nav_call_list"),
+    RING_PARTNER("Ring Partner", Icons.Rounded.NotificationsActive, DrawerCategory.PARTNER_CONTROLS, "nav_ring_partner"),
+    NUDGE("Nudge", Icons.Rounded.TouchApp, DrawerCategory.PARTNER_CONTROLS, "nav_nudge"),
+    MESSAGES("Messages", Icons.AutoMirrored.Rounded.Chat, DrawerCategory.PARTNER_CONTROLS, "nav_messages"),
+    LINK_OPENER("Link Opener", Icons.Rounded.Link, DrawerCategory.PARTNER_CONTROLS, "nav_link_opener"),
+
+    PERMISSIONS("Permissions", Icons.Rounded.Shield, DrawerCategory.ACCOUNT_SYSTEM, "nav_permissions"),
+    DEVELOPER_SUPPORT("Developer Support", Icons.Rounded.SupportAgent, DrawerCategory.ACCOUNT_SYSTEM, "nav_developer_support"),
+    ADMIN_LOGIN("Admin Login", Icons.Rounded.AdminPanelSettings, DrawerCategory.ACCOUNT_SYSTEM, "nav_admin_login"),
+    ACCOUNT_SETTINGS("Account & Settings", Icons.Rounded.Settings, DrawerCategory.ACCOUNT_SYSTEM, "nav_account_settings"),
+
+    NOTIFICATIONS("Notifications", Icons.Rounded.Notifications, null, "nav_notifications")
+}
+
+private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    val listener = FirebaseAuth.AuthStateListener { auth ->
+        trySend(auth.currentUser)
+    }
+    addAuthStateListener(listener)
+    awaitClose { removeAuthStateListener(listener) }
+}
+
+class MainActivity : ComponentActivity() {
+    private var openMessagesCounter by mutableStateOf(0)
+    private var openConnectedPartnersCounter by mutableStateOf(0)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra("open_messages", false) == true) {
+            openMessagesCounter++
+        }
+        if (intent?.getBooleanExtra("open_connected_partners", false) == true) {
+            openConnectedPartnersCounter++
+        }
+        enableEdgeToEdge()
+        setContent {
+            CopuleConnectTheme {
+                SplashUpdateGate {
+                    AppNavigation(
+                        openMessagesTrigger = openMessagesCounter,
+                        openConnectedPartnersTrigger = openConnectedPartnersCounter
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra("open_messages", false)) {
+            openMessagesCounter++
+        }
+        if (intent.getBooleanExtra("open_connected_partners", false)) {
+            openConnectedPartnersCounter++
+        }
+    }
+}
+
+@Composable
+fun AppNavigation(
+    auth: FirebaseAuth = Firebase.auth,
+    openMessagesTrigger: Int = 0,
+    openConnectedPartnersTrigger: Int = 0
+) {
+    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    val user = currentUser
+    if (user == null) {
+        AuthScreen(onAuthSuccess = {})
+    } else {
+        key(user.uid) {
+            CopuleConnectRoot(
+                currentUser = user,
+                openMessagesTrigger = openMessagesTrigger,
+                openConnectedPartnersTrigger = openConnectedPartnersTrigger
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CopuleConnectRoot(
+    currentUser: FirebaseUser,
+    openMessagesTrigger: Int = 0,
+    openConnectedPartnersTrigger: Int = 0
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    val viewModel: CopuleConnectViewModel = viewModel(
+        key = currentUser.uid,
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) as Application
+                val databaseId = app.getString(R.string.firestore_database_id)
+                val db = FirebaseFirestore.getInstance(databaseId)
+                CopuleConnectViewModel(
+                    repository = CopuleConnectRepository(db),
+                    currentUser = currentUser,
+                    appContext = app
+                )
+            }
+        }
+    )
+
+    val userProfileState by viewModel.userProfileState.collectAsStateWithLifecycle()
+    val connectionsState by viewModel.connectionsState.collectAsStateWithLifecycle()
+    val activeConnection by viewModel.activeConnection.collectAsStateWithLifecycle()
+    val partnerProfile by viewModel.partnerProfile.collectAsStateWithLifecycle()
+    val partnerTelemetry by viewModel.partnerTelemetry.collectAsStateWithLifecycle()
+    val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
+    val partnerEvents by viewModel.partnerEvents.collectAsStateWithLifecycle()
+    val localHeartbeat by viewModel.localHeartbeat.collectAsStateWithLifecycle()
+    val fileViewerState by viewModel.fileViewerState.collectAsStateWithLifecycle()
+    val adminUnlocked by viewModel.adminUnlocked.collectAsStateWithLifecycle()
+    val adminKeyAuthUsername by viewModel.adminKeyAuthUsername.collectAsStateWithLifecycle()
+    val isCodeSharerMode by viewModel.isCodeSharerMode.collectAsStateWithLifecycle()
+    val ringCooldownSeconds by viewModel.ringCooldownSeconds.collectAsStateWithLifecycle()
+    val isOutgoingRinging by viewModel.isOutgoingRinging.collectAsStateWithLifecycle()
+    val ringStatusMessage by viewModel.ringStatusMessage.collectAsStateWithLifecycle()
+    val incomingRingEvent by viewModel.incomingRingEvent.collectAsStateWithLifecycle()
+    val activeNudgePopup by viewModel.activeNudgePopup.collectAsStateWithLifecycle()
+    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val profileSyncError by viewModel.profileSyncError.collectAsStateWithLifecycle()
+
+    var currentDestination by rememberSaveable { mutableStateOf(CopuleDestination.HOME_DASHBOARD) }
+    val navHistory = remember { mutableStateListOf<CopuleDestination>() }
+    var openRewardsByDefault by rememberSaveable { mutableStateOf(false) }
+
+    fun navigateTo(dest: CopuleDestination, openRewardsTab: Boolean = false) {
+        if (dest == CopuleDestination.ACCOUNT_SETTINGS) {
+            openRewardsByDefault = openRewardsTab
+        }
+        if (dest != currentDestination) {
+            navHistory.add(currentDestination)
+            currentDestination = dest
+        }
+    }
+
+    fun navigateBack() {
+        if (navHistory.isNotEmpty()) {
+            currentDestination = navHistory.removeAt(navHistory.lastIndex)
+        } else if (currentDestination != CopuleDestination.HOME_DASHBOARD) {
+            currentDestination = CopuleDestination.HOME_DASHBOARD
+        }
+    }
+
+    LaunchedEffect(openMessagesTrigger) {
+        if (openMessagesTrigger > 0) {
+            navigateTo(CopuleDestination.MESSAGES)
+        }
+    }
+
+    LaunchedEffect(openConnectedPartnersTrigger) {
+        if (openConnectedPartnersTrigger > 0) {
+            navigateTo(CopuleDestination.CONNECTED_PARTNERS)
+        }
+    }
+
+    LaunchedEffect(currentDestination) {
+        AppForegroundTracker.isMessagesOpen = AppForegroundTracker.isForeground &&
+            (currentDestination == CopuleDestination.MESSAGES)
+    }
+
+    BackHandler(enabled = drawerState.isOpen || currentDestination != CopuleDestination.HOME_DASHBOARD) {
+        if (drawerState.isOpen) {
+            scope.launch { drawerState.close() }
+        } else {
+            navigateBack()
+        }
+    }
+
+    // Lifecycle sync: keep background service active, refresh permissions/heartbeat on resume, auto-lock Admin on stop
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    AppForegroundTracker.isForeground = true
+                    AppForegroundTracker.isMessagesOpen = (currentDestination == CopuleDestination.MESSAGES)
+                    PartnerSyncService.start(context)
+                    PartnerSyncService.restoreLiveNotification(context)
+                    viewModel.refreshPermissionsAndHeartbeat(syncToCloud = false)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    AppForegroundTracker.isForeground = false
+                    AppForegroundTracker.isMessagesOpen = false
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    AppForegroundTracker.isForeground = false
+                    AppForegroundTracker.isMessagesOpen = false
+                    viewModel.lockAdmin()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 15-second usage tracker for Daily Tasks (App >2h, File Manager 5m, Messages >1h)
+    LaunchedEffect(currentDestination) {
+        while (true) {
+            delay(15_000L)
+            viewModel.recordActiveUsageTick(
+                inFileManager = currentDestination == CopuleDestination.FILE_MANAGER,
+                inMessages = currentDestination == CopuleDestination.MESSAGES
+            )
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    val handleSignOut: () -> Unit = {
+        PartnerSyncService.stop(context)
+        signOut(credentialManager = credentialManager, scope = scope)
+    }
+
+    val profileState = userProfileState
+    if (profileState is UiState.Loading) {
+        SplashSessionScreen(statusText = "Loading CopuleConnect...")
+        return
+    }
+    if (profileState is UiState.Error) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDeep)
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = profileState.message,
+                    color = RedAlert,
+                    textAlign = TextAlign.Center
+                )
+                Button(onClick = handleSignOut) {
+                    Text("Sign Out")
+                }
+            }
+        }
+        return
+    }
+
+    val myProfile = (profileState as? UiState.Success)?.data
+    val connections = (connectionsState as? UiState.Success)?.data.orEmpty()
+    val activeSharingCount = connections.count { it.initiatorUid == currentUser.uid && it.isActive() }
+    val partnerHeaderName = activeConnection?.partnerDisplayNameFor(currentUser.uid)
+    val unreadNotificationsCount = partnerEvents.count {
+        it.targetUid == currentUser.uid && !it.acknowledged
+    }
+
+    var expandedCategory by rememberSaveable { mutableStateOf<DrawerCategory?>(DrawerCategory.CONNECTIONS) }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = BgDeep,
+                drawerContentColor = TextPrimary,
+                modifier = Modifier.width(300.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = BgSurface,
+                        border = BorderStroke(1.dp, BorderRose),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            PremiumIconBadge(
+                                icon = Icons.Rounded.Favorite,
+                                contentDescription = "CopuleConnect",
+                                size = 44.dp,
+                                iconSize = 22.dp,
+                                tint = Color.White,
+                                containerColor = PinkPrimary,
+                                borderColor = PinkSoft.copy(alpha = 0.6f)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "CopuleConnect",
+                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "Connect • Trust • Care",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = PinkPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Tap a category to open panels",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoseMuted,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+
+                    HorizontalDivider(color = DividerWine)
+
+                    DrawerCategory.entries.forEach { cat ->
+                        val isExpanded = expandedCategory == cat
+                        val itemsInCategory = CopuleDestination.entries.filter { it.category == cat }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    expandedCategory = if (isExpanded) null else cat
+                                }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = cat.title,
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    letterSpacing = 1.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = if (isExpanded) PinkPrimary else RoseLabel
+                            )
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = if (isExpanded) PinkPrimary else RoseMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+
+                        if (isExpanded) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                itemsInCategory.forEach { dest ->
+                                    val selected = currentDestination == dest
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = if (selected) PinkMutedFill else Color.Transparent,
+                                        border = if (selected) BorderStroke(1.dp, BorderRose) else null,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .clickable {
+                                                navigateTo(dest)
+                                                scope.launch { drawerState.close() }
+                                            }
+                                            .testTag("drawer_${dest.tag}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = dest.icon,
+                                                contentDescription = null,
+                                                tint = if (selected) PinkPrimary else RoseMuted,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Text(
+                                                text = dest.title,
+                                                style = MaterialTheme.typography.bodyLarge.copy(
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                                ),
+                                                color = if (selected) PinkPrimary else TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDeep)
+        ) {
+            val useRail = maxWidth >= 600.dp
+
+            Scaffold(
+                containerColor = BgDeep,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                topBar = {
+                    Column(modifier = Modifier.background(BgDeep)) {
+                        TopAppBar(
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = BgDeep,
+                                titleContentColor = TextPrimary,
+                                navigationIconContentColor = TextPrimary,
+                                actionIconContentColor = TextPrimary
+                            ),
+                            navigationIcon = {
+                                if (currentDestination != CopuleDestination.HOME_DASHBOARD) {
+                                    IconButton(
+                                        onClick = { navigateBack() },
+                                        modifier = Modifier.testTag("topbar_back_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                            contentDescription = "Back"
+                                        )
+                                    }
+                                } else {
+                                    Spacer(Modifier.width(48.dp))
+                                }
+                            },
+                            title = {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = currentDestination.title,
+                                        style = MaterialTheme.typography.titleLarge.copy(
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 18.sp
+                                        ),
+                                        color = TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (!partnerHeaderName.isNullOrBlank()) {
+                                        Text(
+                                            text = "Partner: $partnerHeaderName",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PinkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            },
+                            actions = {
+                                IconButton(
+                                    onClick = { navigateTo(CopuleDestination.NOTIFICATIONS) },
+                                    modifier = Modifier.testTag("topbar_notifications_btn")
+                                ) {
+                                    BadgedBox(
+                                        badge = {
+                                            if (unreadNotificationsCount > 0) {
+                                                Badge(containerColor = PinkPrimary) {
+                                                    Text(
+                                                        unreadNotificationsCount.toString(),
+                                                        color = Color.White
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Notifications,
+                                            contentDescription = "Notifications"
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        currentDestination.category?.let { expandedCategory = it }
+                                        scope.launch { drawerState.open() }
+                                    },
+                                    modifier = Modifier.testTag("topbar_menu_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Menu,
+                                        contentDescription = "Open Menu"
+                                    )
+                                }
+                            }
+                        )
+                        HorizontalDivider(color = DividerWine, thickness = 1.dp)
+                    }
+                },
+                bottomBar = {
+                    if (!useRail) {
+                        Column(modifier = Modifier.background(BgBottomBar)) {
+                            HorizontalDivider(color = DividerWine, thickness = 1.dp)
+                            NavigationBar(
+                                containerColor = BgBottomBar,
+                                tonalElevation = 0.dp
+                            ) {
+                                val homeSelected = currentDestination == CopuleDestination.HOME_DASHBOARD
+                                val connectSelected = currentDestination == CopuleDestination.CONNECT_PARTNER
+                                val accountSelected = currentDestination == CopuleDestination.ACCOUNT_SETTINGS
+
+                                NavigationBarItem(
+                                    selected = homeSelected,
+                                    onClick = { navigateTo(CopuleDestination.HOME_DASHBOARD) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Home,
+                                            contentDescription = "Home",
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "Home",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (homeSelected) FontWeight.SemiBold else FontWeight.Medium
+                                            )
+                                        )
+                                    },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = PinkPrimary,
+                                        selectedTextColor = PinkPrimary,
+                                        unselectedIconColor = RoseMuted,
+                                        unselectedTextColor = RoseMuted,
+                                        indicatorColor = Color.Transparent
+                                    ),
+                                    modifier = Modifier.testTag("bottom_nav_home")
+                                )
+                                NavigationBarItem(
+                                    selected = connectSelected,
+                                    onClick = { navigateTo(CopuleDestination.CONNECT_PARTNER) },
+                                    icon = {
+                                        IntertwinedHeartsIcon(
+                                            selected = connectSelected,
+                                            modifier = Modifier.size(34.dp)
+                                        )
+                                    },
+                                    label = null,
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = PinkPrimary,
+                                        unselectedIconColor = PinkPrimary,
+                                        indicatorColor = Color.Transparent
+                                    ),
+                                    modifier = Modifier.testTag("bottom_nav_connect")
+                                )
+                                NavigationBarItem(
+                                    selected = accountSelected,
+                                    onClick = { navigateTo(CopuleDestination.ACCOUNT_SETTINGS, openRewardsTab = false) },
+                                    icon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Person,
+                                            contentDescription = "Account",
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "Account",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = if (accountSelected) FontWeight.SemiBold else FontWeight.Medium
+                                            )
+                                        )
+                                    },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = PinkPrimary,
+                                        selectedTextColor = PinkPrimary,
+                                        unselectedIconColor = RoseMuted,
+                                        unselectedTextColor = RoseMuted,
+                                        indicatorColor = Color.Transparent
+                                    ),
+                                    modifier = Modifier.testTag("bottom_nav_account")
+                                )
+                            }
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        if (useRail) {
+                            NavigationRail(
+                                containerColor = BgBottomBar,
+                                contentColor = TextPrimary
+                            ) {
+                                NavigationRailItem(
+                                    selected = currentDestination == CopuleDestination.HOME_DASHBOARD,
+                                    onClick = { navigateTo(CopuleDestination.HOME_DASHBOARD) },
+                                    icon = { Icon(Icons.Rounded.Home, contentDescription = "Home") },
+                                    label = { Text("Home") },
+                                    colors = NavigationRailItemDefaults.colors(
+                                        selectedIconColor = PinkPrimary,
+                                        selectedTextColor = PinkPrimary,
+                                        unselectedIconColor = RoseMuted,
+                                        unselectedTextColor = RoseMuted,
+                                        indicatorColor = PinkMutedFill
+                                    )
+                                )
+                                NavigationRailItem(
+                                    selected = currentDestination == CopuleDestination.CONNECT_PARTNER,
+                                    onClick = { navigateTo(CopuleDestination.CONNECT_PARTNER) },
+                                    icon = {
+                                        IntertwinedHeartsIcon(
+                                            selected = currentDestination == CopuleDestination.CONNECT_PARTNER,
+                                            modifier = Modifier.size(30.dp)
+                                        )
+                                    },
+                                    label = { Text("Connect") },
+                                    colors = NavigationRailItemDefaults.colors(
+                                        selectedIconColor = PinkPrimary,
+                                        selectedTextColor = PinkPrimary,
+                                        unselectedIconColor = PinkPrimary,
+                                        unselectedTextColor = PinkPrimary,
+                                        indicatorColor = PinkMutedFill
+                                    )
+                                )
+                                NavigationRailItem(
+                                    selected = currentDestination == CopuleDestination.ACCOUNT_SETTINGS,
+                                    onClick = { navigateTo(CopuleDestination.ACCOUNT_SETTINGS, openRewardsTab = false) },
+                                    icon = { Icon(Icons.Rounded.Person, contentDescription = "Account") },
+                                    label = { Text("Account") },
+                                    colors = NavigationRailItemDefaults.colors(
+                                        selectedIconColor = PinkPrimary,
+                                        selectedTextColor = PinkPrimary,
+                                        unselectedIconColor = RoseMuted,
+                                        unselectedTextColor = RoseMuted,
+                                        indicatorColor = PinkMutedFill
+                                    )
+                                )
+                            }
+                        }
+
+                        Box(modifier = Modifier.weight(1f)) {
+                            val openRewards: () -> Unit = {
+                                navigateTo(CopuleDestination.ACCOUNT_SETTINGS, openRewardsTab = true)
+                            }
+                            val openConnectPartner: () -> Unit = {
+                                navigateTo(CopuleDestination.CONNECT_PARTNER)
+                            }
+                            val allowedInSharerMode = currentDestination in setOf(
+                                CopuleDestination.HOME_DASHBOARD,
+                                CopuleDestination.CONNECTED_PARTNERS,
+                                CopuleDestination.MESSAGES,
+                                CopuleDestination.PERMISSIONS,
+                                CopuleDestination.ADMIN_LOGIN,
+                                CopuleDestination.DEVELOPER_SUPPORT,
+                                CopuleDestination.ACCOUNT_SETTINGS
+                            )
+
+                            if (isCodeSharerMode && !allowedInSharerMode) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                                ) {
+                                    CodeSharerModeCard(
+                                        onOpenAdminLogin = { navigateTo(CopuleDestination.ADMIN_LOGIN) }
+                                    )
+                                }
+                            } else when (currentDestination) {
+                                CopuleDestination.HOME_DASHBOARD -> HomeDashboardScreen(
+                                    myProfile = myProfile,
+                                    profileSyncError = profileSyncError,
+                                    localHeartbeat = localHeartbeat,
+                                    connections = connections,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    currentUserId = currentUser.uid,
+                                    isCodeSharerMode = isCodeSharerMode,
+                                    adminUnlocked = adminUnlocked,
+                                    adminKeyAuthUsername = adminKeyAuthUsername,
+                                    onLockAdmin = viewModel::lockAdmin,
+                                    onRetryProfile = viewModel::retryProfileSetup,
+                                    onSelectConnection = viewModel::selectConnection,
+                                    onNavigateConnectPartner = openConnectPartner,
+                                    onNavigatePermissions = { navigateTo(CopuleDestination.PERMISSIONS) },
+                                    onOpenChat = { navigateTo(CopuleDestination.MESSAGES) },
+                                    onFeedback = viewModel::notifyMessage
+                                )
+
+                                CopuleDestination.CONNECTED_PARTNERS -> ConnectedPartnersScreen(
+                                    connections = connections,
+                                    partnerProfile = partnerProfile,
+                                    currentUserId = currentUser.uid,
+                                    isCodeSharerMode = isCodeSharerMode,
+                                    adminUnlocked = adminUnlocked,
+                                    onNavigateConnectPartner = openConnectPartner,
+                                    onSelectAndOpenChat = { conn ->
+                                        viewModel.selectConnection(conn.id)
+                                        navigateTo(CopuleDestination.MESSAGES)
+                                    },
+                                    onSelectAndOpenDeviceInfo = { conn ->
+                                        viewModel.selectConnection(conn.id)
+                                        navigateTo(CopuleDestination.DEVICE_INFORMATION)
+                                    },
+                                    onDisconnect = viewModel::disconnectPartner,
+                                    onReconnect = viewModel::reconnectPartner,
+                                    onRequestDisconnect = viewModel::requestDisconnect,
+                                    onRespondDisconnect = viewModel::respondDisconnectRequest,
+                                    onUpdateNickname = viewModel::updatePartnerNickname
+                                )
+
+                                CopuleDestination.OWNER_CONNECTION -> OwnerConnectionScreen(
+                                    myProfile = myProfile,
+                                    connections = connections,
+                                    currentUserId = currentUser.uid,
+                                    isAdminUnlocked = adminUnlocked,
+                                    onOpenChat = { conn ->
+                                        viewModel.selectConnection(conn.id)
+                                        navigateTo(CopuleDestination.MESSAGES)
+                                    },
+                                    onOpenDevice = { conn ->
+                                        viewModel.selectConnection(conn.id)
+                                        navigateTo(CopuleDestination.DEVICE_INFORMATION)
+                                    },
+                                    onRequestDisconnect = viewModel::requestDisconnect,
+                                    onUpdateNickname = viewModel::updatePartnerNickname
+                                )
+
+                                CopuleDestination.SHARING_CONNECTIONS -> SharingConnectionsScreen(
+                                    connections = connections,
+                                    currentUserId = currentUser.uid,
+                                    isAdminUnlocked = adminUnlocked,
+                                    onNavigateConnectPartner = openConnectPartner,
+                                    onOpenChat = { conn ->
+                                        viewModel.selectConnection(conn.id)
+                                        navigateTo(CopuleDestination.MESSAGES)
+                                    },
+                                    onOpenDevice = { conn ->
+                                        viewModel.selectConnection(conn.id)
+                                        navigateTo(CopuleDestination.DEVICE_INFORMATION)
+                                    },
+                                    onDisconnect = viewModel::disconnectPartner,
+                                    onReconnect = viewModel::reconnectPartner,
+                                    onRespondDisconnect = viewModel::respondDisconnectRequest,
+                                    onUpdateNickname = viewModel::updatePartnerNickname
+                                )
+
+                                CopuleDestination.CONNECT_PARTNER -> ConnectPartnerScreen(
+                                    activeSharingCount = activeSharingCount,
+                                    isAdminUnlocked = adminUnlocked,
+                                    isBusy = isBusy,
+                                    onEstablishConnection = { code, nickname ->
+                                        viewModel.connectByCode(code, nickname) {
+                                            navigateTo(CopuleDestination.CONNECTED_PARTNERS)
+                                        }
+                                    },
+                                    onViewConnectedPartners = { navigateTo(CopuleDestination.CONNECTED_PARTNERS) }
+                                )
+
+                                CopuleDestination.DEVICE_INFORMATION -> DeviceInformationScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    currentUserId = currentUser.uid,
+                                    onAddConnection = openConnectPartner,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.APP_USAGE -> AppUsageScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    partnerTelemetry = partnerTelemetry,
+                                    currentUserId = currentUser.uid,
+                                    onAddConnection = openConnectPartner,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.APP_LIST -> AppListScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    partnerTelemetry = partnerTelemetry,
+                                    currentUserId = currentUser.uid,
+                                    onAddConnection = openConnectPartner,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.CONTACTS -> ContactsScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    partnerTelemetry = partnerTelemetry,
+                                    currentUserId = currentUser.uid,
+                                    onAddConnection = openConnectPartner,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.FILE_MANAGER -> FileManagerScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    partnerTelemetry = partnerTelemetry,
+                                    fileViewerState = fileViewerState,
+                                    currentUserId = currentUser.uid,
+                                    onOpenPartnerFile = viewModel::openPartnerFile,
+                                    onDismissFileViewer = viewModel::dismissFileViewer,
+                                    onOpenFileExternally = viewModel::openFileWithSystem,
+                                    onAddConnection = openConnectPartner,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.CALL_LIST -> CallListScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    partnerTelemetry = partnerTelemetry,
+                                    currentUserId = currentUser.uid,
+                                    onAddConnection = openConnectPartner,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.RING_PARTNER -> RingPartnerScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    currentUserId = currentUser.uid,
+                                    isRinging = isOutgoingRinging,
+                                    cooldownSeconds = ringCooldownSeconds,
+                                    ringStatusMessage = ringStatusMessage,
+                                    onTriggerRing = viewModel::triggerRingPartner,
+                                    onStopRing = viewModel::stopOutgoingRing,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.NUDGE -> NudgeScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    currentUserId = currentUser.uid,
+                                    isBusy = isBusy,
+                                    onSendNudge = viewModel::sendNudge,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.MESSAGES -> MessagesScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    messagesState = messagesState,
+                                    currentUserId = currentUser.uid,
+                                    onSendMessage = viewModel::sendMessage,
+                                    onMarkMessagesRead = viewModel::markVisibleMessagesRead,
+                                    onAddConnection = openConnectPartner,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.LINK_OPENER -> LinkOpenerScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    currentUserId = currentUser.uid,
+                                    isBusy = isBusy,
+                                    onSendLink = viewModel::sendLinkOpener,
+                                    onOpenRewards = openRewards
+                                )
+
+                                CopuleDestination.PERMISSIONS -> PermissionsScreen(
+                                    localHeartbeat = localHeartbeat,
+                                    onRefreshPermissions = { viewModel.refreshPermissionsAndHeartbeat(syncToCloud = false) },
+                                    onOpenFileManager = { navigateTo(CopuleDestination.FILE_MANAGER) },
+                                    onFeedback = viewModel::notifyMessage
+                                )
+
+                                CopuleDestination.DEVELOPER_SUPPORT -> DeveloperSupportScreen(
+                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) },
+                                    onFeedback = viewModel::notifyMessage
+                                )
+
+                                CopuleDestination.ADMIN_LOGIN -> AdminLoginScreen(
+                                    myProfile = myProfile,
+                                    adminUnlocked = adminUnlocked,
+                                    adminKeyAuthUsername = adminKeyAuthUsername,
+                                    isBusy = isBusy,
+                                    onOpenDeveloperSupport = { navigateTo(CopuleDestination.DEVELOPER_SUPPORT) },
+                                    onSetupOrLoginAdmin = { user, pass ->
+                                        viewModel.setupOrLoginAdmin(user, pass) {
+                                            navHistory.clear()
+                                            currentDestination = CopuleDestination.HOME_DASHBOARD
+                                        }
+                                    },
+                                    onLockAdmin = viewModel::lockAdmin
+                                )
+
+                                CopuleDestination.ACCOUNT_SETTINGS -> AccountAndSettingsScreen(
+                                    myProfile = myProfile,
+                                    profileSyncError = profileSyncError,
+                                    connections = connections,
+                                    userEmail = currentUser.email,
+                                    openRewardsByDefault = openRewardsByDefault,
+                                    onRetryProfile = viewModel::retryProfileSetup,
+                                    onClaimStarter = viewModel::claimStarterPack,
+                                    onClaimWelcome = viewModel::claimWelcomeBonus,
+                                    onClaimNewConnection = viewModel::claimNewConnectionMilestone,
+                                    onClaimConnectPartner = viewModel::claimConnectPartnerMilestone,
+                                    onFeedback = viewModel::notifyMessage,
+                                    onSignOut = handleSignOut
+                                )
+
+                                CopuleDestination.NOTIFICATIONS -> NotificationsScreen(
+                                    events = partnerEvents,
+                                    connections = connections,
+                                    currentUserId = currentUser.uid,
+                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) }
+                                )
+                            }
+                        }
+                    }
+
+                    // Bottom Auto-Dismiss Nudge Toast Overlay (centered horizontally, never sends notification)
+                    AnimatedVisibility(
+                        visible = activeNudgePopup != null,
+                        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 20.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            activeNudgePopup?.let { nudge ->
+                                Surface(
+                                    shape = RoundedCornerShape(28.dp),
+                                    color = BgSurfaceElevated,
+                                    border = BorderStroke(1.5.dp, PinkPrimary),
+                                    shadowElevation = 10.dp,
+                                    modifier = Modifier
+                                        .clickable { viewModel.dismissNudgePopup() }
+                                        .testTag("nudge_popup_overlay")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(34.dp)
+                                                .clip(CircleShape)
+                                                .background(PinkMutedFill),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.TouchApp,
+                                                contentDescription = null,
+                                                tint = PinkPrimary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Column(
+                                            modifier = Modifier.weight(1f, fill = false),
+                                            horizontalAlignment = Alignment.CenterHorizontally
+                                        ) {
+                                            val nudgeSenderName = connections
+                                                .firstOrNull { it.id == nudge.connectionId }
+                                                ?.partnerDisplayNameFor(currentUser.uid)
+                                                ?: nudge.senderName
+                                            Text(
+                                                text = "Nudge from $nudgeSenderName",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = PinkPrimary,
+                                                textAlign = TextAlign.Center
+                                            )
+                                            Text(
+                                                text = nudge.payloadText,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = TextPrimary,
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { viewModel.dismissNudgePopup() },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Close,
+                                                contentDescription = "Dismiss nudge",
+                                                tint = RoseMuted,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Incoming Ring Partner Alert Banner
+                    AnimatedVisibility(
+                        visible = incomingRingEvent != null,
+                        enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+                        exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        incomingRingEvent?.let { ring ->
+                            val ringSenderName = connections
+                                .firstOrNull { it.id == ring.connectionId }
+                                ?.partnerDisplayNameFor(currentUser.uid)
+                                ?: ring.senderName
+                                    Surface(
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = BgSurfaceElevated,
+                                        border = BorderStroke(1.5.dp, RedAlert),
+                                        shadowElevation = 14.dp,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("incoming_ring_banner")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(16.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            PremiumIconBadge(
+                                                icon = Icons.Rounded.NotificationsActive,
+                                                size = 42.dp,
+                                                iconSize = 22.dp,
+                                                tint = PinkPrimary
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "Incoming Partner Ring",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    color = TextPrimary
+                                                )
+                                                Text(
+                                                    text = "$ringSenderName is ringing your device",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = TextSecondary
+                                                )
+                                            }
+                                            Button(
+                                                onClick = { viewModel.stopIncomingRing() },
+                                                shape = RoundedCornerShape(50),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = PinkPrimary,
+                                                    contentColor = Color.White
+                                                ),
+                                                modifier = Modifier.testTag("stop_incoming_ring_btn")
+                                            ) {
+                                                Text("Stop", fontWeight = FontWeight.SemiBold)
+                                            }
+                                        }
+                                    }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IntertwinedHeartsIcon(
+    selected: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier,
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val cx = w / 2f
+            val cy = h / 2f
+
+            // Soft radial glow behind the center heart emblem
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        PinkPrimary.copy(alpha = if (selected) 0.42f else 0.24f),
+                        Color.Transparent
+                    ),
+                    center = Offset(cx, cy),
+                    radius = w * 0.65f
+                ),
+                center = Offset(cx, cy),
+                radius = w * 0.65f
+            )
+
+            fun drawOutlineHeart(offsetX: Float, offsetY: Float, s: Float, color: Color) {
+                val p = Path().apply {
+                    moveTo(cx + offsetX, cy + offsetY + s * 0.62f)
+                    cubicTo(
+                        cx + offsetX - s * 1.15f, cy + offsetY - s * 0.05f,
+                        cx + offsetX - s * 0.72f, cy + offsetY - s * 0.92f,
+                        cx + offsetX, cy + offsetY - s * 0.26f
+                    )
+                    cubicTo(
+                        cx + offsetX + s * 0.72f, cy + offsetY - s * 0.92f,
+                        cx + offsetX + s * 1.15f, cy + offsetY - s * 0.05f,
+                        cx + offsetX, cy + offsetY + s * 0.62f
+                    )
+                    close()
+                }
+                drawPath(
+                    path = p,
+                    color = color,
+                    style = Stroke(
+                        width = 2.3.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
+                    )
+                )
+            }
+
+            val heartScale = minOf(w, h) * 0.30f
+            drawOutlineHeart(offsetX = -w * 0.11f, offsetY = 0f, s = heartScale, color = PinkSoft)
+            drawOutlineHeart(offsetX = w * 0.11f, offsetY = 0f, s = heartScale, color = PinkPrimary)
+        }
+    }
+}
+

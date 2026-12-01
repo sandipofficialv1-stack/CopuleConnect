@@ -1,0 +1,320 @@
+package com.example.data
+
+import com.google.firebase.Timestamp
+import com.google.firebase.firestore.DocumentId
+
+sealed interface UiState<out T> {
+    data object Loading : UiState<Nothing>
+    data class Success<T>(val data: T) : UiState<T>
+    data class Error(val message: String) : UiState<Nothing>
+}
+
+data class UserProfile(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val displayName: String = "",
+    val email: String? = null,
+    val signInMethod: String = "google.com",
+    val connectionCode: String = "",
+    val lovePoints: Int = 0,
+    val lovePointsExpiresAtMillis: Long = 0L,
+    val starterClaimed: Boolean = false,
+    val welcomeBonusClaimed: Boolean = false,
+    val newConnectionMilestoneClaimed: Boolean = false,
+    val connectPartnerMilestoneClaimed: Boolean = false,
+    val dailyResetDay: String = "",
+    val dailyFileManagerSeconds: Int = 0,
+    val dailyFileManagerClaimed: Boolean = false,
+    val dailyRingSessionsCount: Int = 0,
+    val dailyRingSessionsClaimed: Boolean = false,
+    val dailyAdminLoginsCount: Int = 0,
+    val dailyAdminLoginsClaimed: Boolean = false,
+    val dailyAppUseSeconds: Int = 0,
+    val dailyAppUseClaimed: Boolean = false,
+    val dailyMessageSeconds: Int = 0,
+    val dailyMessageClaimed: Boolean = false,
+    val adminUsername: String? = null,
+    val adminPasswordHash: String? = null,
+    val adminSalt: String? = null,
+    val deviceName: String = "",
+    val deviceModel: String = "",
+    val androidVersion: String = "",
+    val batteryPercent: Int = 100,
+    val batteryCharging: Boolean = false,
+    val screenOn: Boolean = true,
+    val networkStatus: String = "Connected",
+    val onlineStatus: String = "ONLINE",
+    val foregroundAppName: String = "CopuleConnect",
+    val totalScreenTimeMinutes: Int = 0,
+    val usedAppsCount: Int = 0,
+    val permissionsGrantedMap: Map<String, Boolean> = emptyMap(),
+    val lastActiveMillis: Long = 0L,
+    val lastSyncMillis: Long = 0L,
+    val lastScreenOnMillis: Long = 0L,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+) {
+    fun hasActiveLovePoints(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        return lovePoints > 0 && lovePointsExpiresAtMillis > nowMillis
+    }
+
+    fun remainingDaysAndHours(nowMillis: Long = System.currentTimeMillis()): String {
+        val diff = (lovePointsExpiresAtMillis - nowMillis).coerceAtLeast(0L)
+        if (lovePoints <= 0 || diff <= 0L) return "Expired (0 days)"
+        val totalHours = diff / 3_600_000L
+        val days = totalHours / 24L
+        val hours = totalHours % 24L
+        return "${days}d ${hours}h left"
+    }
+
+    fun isNetworkDisconnected(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        if (networkStatus != "Connected") return true
+        if (lastActiveMillis <= 0L) return false
+        val ageMs = (nowMillis - lastActiveMillis).coerceAtLeast(0L)
+        val staleThresholdMs = if (screenOn) 10_000L else 24_000L
+        return ageMs > staleThresholdMs
+    }
+}
+
+data class ConnectionCodeEntry(
+    @DocumentId val id: String = "",
+    val code: String = "",
+    val ownerUid: String = "",
+    val ownerName: String = "",
+    val ownerDeviceName: String = "",
+    val activeOwnerCount: Int = 0,
+    val activeOwnerInitiatorUid: String? = null,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+)
+
+data class PartnerConnection(
+    @DocumentId val id: String = "",
+    val initiatorUid: String = "",
+    val initiatorName: String = "",
+    val ownerUid: String = "",
+    val ownerName: String = "",
+    val partnerNickname: String = "",
+    val ownerPartnerNickname: String = "",
+    val ownerCode: String = "",
+    val memberUids: List<String> = emptyList(),
+    val status: String = "ACTIVE",
+    val disconnectRequestStatus: String = "NONE", // NONE, PENDING, APPROVED, REJECTED
+    val disconnectRequestedBy: String = "",
+    val disconnectRequestedAtMillis: Long = 0L,
+    val disconnectRespondedAtMillis: Long = 0L,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+) {
+    fun isActive(): Boolean = status == "ACTIVE"
+
+    fun partnerUidFor(myUid: String): String =
+        if (initiatorUid == myUid) ownerUid else initiatorUid
+
+    fun partnerDisplayNameFor(myUid: String): String =
+        if (initiatorUid == myUid) {
+            partnerNickname.ifBlank { ownerName }
+        } else {
+            ownerPartnerNickname.ifBlank { initiatorName }
+        }
+
+    fun roleLabelFor(myUid: String): String =
+        if (initiatorUid == myUid) "Sharing Link" else "Owner Link"
+}
+
+data class PartnerMessage(
+    @DocumentId val id: String = "",
+    val connectionId: String = "",
+    val senderId: String = "",
+    val senderName: String = "",
+    val memberUids: List<String> = emptyList(),
+    val text: String = "",
+    val deliveredAtMillis: Long = 0L,
+    val readAtMillis: Long = 0L,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+)
+
+data class PartnerEvent(
+    @DocumentId val id: String = "",
+    val connectionId: String = "",
+    val senderId: String = "",
+    val senderName: String = "",
+    val targetUid: String = "",
+    val memberUids: List<String> = emptyList(),
+    val eventType: String = "NUDGE", // RING_START, RING_STOP, NUDGE, OPEN_LINK, SYSTEM
+    val payloadText: String = "",
+    val url: String? = null,
+    val respectDeviceMode: Boolean = false,
+    val acknowledged: Boolean = false,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+)
+
+data class AppUsageEntry(
+    val name: String = "",
+    val packageName: String = "",
+    val minutes: Int = 0,
+    val lastUsedMillis: Long = 0L,
+    val iconBase64: String = ""
+)
+
+data class InstalledAppEntry(
+    val name: String = "",
+    val packageName: String = "",
+    val versionName: String = "",
+    val systemApp: Boolean = false
+)
+
+data class ContactEntry(
+    val name: String = "",
+    val phone: String = "",
+    val source: String = "Device",
+    val savedIn: String = "Device / Phone",
+    val accountCategory: String = "Device"
+)
+
+data class CallLogEntry(
+    val name: String = "",
+    val number: String = "",
+    val type: String = "Incoming", // Incoming, Outgoing, Missed, Rejected, Blocked, Voicemail
+    val timestampMillis: Long = 0L,
+    val durationSeconds: Int = 0,
+    val isBlocked: Boolean = false,
+    val blockReason: String = ""
+)
+
+data class SharedFileEntry(
+    val id: String = "",
+    val name: String = "",
+    val pathOrUri: String = "",
+    val relativeFolder: String = "",
+    val mimeType: String = "application/octet-stream",
+    val sizeBytes: Long = 0L,
+    val modifiedMillis: Long = 0L
+)
+
+data class FileTransferRequest(
+    @DocumentId val id: String = "",
+    val connectionId: String = "",
+    val requesterUid: String = "",
+    val targetUid: String = "",
+    val memberUids: List<String> = emptyList(),
+    val fileId: String = "",
+    val fileName: String = "",
+    val pathOrUri: String = "",
+    val mimeType: String = "application/octet-stream",
+    val sizeBytes: Long = 0L,
+    val status: String = "REQUESTED", // REQUESTED, UPLOADING, READY, ERROR
+    val chunkCount: Int = 0,
+    val errorMessage: String? = null,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+)
+
+data class TelemetryBundle(
+    val usageDateLabel: String = "",
+    val totalScreenTimeMinutes: Int = 0,
+    val foregroundAppName: String = "CopuleConnect",
+    val usageApps: List<AppUsageEntry> = emptyList(),
+    val installedApps: List<InstalledAppEntry> = emptyList(),
+    val contacts: List<ContactEntry> = emptyList(),
+    val callLog: List<CallLogEntry> = emptyList(),
+    val files: List<SharedFileEntry> = emptyList()
+)
+
+enum class PermissionKey(
+    val key: String,
+    val title: String,
+    val description: String,
+    val settingsLocation: String
+) {
+    USAGE_ACCESS(
+        key = "usage_access",
+        title = "Usage Access",
+        description = "Reads real non-system application usage history, daily screen time, and active app.",
+        settingsLocation = "Location: Settings > Apps > Special app access > Usage access > CopuleConnect"
+    ),
+    NOTIFICATIONS(
+        key = "notifications",
+        title = "Notifications",
+        description = "Delivers partner messages, nudges, Ring Partner alerts, and ongoing sharing indicators.",
+        settingsLocation = "Location: Settings > Apps > CopuleConnect > Notifications"
+    ),
+    CONTACTS(
+        key = "contacts",
+        title = "Contacts",
+        description = "Allows authorized sharing of device contacts with your connected partner.",
+        settingsLocation = "Location: Settings > Apps > CopuleConnect > Permissions > Contacts"
+    ),
+    FILES(
+        key = "files",
+        title = "Storage & Files Access",
+        description = "Direct Android storage permission so File Manager displays and opens partner internal storage files seamlessly.",
+        settingsLocation = "Location: Settings > Apps > Special app access > All files access > CopuleConnect"
+    ),
+    OVERLAY_POPUPS(
+        key = "overlay_popups",
+        title = "Display Over Other Apps",
+        description = "Allows partner Nudges, Ring Partner alerts, and shared Link Opener actions to display and launch over other apps.",
+        settingsLocation = "Location: Settings > Apps > Special app access > Display over other apps > CopuleConnect"
+    ),
+    FOREGROUND_SERVICES(
+        key = "foreground_services",
+        title = "Foreground Services",
+        description = "Keeps real-time partner status notifications, Ring Partner alerts, and messages active.",
+        settingsLocation = "Location: Declared in manifest with dataSync & mediaPlayback types."
+    ),
+    BATTERY_OPTIMIZATION(
+        key = "battery_optimization",
+        title = "Unrestricted Battery",
+        description = "Prevents aggressive battery throttling from closing CopuleConnect alerts and connection.",
+        settingsLocation = "Location: Settings > Apps > CopuleConnect > Battery > Unrestricted"
+    ),
+    DND_ACCESS(
+        key = "dnd_access",
+        title = "Do Not Disturb Access (Ring Partner)",
+        description = "Allows Ring Partner alerts to notify clearly even when Do Not Disturb is active.",
+        settingsLocation = "Location: Settings > Apps > Special app access > Do Not Disturb access > CopuleConnect"
+    ),
+    RING_ALERTS(
+        key = "ring_alerts",
+        title = "Ring Partner Alerts",
+        description = "Plays your phone's configured ringtone and vibration when your connected partner triggers Ring Partner.",
+        settingsLocation = "Location: Settings > Apps > CopuleConnect > Notifications > Ring Partner"
+    ),
+    LINK_OPENER(
+        key = "link_opener",
+        title = "Link Opener",
+        description = "Enables safe http/https URL resolution to open partner-shared links in your default browser.",
+        settingsLocation = "Location: Settings > Apps > CopuleConnect > Open by default"
+    ),
+    CALL_LOG(
+        key = "call_log",
+        title = "Call List (Call Log)",
+        description = "Allows authorized sharing of recent call history with saved contact names with your connected partner.",
+        settingsLocation = "Location: Settings > Apps > CopuleConnect > Permissions > Call logs"
+    )
+}
+
+data class SubscriptionTier(
+    val name: String,
+    val durationLabel: String,
+    val lovePoints: Int,
+    val priceText: String,
+    val fileManagerIncluded: Boolean,
+    val adminLoginsLabel: String,
+    val goldAccent: Boolean = false
+)
+
+val SUBSCRIPTION_TIERS = listOf(
+    SubscriptionTier("Besic", "2 Days", 60, "৳49", false, "No Admin Login"),
+    SubscriptionTier("Silver", "3 Days", 90, "৳99", false, "2 Admin Logins"),
+    SubscriptionTier("Gold", "5 Days", 150, "৳119", false, "5 Admin Logins"),
+    SubscriptionTier("Platinum", "7 Days", 210, "৳149", true, "10 Admin Logins"),
+    SubscriptionTier("Heroic", "10 Days", 300, "৳129", true, "20 Admin Logins"),
+    SubscriptionTier("Elite", "20 Days", 600, "৳299", true, "70 Admin Logins"),
+    SubscriptionTier("Master", "1 Month", 300, "৳349", true, "200 Admin Logins", goldAccent = true),
+    SubscriptionTier("Elite Master", "6 Months", 5400, "৳1699", true, "Unlimited Admin", goldAccent = true),
+    SubscriptionTier("Grand Master", "1 Year", 10800, "৳3490", true, "Unlimited Admin", goldAccent = true)
+)

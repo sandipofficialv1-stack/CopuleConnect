@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">CopuleConnect</string>
+    <string name="app_tagline">Connect, Trust &amp; Care</string>
+    <string name="app_header_brand">CopuleConnect • Connect, Trust &amp; Care</string>
+    <string name="developer_whatsapp">+88015-818-32906</string>
+    <string name="developer_whatsapp_url">https://wa.me/8801581832906</string>
+    <string name="developer_facebook_url">https://www.facebook.com/sandip.biswas.9991</string>
+    <string name="developer_instagram_url">https://www.instagram.com/sandpbisws/</string>
+    <string name="developer_email">sbofficial421@gmail.com</string>
+    <string name="developer_phone">01581832906</string>
+</resources>

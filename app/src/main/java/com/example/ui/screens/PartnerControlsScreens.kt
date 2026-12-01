@@ -1,0 +1,1756 @@
+package com.example.ui.screens
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
+import android.text.format.Formatter
+import android.widget.MediaController
+import android.widget.VideoView
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Call
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.SimCard
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.VideoFile
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.data.PartnerConnection
+import com.example.data.PartnerMessage
+import com.example.data.SharedFileEntry
+import com.example.data.TelemetryBundle
+import com.example.data.UiState
+import com.example.data.UserProfile
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.text.font.FontWeight
+import com.example.ui.components.CopuleCard
+import com.example.ui.components.CopuleFilterChip
+import com.example.ui.components.CopuleTextField
+import com.example.ui.components.DualPhonesArtBanner
+import com.example.ui.components.GradientPinkButton
+import com.example.ui.components.InsufficientLovePointsGate
+import com.example.ui.components.NoPartnerConnectedCard
+import com.example.ui.components.OutlinedRoseButton
+import com.example.ui.components.PillTone
+import com.example.ui.components.PremiumIconBadge
+import com.example.ui.components.StatusPill
+import com.example.ui.theme.BgDeep
+import com.example.ui.theme.BgInput
+import com.example.ui.theme.BgSurface
+import com.example.ui.theme.BgSurfaceElevated
+import com.example.ui.theme.BorderRose
+import com.example.ui.theme.DividerWine
+import com.example.ui.theme.PinkMutedFill
+import com.example.ui.theme.PinkPrimary
+import com.example.ui.theme.RedAlert
+import com.example.ui.theme.RoseLabel
+import com.example.ui.theme.RoseMuted
+import com.example.ui.theme.TextPrimary
+import com.example.ui.theme.TextSecondary
+import com.example.ui.viewmodel.FileViewerState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+@Composable
+fun ContactsScreen(
+    myProfile: UserProfile?,
+    activeConnection: PartnerConnection?,
+    partnerProfile: UserProfile?,
+    partnerTelemetry: TelemetryBundle,
+    currentUserId: String,
+    onAddConnection: () -> Unit,
+    onOpenRewards: () -> Unit
+) {
+    val myPointsOk = myProfile?.hasActiveLovePoints() == true
+    val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    var search by rememberSaveable { mutableStateOf("") }
+    var selectedStorage by rememberSaveable { mutableStateOf("All") }
+
+    if (!myPointsOk) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        }
+        return
+    }
+    if (activeConnection == null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            NoPartnerConnectedCard(
+                subtitle = "Connect using a partner's Connection Code to view all synced device, SIM, and Google contacts.",
+                onAddConnection = onAddConnection
+            )
+        }
+        return
+    }
+    if (!partnerPointsOk && partnerProfile != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        }
+        return
+    }
+
+    val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
+    val q = search.trim().lowercase()
+    val storageChips = remember(partnerTelemetry.contacts) {
+        val base = mutableListOf("All", "Device", "SIM", "Google")
+        if (partnerTelemetry.contacts.any { it.accountCategory == "WhatsApp" || it.savedIn.contains("WhatsApp", ignoreCase = true) }) {
+            base.add("WhatsApp")
+        }
+        if (partnerTelemetry.contacts.any { it.accountCategory == "Other" }) {
+            base.add("Other")
+        }
+        base
+    }
+    val filtered = remember(partnerTelemetry.contacts, selectedStorage, q) {
+        partnerTelemetry.contacts.filter { c ->
+            val savedLower = c.savedIn.lowercase()
+            val matchesStorage = when (selectedStorage) {
+                "All" -> true
+                "Device" -> c.accountCategory == "Device" || savedLower.contains("device") || savedLower.contains("phone")
+                "SIM" -> c.accountCategory == "SIM" || savedLower.contains("sim")
+                "Google" -> c.accountCategory == "Google" || savedLower.contains("google")
+                "WhatsApp" -> c.accountCategory == "WhatsApp" || savedLower.contains("whatsapp")
+                else -> c.accountCategory == "Other"
+            }
+            matchesStorage && (
+                q.isEmpty() ||
+                    c.name.lowercase().contains(q) ||
+                    c.phone.lowercase().contains(q) ||
+                    savedLower.contains(q) ||
+                    c.source.lowercase().contains(q)
+                )
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "contacts_header") {
+            CopuleCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        PremiumIconBadge(icon = Icons.Rounded.Contacts)
+                        Text("$partnerName's Contacts", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                    }
+                    StatusPill(text = "${partnerTelemetry.contacts.size} Contacts", tone = PillTone.GREEN)
+                }
+
+                Text(
+                    text = "Showing all contacts from $partnerName's device along with where each contact is saved.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+
+                CopuleTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = "Search name, number, Google, SIM, or Device",
+                    testTag = "contacts_search_input"
+                )
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    storageChips.forEach { chip ->
+                        CopuleFilterChip(
+                            selected = selectedStorage == chip,
+                            onClick = { selectedStorage = chip },
+                            label = chip
+                        )
+                    }
+                }
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            item(key = "contacts_empty") {
+                CopuleCard {
+                    Text(
+                        text = if (partnerTelemetry.contacts.isEmpty()) "No Contacts Yet" else "No Matching Contacts",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = if (partnerTelemetry.contacts.isEmpty()) {
+                            "Have $partnerName grant Contacts permission in CopuleConnect Permissions to view all contacts."
+                        } else {
+                            "Try clearing the storage filter or search query."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = RoseMuted
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = filtered,
+                key = { idx, contact -> "${idx}_${contact.name}_${contact.phone}_${contact.savedIn}" }
+            ) { _, contact ->
+                val storageLabel = contact.savedIn.ifBlank { "Device / Phone" }
+                val storageIcon = when {
+                    storageLabel.contains("SIM", ignoreCase = true) -> Icons.Rounded.SimCard
+                    storageLabel.contains("Google", ignoreCase = true) -> Icons.Rounded.Cloud
+                    storageLabel.contains("Device", ignoreCase = true) || storageLabel.contains("Phone", ignoreCase = true) -> Icons.Rounded.PhoneAndroid
+                    else -> Icons.Rounded.Storage
+                }
+                CopuleCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(contact.name, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            Text(contact.phone, style = MaterialTheme.typography.labelMedium, color = RoseLabel)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = storageIcon,
+                                    contentDescription = "Saved location",
+                                    tint = PinkPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Saved in: $storageLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PinkPrimary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        StatusPill(text = contact.source, tone = PillTone.ROSE, showDot = false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private enum class FileCategoryFilter(val label: String) {
+    ALL("All"),
+    IMAGES("Images"),
+    DOCS("Docs & PDF"),
+    MEDIA("Audio/Video"),
+    OTHER("Other")
+}
+
+private fun SharedFileEntry.matchesCategory(filter: FileCategoryFilter): Boolean {
+    val mime = mimeType.lowercase()
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return when (filter) {
+        FileCategoryFilter.ALL -> true
+        FileCategoryFilter.IMAGES -> mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic")
+        FileCategoryFilter.DOCS -> mime == "application/pdf" || mime.startsWith("text/") ||
+            ext in setOf("pdf", "txt", "csv", "json", "xml", "md", "log", "doc", "docx", "xls", "xlsx", "ppt", "pptx")
+        FileCategoryFilter.MEDIA -> mime.startsWith("video/") || mime.startsWith("audio/") ||
+            ext in setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "mp3", "m4a", "wav", "ogg", "aac", "flac")
+        FileCategoryFilter.OTHER -> !matchesCategory(FileCategoryFilter.IMAGES) &&
+            !matchesCategory(FileCategoryFilter.DOCS) &&
+            !matchesCategory(FileCategoryFilter.MEDIA)
+    }
+}
+
+private fun iconForFile(file: SharedFileEntry) = when {
+    file.matchesCategory(FileCategoryFilter.IMAGES) -> Icons.Rounded.Image
+    file.mimeType.equals("application/pdf", ignoreCase = true) || file.name.endsWith(".pdf", ignoreCase = true) -> Icons.Rounded.PictureAsPdf
+    file.mimeType.startsWith("video/", ignoreCase = true) -> Icons.Rounded.VideoFile
+    file.mimeType.startsWith("audio/", ignoreCase = true) -> Icons.Rounded.AudioFile
+    file.matchesCategory(FileCategoryFilter.DOCS) -> Icons.Rounded.Description
+    else -> Icons.Rounded.InsertDriveFile
+}
+
+@Composable
+fun FileManagerScreen(
+    myProfile: UserProfile?,
+    activeConnection: PartnerConnection?,
+    partnerProfile: UserProfile?,
+    partnerTelemetry: TelemetryBundle,
+    fileViewerState: FileViewerState,
+    currentUserId: String,
+    onOpenPartnerFile: (SharedFileEntry) -> Unit,
+    onDismissFileViewer: () -> Unit,
+    onOpenFileExternally: (File, String) -> Unit,
+    onAddConnection: () -> Unit,
+    onOpenRewards: () -> Unit
+) {
+    val context = LocalContext.current
+    val myPointsOk = myProfile?.hasActiveLovePoints() == true
+    val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedCategory by rememberSaveable { mutableStateOf(FileCategoryFilter.ALL) }
+    var viewMode by rememberSaveable { mutableStateOf("Folders") } // "Folders" or "All Files"
+    var selectedFolder by rememberSaveable { mutableStateOf<String?>(null) }
+
+    if (fileViewerState !is FileViewerState.Idle) {
+        InBuiltFileViewerDialog(
+            state = fileViewerState,
+            onDismiss = onDismissFileViewer,
+            onOpenExternally = onOpenFileExternally
+        )
+    }
+
+    if (!myPointsOk) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        }
+        return
+    }
+    if (activeConnection == null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            NoPartnerConnectedCard(
+                subtitle = "Connect using a partner's Connection Code to browse their synced internal storage folders and open photos, PDFs, docs, audio, or videos right here.",
+                onAddConnection = onAddConnection
+            )
+        }
+        return
+    }
+    if (!partnerPointsOk && partnerProfile != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        }
+        return
+    }
+
+    val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
+    val q = searchQuery.trim().lowercase()
+
+    val folderGroups = remember(partnerTelemetry.files) {
+        partnerTelemetry.files
+            .groupBy { it.relativeFolder.ifBlank { "Internal Storage" } }
+            .entries
+            .sortedBy { it.key.lowercase() }
+            .map { (folderName, files) -> Triple(folderName, files.size, files.sumOf { it.sizeBytes }) }
+    }
+
+    val showFolderList = viewMode == "Folders" &&
+        selectedFolder == null &&
+        q.isEmpty() &&
+        selectedCategory == FileCategoryFilter.ALL
+
+    val filteredPartnerFiles = remember(partnerTelemetry.files, selectedCategory, q, selectedFolder, viewMode) {
+        partnerTelemetry.files.filter { file ->
+            val folderTag = file.relativeFolder.ifBlank { "Internal Storage" }
+            val matchesFolder = if (viewMode == "Folders" && selectedFolder != null) {
+                folderTag == selectedFolder
+            } else true
+
+            matchesFolder && file.matchesCategory(selectedCategory) && (
+                q.isEmpty() ||
+                    file.name.lowercase().contains(q) ||
+                    folderTag.lowercase().contains(q) ||
+                    file.mimeType.lowercase().contains(q)
+                )
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "file_manager_controls") {
+            CopuleCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        PremiumIconBadge(icon = Icons.Rounded.FolderOpen)
+                        Text("$partnerName's Files", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                    }
+                    StatusPill(text = "${partnerTelemetry.files.size} Files", tone = PillTone.GREEN)
+                }
+
+                CopuleTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    label = "Search file name or folder (e.g. Download, DCIM)",
+                    testTag = "file_manager_search_input"
+                )
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("Folders", "All Files").forEach { mode ->
+                        CopuleFilterChip(
+                            selected = viewMode == mode,
+                            onClick = {
+                                viewMode = mode
+                                if (mode == "All Files") selectedFolder = null
+                            },
+                            label = mode
+                        )
+                    }
+                    FileCategoryFilter.entries.filter { it != FileCategoryFilter.ALL }.forEach { filter ->
+                        CopuleFilterChip(
+                            selected = selectedCategory == filter,
+                            onClick = {
+                                selectedCategory = if (selectedCategory == filter) FileCategoryFilter.ALL else filter
+                            },
+                            label = filter.label
+                        )
+                    }
+                }
+
+                if (selectedFolder != null) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = PinkMutedFill,
+                        border = BorderStroke(1.dp, BorderRose),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { selectedFolder = null }
+                            .testTag("file_manager_back_to_folders_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back to folders", tint = PinkPrimary)
+                            Text(
+                                text = "Folders / $selectedFolder (${filteredPartnerFiles.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("All Folders", style = MaterialTheme.typography.labelMedium, color = PinkPrimary)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (partnerTelemetry.files.isEmpty()) {
+            item(key = "file_manager_empty") {
+                CopuleCard {
+                    Text("Waiting for Partner Files", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                    Text(
+                        text = "No internal storage files available from $partnerName yet. Ask $partnerName to grant All Files Access permission in Permissions.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary
+                    )
+                }
+            }
+        } else if (showFolderList) {
+            items(
+                items = folderGroups,
+                key = { (folderName, _, _) -> "folder_$folderName" }
+            ) { (folderName, count, totalBytes) ->
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = BgSurface,
+                    border = BorderStroke(1.dp, BorderRose),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable { selectedFolder = folderName }
+                        .testTag("partner_folder_$folderName")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PremiumIconBadge(
+                            icon = Icons.Rounded.Folder,
+                            size = 42.dp,
+                            iconSize = 21.dp
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = folderName,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$count files • ${Formatter.formatShortFileSize(context, totalBytes)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RoseMuted
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = "Open folder", tint = RoseMuted)
+                    }
+                }
+            }
+        } else if (filteredPartnerFiles.isEmpty()) {
+            item(key = "file_manager_no_match") {
+                CopuleCard {
+                    Text(
+                        text = "No files match your search or category filter.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = RoseMuted
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = filteredPartnerFiles,
+                key = { idx, file -> "${idx}_${file.id}" }
+            ) { _, file ->
+                val folderTag = file.relativeFolder.ifBlank { "Internal Storage" }
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = BgSurfaceElevated,
+                    border = BorderStroke(1.dp, BorderRose),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onOpenPartnerFile(file) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(iconForFile(file), contentDescription = null, tint = PinkPrimary)
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(file.name, style = MaterialTheme.typography.titleSmall, color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                text = "$folderTag • ${Formatter.formatShortFileSize(context, file.sizeBytes)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RoseLabel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = formatShortDateTime(file.modifiedMillis),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RoseMuted
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedRoseButton(
+                            text = "Open",
+                            borderColor = PinkPrimary,
+                            contentColor = PinkPrimary,
+                            onClick = { onOpenPartnerFile(file) },
+                            testTag = "open_partner_file_btn_${file.id}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InBuiltFileViewerDialog(
+    state: FileViewerState,
+    onDismiss: () -> Unit,
+    onOpenExternally: (File, String) -> Unit
+) {
+    val context = LocalContext.current
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            color = BgDeep,
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.dp, BorderRose),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp, vertical = 24.dp)
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                val title = when (state) {
+                    is FileViewerState.Loading -> state.fileName
+                    is FileViewerState.Ready -> state.fileName
+                    is FileViewerState.Error -> state.fileName
+                    FileViewerState.Idle -> ""
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(BgSurface)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (state is FileViewerState.Ready) {
+                            Text(
+                                text = "${Formatter.formatShortFileSize(context, state.localFile.length())} • ${state.mimeType}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RoseMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (state is FileViewerState.Ready) {
+                        IconButton(onClick = { onOpenExternally(state.localFile, state.mimeType) }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                contentDescription = "Open with external app",
+                                tint = PinkPrimary
+                            )
+                        }
+                    }
+
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Close viewer",
+                            tint = TextPrimary
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = DividerWine)
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when (state) {
+                        FileViewerState.Idle -> Unit
+                        is FileViewerState.Loading -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                CircularProgressIndicator(color = PinkPrimary)
+                                Text(
+                                    text = state.statusText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextPrimary,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+
+                        is FileViewerState.Error -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                                modifier = Modifier.padding(16.dp)
+                            ) {
+                                Text(
+                                    text = state.message,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = RedAlert,
+                                    textAlign = TextAlign.Center
+                                )
+                                OutlinedRoseButton(
+                                    text = "Close",
+                                    onClick = onDismiss
+                                )
+                            }
+                        }
+
+                        is FileViewerState.Ready -> {
+                            val mime = state.mimeType.lowercase()
+                            val ext = state.localFile.extension.lowercase()
+                            when {
+                                mime.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic") -> {
+                                    InBuiltImageViewer(file = state.localFile)
+                                }
+                                mime == "application/pdf" || ext == "pdf" -> {
+                                    InBuiltPdfViewer(
+                                        file = state.localFile,
+                                        onOpenExternal = { onOpenExternally(state.localFile, state.mimeType) }
+                                    )
+                                }
+                                mime.startsWith("video/") || mime.startsWith("audio/") ||
+                                    ext in setOf("mp4", "mkv", "mov", "3gp", "webm", "mp3", "m4a", "wav", "ogg", "aac") -> {
+                                    InBuiltMediaPlayer(
+                                        file = state.localFile,
+                                        isAudioOnly = mime.startsWith("audio/") || ext in setOf("mp3", "m4a", "wav", "ogg", "aac"),
+                                        onOpenExternal = { onOpenExternally(state.localFile, state.mimeType) }
+                                    )
+                                }
+                                mime.startsWith("text/") || ext in setOf("txt", "csv", "json", "xml", "md", "log", "kt", "java", "js", "html", "ini", "conf") -> {
+                                    InBuiltTextViewer(file = state.localFile)
+                                }
+                                else -> {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                        modifier = Modifier.padding(16.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.InsertDriveFile,
+                                            contentDescription = null,
+                                            tint = PinkPrimary,
+                                            modifier = Modifier.size(56.dp)
+                                        )
+                                        Text(
+                                            text = state.fileName,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = TextPrimary,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Text(
+                                            text = "This file format can be opened directly using a compatible app on your device.",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = RoseMuted,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        GradientPinkButton(
+                                            text = "Open With Phone App",
+                                            onClick = { onOpenExternally(state.localFile, state.mimeType) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InBuiltImageViewer(file: File) {
+    var bitmap by remember(file.absolutePath) { mutableStateOf<Bitmap?>(null) }
+    var failed by remember(file.absolutePath) { mutableStateOf(false) }
+
+    LaunchedEffect(file.absolutePath) {
+        val decoded = withContext(Dispatchers.IO) {
+            try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                var sampleSize = 1
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxDim / sampleSize > 1920) {
+                    sampleSize *= 2
+                }
+                BitmapFactory.decodeFile(
+                    file.absolutePath,
+                    BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+        bitmap = decoded
+        failed = decoded == null
+    }
+
+    when {
+        failed -> Text("Could not decode image.", color = RedAlert)
+        bitmap == null -> CircularProgressIndicator(color = PinkPrimary)
+        else -> {
+            Image(
+                bitmap = bitmap!!.asImageBitmap(),
+                contentDescription = file.name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+private fun InBuiltPdfViewer(
+    file: File,
+    onOpenExternal: () -> Unit
+) {
+    var pageIndex by remember(file.absolutePath) { mutableIntStateOf(0) }
+    var pageCount by remember(file.absolutePath) { mutableIntStateOf(0) }
+    var pageBitmap by remember(file.absolutePath) { mutableStateOf<Bitmap?>(null) }
+    var pdfError by remember(file.absolutePath) { mutableStateOf<String?>(null) }
+
+    val holder = remember(file.absolutePath) {
+        try {
+            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            val renderer = PdfRenderer(pfd)
+            pageCount = renderer.pageCount
+            Pair(pfd, renderer)
+        } catch (e: Exception) {
+            pdfError = e.localizedMessage ?: "Unable to open PDF"
+            null
+        }
+    }
+
+    DisposableEffect(holder) {
+        onDispose {
+            try {
+                holder?.second?.close()
+                holder?.first?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    LaunchedEffect(holder, pageIndex) {
+        val renderer = holder?.second ?: return@LaunchedEffect
+        if (renderer.pageCount <= 0) return@LaunchedEffect
+        val safeIdx = pageIndex.coerceIn(0, renderer.pageCount - 1)
+        val rendered = withContext(Dispatchers.IO) {
+            try {
+                val page = renderer.openPage(safeIdx)
+                val scale = 2
+                val bmp = Bitmap.createBitmap(
+                    (page.width * scale).coerceAtLeast(1),
+                    (page.height * scale).coerceAtLeast(1),
+                    Bitmap.Config.ARGB_8888
+                )
+                bmp.eraseColor(android.graphics.Color.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                page.close()
+                bmp
+            } catch (_: Exception) {
+                null
+            }
+        }
+        pageBitmap = rendered
+    }
+
+    if (pdfError != null) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(pdfError ?: "PDF error", color = RedAlert)
+            OutlinedRoseButton(text = "Open External PDF App", onClick = onOpenExternal)
+        }
+    } else {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                contentAlignment = Alignment.Center
+            ) {
+                val bmp = pageBitmap
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "PDF Page ${pageIndex + 1}",
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    CircularProgressIndicator(color = PinkPrimary)
+                }
+            }
+            if (pageCount > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedRoseButton(
+                        text = "Prev",
+                        enabled = pageIndex > 0,
+                        onClick = { if (pageIndex > 0) pageIndex-- }
+                    )
+                    Text(
+                        text = "Page ${pageIndex + 1} / $pageCount",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary
+                    )
+                    OutlinedRoseButton(
+                        text = "Next",
+                        enabled = pageIndex < pageCount - 1,
+                        onClick = { if (pageIndex < pageCount - 1) pageIndex++ }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun InBuiltTextViewer(file: File) {
+    var content by remember(file.absolutePath) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(file.absolutePath) {
+        content = withContext(Dispatchers.IO) {
+            try {
+                val maxChars = 128_000
+                file.bufferedReader().use { reader ->
+                    val buf = CharArray(maxChars)
+                    val read = reader.read(buf)
+                    if (read <= 0) "(Empty file)"
+                    else if (read == maxChars) String(buf, 0, read) + "\n\n... (truncated preview)"
+                    else String(buf, 0, read)
+                }
+            } catch (e: Exception) {
+                "Failed to read file: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    val text = content
+    if (text == null) {
+        CircularProgressIndicator(color = PinkPrimary)
+    } else {
+        Surface(
+            color = BgSurface,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, BorderRose),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = TextPrimary,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(12.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun InBuiltMediaPlayer(
+    file: File,
+    isAudioOnly: Boolean,
+    onOpenExternal: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (isAudioOnly) {
+            Spacer(Modifier.height(12.dp))
+            Icon(
+                imageVector = Icons.Rounded.AudioFile,
+                contentDescription = null,
+                tint = PinkPrimary,
+                modifier = Modifier.size(64.dp)
+            )
+            Text(
+                text = file.name,
+                style = MaterialTheme.typography.titleMedium,
+                color = TextPrimary,
+                textAlign = TextAlign.Center
+            )
+        }
+
+        AndroidView(
+            factory = { ctx ->
+                VideoView(ctx).apply {
+                    val controller = MediaController(ctx)
+                    controller.setAnchorView(this)
+                    setMediaController(controller)
+                    setVideoPath(file.absolutePath)
+                    setOnPreparedListener { mp ->
+                        mp.isLooping = false
+                        start()
+                    }
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        )
+
+        OutlinedRoseButton(
+            text = "Open In External Player",
+            onClick = onOpenExternal,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+fun CallListScreen(
+    myProfile: UserProfile?,
+    activeConnection: PartnerConnection?,
+    partnerProfile: UserProfile?,
+    partnerTelemetry: TelemetryBundle,
+    currentUserId: String,
+    onAddConnection: () -> Unit,
+    onOpenRewards: () -> Unit
+) {
+    val myPointsOk = myProfile?.hasActiveLovePoints() == true
+    val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    var search by rememberSaveable { mutableStateOf("") }
+    var selectedType by rememberSaveable { mutableStateOf("All") }
+
+    if (!myPointsOk) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        }
+        return
+    }
+    if (activeConnection == null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            NoPartnerConnectedCard(
+                subtitle = "Connect using a partner's Connection Code to view their last 200 calls with saved contact names.",
+                onAddConnection = onAddConnection
+            )
+        }
+        return
+    }
+    if (!partnerPointsOk && partnerProfile != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        }
+        return
+    }
+
+    val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
+    val q = search.trim().lowercase()
+    val chronologicalCalls = remember(partnerTelemetry.callLog) {
+        partnerTelemetry.callLog.sortedByDescending { it.timestampMillis }
+    }
+    val blockedCount = remember(chronologicalCalls) {
+        chronologicalCalls.count { it.isBlocked || it.type.equals("Blocked", ignoreCase = true) }
+    }
+    val filtered = remember(chronologicalCalls, selectedType, q) {
+        chronologicalCalls.filter { entry ->
+            val isEntryBlocked = entry.isBlocked || entry.type.equals("Blocked", ignoreCase = true)
+            val matchesType = when (selectedType) {
+                "All" -> true
+                "Blocked" -> isEntryBlocked
+                else -> entry.type.equals(selectedType, ignoreCase = true)
+            }
+            matchesType && (
+                q.isEmpty() ||
+                    entry.name.lowercase().contains(q) ||
+                    entry.number.lowercase().contains(q) ||
+                    entry.type.lowercase().contains(q) ||
+                    entry.blockReason.lowercase().contains(q) ||
+                    (isEntryBlocked && "blocked".contains(q))
+                )
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item(key = "call_list_header") {
+            CopuleCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        PremiumIconBadge(icon = Icons.Rounded.Call)
+                        Text("$partnerName's Calls", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (blockedCount > 0) {
+                            StatusPill(text = "$blockedCount Blocked", tone = PillTone.RED)
+                        }
+                        StatusPill(text = "${chronologicalCalls.size} Calls", tone = PillTone.GREEN)
+                    }
+                }
+                Text(
+                    text = "Last ${chronologicalCalls.size} recent calls • Real-time synced with contact names & blocked status from $partnerName's device.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+
+                CopuleTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = "Search name, number, Blocked, Incoming, Missed",
+                    testTag = "call_list_search_input"
+                )
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("All", "Incoming", "Outgoing", "Missed", "Rejected", "Blocked").forEach { chip ->
+                        CopuleFilterChip(
+                            selected = selectedType == chip,
+                            onClick = { selectedType = chip },
+                            label = chip
+                        )
+                    }
+                }
+            }
+        }
+
+        if (filtered.isEmpty()) {
+            item(key = "call_list_empty") {
+                CopuleCard {
+                    Text(
+                        text = if (chronologicalCalls.isEmpty()) "No Call Entries Yet" else "No Matching Calls",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = if (chronologicalCalls.isEmpty()) {
+                            "Have $partnerName grant Call List permission in Permissions to view the latest 200 calls in real time."
+                        } else {
+                            "No calls match the selected filter or search text."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = RoseMuted
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(
+                items = filtered,
+                key = { idx, call -> "${idx}_${call.timestampMillis}_${call.number}_${call.type}" }
+            ) { _, call ->
+                val durLabel = if (call.durationSeconds > 0) {
+                    val m = call.durationSeconds / 60
+                    val s = call.durationSeconds % 60
+                    if (m > 0) " • ${m}m ${s}s" else " • ${s}s"
+                } else ""
+                val isBlockedEntry = call.isBlocked || call.type.equals("Blocked", ignoreCase = true)
+                val tone = when {
+                    isBlockedEntry -> PillTone.RED
+                    call.type == "Incoming" -> PillTone.GREEN
+                    call.type == "Rejected" || call.type == "Missed" -> PillTone.RED
+                    else -> PillTone.ROSE
+                }
+                val pillLabel = when {
+                    call.type.equals("Blocked", ignoreCase = true) -> "Blocked"
+                    isBlockedEntry -> "${call.type} • Blocked"
+                    else -> call.type
+                }
+
+                CopuleCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(call.name, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            Text(call.number, style = MaterialTheme.typography.labelMedium, color = RoseLabel)
+                            Text(
+                                text = "${formatShortDateTime(call.timestampMillis)}$durLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PinkPrimary
+                            )
+                            if (isBlockedEntry) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Block,
+                                        contentDescription = "Blocked number",
+                                        tint = RedAlert,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(
+                                        text = call.blockReason.ifBlank { "Blocked on partner's device" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = RedAlert
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        StatusPill(text = pillLabel, tone = tone)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun RingPartnerScreen(
+    myProfile: UserProfile?,
+    activeConnection: PartnerConnection?,
+    partnerProfile: UserProfile?,
+    currentUserId: String,
+    isRinging: Boolean,
+    cooldownSeconds: Int,
+    ringStatusMessage: String?,
+    onTriggerRing: (Boolean) -> Unit,
+    onStopRing: () -> Unit,
+    onOpenRewards: () -> Unit
+) {
+    val myPointsOk = myProfile?.hasActiveLovePoints() == true
+    val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
+    var respectPartnerMode by rememberSaveable { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        if (!myPointsOk || (activeConnection != null && partnerProfile != null && !partnerPointsOk)) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        } else {
+            CopuleCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        PremiumIconBadge(icon = Icons.Rounded.NotificationsActive)
+                        Text("Ring Partner", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                    }
+                    StatusPill(
+                        text = when {
+                            isRinging -> "Ringing..."
+                            cooldownSeconds > 0 -> "Cooldown ${cooldownSeconds}s"
+                            else -> "Ready"
+                        },
+                        tone = if (isRinging) PillTone.AMBER else if (cooldownSeconds > 0) PillTone.RED else PillTone.GREEN
+                    )
+                }
+
+                Text(
+                    text = if (respectPartnerMode) {
+                        "Follows your partner's Silent, Vibrate, and Do Not Disturb settings while ringing. Automatically stops after 2 minutes unless stopped earlier by either device."
+                    } else {
+                        "Force Attention Mode: plays your partner's phone ringtone at full volume even in Silent, Vibrate, or Do Not Disturb mode across any app. Automatically stops after 2 minutes unless stopped earlier."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = RoseMuted
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = BgSurfaceElevated,
+                    border = BorderStroke(1.dp, BorderRose),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Follow Silent / Vibrate / DND",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = if (respectPartnerMode) {
+                                    "ON — Respects partner sound & DND mode"
+                                } else {
+                                    "OFF — Forces ring at full volume anytime"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = RoseMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = respectPartnerMode,
+                            onCheckedChange = { respectPartnerMode = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = BgDeep,
+                                checkedTrackColor = PinkPrimary,
+                                uncheckedThumbColor = RoseLabel,
+                                uncheckedTrackColor = BgInput,
+                                uncheckedBorderColor = BorderRose
+                            ),
+                            modifier = Modifier.testTag("ring_respect_mode_switch")
+                        )
+                    }
+                }
+
+                if (!ringStatusMessage.isNullOrBlank()) {
+                    StatusPill(
+                        text = ringStatusMessage,
+                        tone = if (isRinging) PillTone.AMBER else PillTone.ROSE,
+                        showDot = isRinging
+                    )
+                }
+
+                if (isRinging) {
+                    OutlinedRoseButton(
+                        text = "Stop Ring",
+                        borderColor = PinkPrimary,
+                        contentColor = PinkPrimary,
+                        onClick = onStopRing,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "stop_ring_partner_btn"
+                    )
+                } else {
+                    GradientPinkButton(
+                        text = if (partnerName != null) "Ring $partnerName Now" else "Ring Partner Now",
+                        enabled = activeConnection != null && cooldownSeconds == 0,
+                        onClick = { onTriggerRing(respectPartnerMode) },
+                        testTag = "ring_partner_now_btn"
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun NudgeScreen(
+    myProfile: UserProfile?,
+    activeConnection: PartnerConnection?,
+    partnerProfile: UserProfile?,
+    currentUserId: String,
+    isBusy: Boolean,
+    onSendNudge: (String) -> Unit,
+    onOpenRewards: () -> Unit
+) {
+    val myPointsOk = myProfile?.hasActiveLovePoints() == true
+    val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
+    var nudgeText by rememberSaveable { mutableStateOf("Sending you a warm CopuleConnect nudge!") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        if (!myPointsOk || (activeConnection != null && partnerProfile != null && !partnerPointsOk)) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        } else {
+            CopuleCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    PremiumIconBadge(icon = Icons.Rounded.TouchApp)
+                    Text("Floating Nudge Popup", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                }
+                Text(
+                    text = "Shows an instant toast popup near the bottom of ${partnerName ?: "your partner"}'s screen over any app—no system notification is sent.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+
+                CopuleTextField(
+                    value = nudgeText,
+                    onValueChange = { nudgeText = it },
+                    label = "Nudge Popup Text",
+                    testTag = "nudge_text_input"
+                )
+
+                GradientPinkButton(
+                    text = if (partnerName != null) "Send Nudge to $partnerName" else "Send Nudge to Partner",
+                    enabled = !isBusy && activeConnection != null && nudgeText.isNotBlank(),
+                    onClick = { onSendNudge(nudgeText) },
+                    testTag = "send_nudge_btn"
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun MessagesScreen(
+    myProfile: UserProfile?,
+    activeConnection: PartnerConnection?,
+    partnerProfile: UserProfile?,
+    messagesState: UiState<List<PartnerMessage>>,
+    currentUserId: String,
+    onSendMessage: (String) -> Unit,
+    onMarkMessagesRead: () -> Unit,
+    onAddConnection: () -> Unit,
+    onOpenRewards: () -> Unit
+) {
+    val myPointsOk = myProfile?.hasActiveLovePoints() == true
+    val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    var draft by rememberSaveable { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    if (!myPointsOk) {
+        Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        }
+        return
+    }
+    if (activeConnection == null) {
+        Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            NoPartnerConnectedCard(
+                subtitle = "Connect with your partner to exchange live private messages.",
+                onAddConnection = onAddConnection
+            )
+        }
+        return
+    }
+    if (!partnerPointsOk && partnerProfile != null) {
+        Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        }
+        return
+    }
+
+    val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
+    val messages = (messagesState as? UiState.Success)?.data.orEmpty()
+
+    LaunchedEffect(messages.size, messages.lastOrNull()?.id) {
+        onMarkMessagesRead()
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.lastIndex)
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (messages.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(16.dp)
+            ) {
+                CopuleCard {
+                    DualPhonesArtBanner()
+                    Text(
+                        text = "No Messages Yet",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = TextPrimary,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
+                    Text(
+                        text = "Start a direct conversation with $partnerName.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = RoseMuted,
+                        modifier = Modifier.align(Alignment.CenterHorizontally)
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item { Spacer(Modifier.height(8.dp)) }
+                items(messages, key = { it.id }) { msg ->
+                    val isMine = msg.senderId == currentUserId
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = if (isMine) PinkMutedFill else BgSurface,
+                            border = BorderStroke(1.dp, if (isMine) PinkPrimary.copy(alpha = 0.7f) else BorderRose),
+                            modifier = Modifier.widthIn(max = 300.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                Text(msg.text, style = MaterialTheme.typography.bodyLarge, color = TextPrimary)
+                                val ts = msg.createdAt?.toDate()?.time
+                                Spacer(Modifier.height(4.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (ts != null) {
+                                        Text(
+                                            text = formatShortDateTime(ts),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = RoseMuted
+                                        )
+                                    }
+                                    if (isMine) {
+                                        val (receiptLabel, receiptColor) = when {
+                                            msg.readAtMillis > 0L -> "✓✓ Read" to PinkPrimary
+                                            msg.deliveredAtMillis > 0L -> "✓✓ Delivered" to RoseMuted
+                                            else -> "✓ Sent" to RoseMuted
+                                        }
+                                        Text(
+                                            text = receiptLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = receiptColor
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                item { Spacer(Modifier.height(8.dp)) }
+            }
+        }
+
+        HorizontalDivider(color = DividerWine)
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(BgDeep)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = { Text("Message $partnerName...", color = RoseMuted) },
+                singleLine = false,
+                maxLines = 4,
+                shape = RoundedCornerShape(24.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = PinkPrimary,
+                    unfocusedBorderColor = BorderRose,
+                    focusedContainerColor = BgInput,
+                    unfocusedContainerColor = BgInput,
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("message_input")
+            )
+            IconButton(
+                onClick = {
+                    val trimmed = draft.trim()
+                    if (trimmed.isNotEmpty()) {
+                        onSendMessage(trimmed)
+                        draft = ""
+                    }
+                },
+                enabled = draft.isNotBlank(),
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(if (draft.isNotBlank()) PinkPrimary else BgSurfaceElevated)
+                    .testTag("send_message_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                    contentDescription = "Send Message",
+                    tint = if (draft.isNotBlank()) Color.White else RoseMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun LinkOpenerScreen(
+    myProfile: UserProfile?,
+    activeConnection: PartnerConnection?,
+    partnerProfile: UserProfile?,
+    currentUserId: String,
+    isBusy: Boolean,
+    onSendLink: (String) -> Unit,
+    onOpenRewards: () -> Unit
+) {
+    val myPointsOk = myProfile?.hasActiveLovePoints() == true
+    val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
+    var urlInput by rememberSaveable { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        if (!myPointsOk || (activeConnection != null && partnerProfile != null && !partnerPointsOk)) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        } else {
+            CopuleCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    PremiumIconBadge(icon = Icons.Rounded.Link)
+                    Text("Authorized Link Opener", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                }
+                Text(
+                    text = "Type any link or website domain (with or without https://) to open it directly in ${partnerName ?: "your partner"}'s browser without showing any notification.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+
+                CopuleTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    label = "Website or URL",
+                    placeholder = "youtube.com or https://example.com",
+                    testTag = "link_opener_url_input"
+                )
+
+                GradientPinkButton(
+                    text = "Send & Open Link Directly",
+                    enabled = !isBusy && activeConnection != null && urlInput.isNotBlank(),
+                    onClick = {
+                        onSendLink(urlInput)
+                        urlInput = ""
+                    },
+                    testTag = "send_link_opener_btn"
+                )
+            }
+        }
+    }
+}

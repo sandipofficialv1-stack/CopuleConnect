@@ -1,0 +1,6 @@
+{
+  "name": "CopuleConnect",
+  "description": "A private space for couples to stay connected with partner pairing, real-time mood sharing, chat, shared memories, and daily moments.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
