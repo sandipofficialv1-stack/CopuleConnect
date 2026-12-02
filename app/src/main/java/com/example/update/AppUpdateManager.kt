@@ -11,15 +11,17 @@ import android.util.Base64
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.isActive
 
 data class UpdatePackageInfo(
     val remoteVersion: String,
@@ -67,28 +69,45 @@ object AppUpdateManager {
     private const val BROWSER_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
+    @Suppress("DEPRECATION")
     fun isNetworkConnected(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        val isValidated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } else {
-            true
+        fun hasWorkingTransport(caps: NetworkCapabilities?): Boolean {
+            if (caps == null) return false
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_LOWPAN))
         }
-        return hasInternet && isValidated
+        val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        if (hasWorkingTransport(activeCaps)) return true
+        return try {
+            cm.allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net)) }
+        } catch (_: Exception) {
+            false
+        }
     }
 
+    /**
+     * Converts GitHub blob/raw web URLs into raw.githubusercontent.com direct URLs.
+     * Leaves GitHub Releases download URLs (`.../releases/download/...`) untouched.
+     */
     fun toRawGithubUrl(url: String): String {
-        val trimmed = url.trim()
-        val match = Regex("^https?://github\\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$").find(trimmed)
-        return if (match != null) {
-            val (owner, repo, branch, path) = match.destructured
-            "https://raw.githubusercontent.com/$owner/$repo/$branch/$path"
-        } else {
-            trimmed
+        val trimmed = url.trim().removePrefix("\uFEFF")
+        val blobMatch = Regex("^https?://github\\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$").find(trimmed)
+        if (blobMatch != null) {
+            val (owner, repo, branch, path) = blobMatch.destructured
+            return "https://raw.githubusercontent.com/$owner/$repo/$branch/$path"
         }
+        val rawPathMatch = Regex("^https?://github\\.com/([^/]+)/([^/]+)/raw/(?:refs/heads/)?([^/]+)/(.+)$").find(trimmed)
+        if (rawPathMatch != null) {
+            val (owner, repo, branch, path) = rawPathMatch.destructured
+            return "https://raw.githubusercontent.com/$owner/$repo/$branch/$path"
+        }
+        return trimmed
     }
 
     fun markPendingReopenOnPackageReplaced(context: Context) {
@@ -161,41 +180,37 @@ object AppUpdateManager {
     }
 
     /**
-     * Compares remote version text against installed BuildConfig.
-     * - Integer string (e.g. "4") compares against BuildConfig.VERSION_CODE (3)
-     * - Dotted string (e.g. "1.3.0" / "v1.3.0") compares against BuildConfig.VERSION_NAME ("1.2.0")
-     * Returns: 0 if equal, <0 if remote file version is smaller, >0 if remote file version is greater.
+     * Always compares remote version text against BuildConfig.VERSION_NAME (e.g. "1.2.0").
+     * Examples: "1.2.0" == "1.2.0" -> 0; "1.1.0" < "1.2.0" -> <0; "1.3.0" > "1.2.0" -> >0.
      */
     fun compareRemoteVersion(rawRemoteText: String): Pair<Int, String> {
-        val cleaned = rawRemoteText.trim()
-        val tokenMatch = Regex("v?(\\d+(?:\\.\\d+)*)").find(cleaned)
-        val token = tokenMatch?.groupValues?.getOrNull(1) ?: cleaned
-        val pureInt = token.toIntOrNull()
-        return if (pureInt != null && !token.contains('.')) {
-            val cmp = pureInt.compareTo(BuildConfig.VERSION_CODE)
-            cmp to "v$token"
-        } else {
-            val remoteParts = token.split('.').map { it.toIntOrNull() ?: 0 }
-            val localParts = BuildConfig.VERSION_NAME.trim().removePrefix("v").removePrefix("V")
-                .split('.').map { it.toIntOrNull() ?: 0 }
-            val maxLen = maxOf(remoteParts.size, localParts.size)
-            var cmp = 0
-            for (i in 0 until maxLen) {
-                val r = remoteParts.getOrElse(i) { 0 }
-                val l = localParts.getOrElse(i) { 0 }
-                if (r != l) {
-                    cmp = r.compareTo(l)
-                    break
-                }
+        val cleaned = rawRemoteText.removePrefix("\uFEFF").trim()
+        val tokenMatch = Regex("v?(\\d+(?:\\.\\d+)*)", RegexOption.IGNORE_CASE).find(cleaned)
+        val token = tokenMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: cleaned
+        val remoteParts = token.split('.').map { it.toIntOrNull() ?: 0 }
+        val localParts = BuildConfig.VERSION_NAME.trim()
+            .removePrefix("v")
+            .removePrefix("V")
+            .split('.')
+            .map { it.toIntOrNull() ?: 0 }
+
+        val maxLen = maxOf(remoteParts.size, localParts.size)
+        var cmp = 0
+        for (i in 0 until maxLen) {
+            val r = remoteParts.getOrElse(i) { 0 }
+            val l = localParts.getOrElse(i) { 0 }
+            if (r != l) {
+                cmp = r.compareTo(l)
+                break
             }
-            cmp to "v$token"
         }
+        return cmp to "v$token"
     }
 
     suspend fun fetchRemoteVersionComparison(): Result<Pair<Int, String>> = withContext(Dispatchers.IO) {
         try {
             val rawUrl = toRawGithubUrl(VERSION_CHECK_BLOB_URL)
-            val text = fetchPlainText(rawUrl)
+            val text = fetchPlainTextWithBranchFallback(rawUrl)
             if (text.isBlank()) {
                 return@withContext Result.failure(IllegalStateException("Version file returned empty content."))
             }
@@ -209,13 +224,13 @@ object AppUpdateManager {
         withContext(Dispatchers.IO) {
             try {
                 val rawDownloadTxtUrl = toRawGithubUrl(DOWNLOAD_LINK_BLOB_URL)
-                val downloadTxt = fetchPlainText(rawDownloadTxtUrl)
+                val downloadTxt = fetchPlainTextWithBranchFallback(rawDownloadTxtUrl)
                 val linkMatch = Regex("https?://[^\\s\"'<>]+").find(downloadTxt)
                     ?: return@withContext Result.failure(
-                        IllegalStateException("No download link found in download.txt.")
+                        IllegalStateException("No download URL found inside download.txt.")
                     )
                 val sourceUrl = linkMatch.value.trim()
-                val resolved = resolveMediaFireOrDirectLink(sourceUrl, remoteVersionLabel)
+                val resolved = resolveDownloadUrl(sourceUrl, remoteVersionLabel)
                 Result.success(resolved)
             } catch (e: Exception) {
                 Result.failure(e)
@@ -237,35 +252,7 @@ object AppUpdateManager {
                 .ifBlank { "CopuleConnect-update.apk" }
             val targetFile = File(updatesDir, safeName)
 
-            var currentUrl = info.directDownloadUrl
-            var connection: HttpURLConnection? = null
-            var redirected = 0
-            while (redirected < 6) {
-                val conn = openHttpConnection(currentUrl, method = "GET", acceptHtml = false)
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location")
-                    conn.disconnect()
-                    if (loc.isNullOrBlank()) break
-                    currentUrl = URL(URL(currentUrl), loc).toString()
-                    redirected++
-                    continue
-                }
-                val contentType = conn.contentType?.lowercase(Locale.US).orEmpty()
-                if (contentType.contains("text/html") && currentUrl.contains("mediafire", ignoreCase = true)) {
-                    val html = conn.inputStream.bufferedReader().use { it.readText() }
-                    conn.disconnect()
-                    val directFromHtml = extractMediaFireDirectUrl(html)
-                        ?: throw IllegalStateException("Could not resolve direct APK link from MediaFire.")
-                    currentUrl = directFromHtml
-                    redirected++
-                    continue
-                }
-                connection = conn
-                break
-            }
-
-            val finalConn = connection ?: throw IllegalStateException("Unable to open APK download stream.")
+            val finalConn = openDownloadStreamConnection(info.directDownloadUrl)
             try {
                 val responseCode = finalConn.responseCode
                 if (responseCode !in 200..299) {
@@ -301,7 +288,7 @@ object AppUpdateManager {
                                 val frac = if (totalBytes > 0L) {
                                     (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
                                 } else {
-                                    0f
+                                    0.5f
                                 }
                                 val pct = if (totalBytes > 0L) {
                                     ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 100)
@@ -337,8 +324,8 @@ object AppUpdateManager {
                     )
                 )
 
-                if (!targetFile.exists() || targetFile.length() < 50_000L) {
-                    throw IllegalStateException("Downloaded APK file appears incomplete or invalid.")
+                if (!targetFile.exists() || targetFile.length() < 50_000L || !isValidApkZipHeader(targetFile)) {
+                    throw IllegalStateException("Downloaded file is not a valid Android APK package.")
                 }
                 Result.success(targetFile)
             } finally {
@@ -346,6 +333,59 @@ object AppUpdateManager {
             }
         } catch (e: Exception) {
             Result.failure(e)
+        }
+    }
+
+    private fun isValidApkZipHeader(file: File): Boolean {
+        return try {
+            val magic = ByteArray(2)
+            FileInputStream(file).use { fis ->
+                if (fis.read(magic) < 2) return false
+            }
+            magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openDownloadStreamConnection(initialUrl: String): HttpURLConnection {
+        var currentUrl = toRawGithubUrl(initialUrl)
+        repeat(8) {
+            val conn = openHttpConnection(currentUrl, method = "GET", acceptHtml = false)
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) {
+                    throw IllegalStateException("Redirect location missing while downloading update.")
+                }
+                currentUrl = URL(URL(currentUrl), loc).toString()
+            } else {
+                val contentType = conn.contentType?.lowercase(Locale.US).orEmpty()
+                if (contentType.contains("text/html") && currentUrl.contains("mediafire", ignoreCase = true)) {
+                    val html = conn.inputStream.bufferedReader().use { it.readText() }
+                    conn.disconnect()
+                    val extracted = extractMediaFireDirectUrl(html)
+                        ?: throw IllegalStateException("Could not resolve direct APK link from MediaFire.")
+                    currentUrl = extracted
+                } else {
+                    return conn
+                }
+            }
+        }
+        throw IllegalStateException("Too many redirects while downloading APK.")
+    }
+
+    private fun fetchPlainTextWithBranchFallback(rawUrl: String): String {
+        return try {
+            fetchPlainText(rawUrl)
+        } catch (primaryErr: Exception) {
+            if (rawUrl.contains("raw.githubusercontent.com") && rawUrl.contains("/main/")) {
+                val masterUrl = rawUrl.replaceFirst("/main/", "/master/")
+                fetchPlainText(masterUrl)
+            } else {
+                throw primaryErr
+            }
         }
     }
 
@@ -358,22 +398,36 @@ object AppUpdateManager {
             if (code !in 200..299) {
                 throw IllegalStateException("Failed to fetch $rawUrl (HTTP $code)")
             }
-            return conn.inputStream.bufferedReader().use { it.readText() }
+            return conn.inputStream.bufferedReader().use { it.readText() }.removePrefix("\uFEFF")
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun resolveMediaFireOrDirectLink(sourceUrl: String, remoteVersionLabel: String): UpdatePackageInfo {
-        val isMediaFirePage = sourceUrl.contains("mediafire.com", ignoreCase = true) &&
-            !Regex("^https?://download[0-9]*\\.mediafire\\.com/", RegexOption.IGNORE_CASE).containsMatchIn(sourceUrl)
+    /**
+     * Resolves any GitHub URL written in download.txt:
+     * - github.com/owner/repo/releases/tag/<tag> or /releases/latest -> queries GitHub Releases API for .apk asset
+     * - github.com/owner/repo/releases/download/<tag>/file.apk -> direct release download URL
+     * - github.com/owner/repo/blob/<branch>/path/file.apk -> converts to raw.githubusercontent.com
+     * - github.com/owner/repo/raw/<branch>/path/file.apk -> converts to raw.githubusercontent.com
+     * - raw.githubusercontent.com/... or MediaFire or other direct HTTPS APK links
+     */
+    private fun resolveDownloadUrl(sourceUrl: String, remoteVersionLabel: String): UpdatePackageInfo {
+        val releasePageResolved = tryResolveGithubReleasePage(sourceUrl)
+        if (releasePageResolved != null) {
+            return releasePageResolved.copy(remoteVersion = remoteVersionLabel)
+        }
 
-        var directUrl = sourceUrl
+        val normalizedUrl = toRawGithubUrl(sourceUrl)
+        val isMediaFirePage = normalizedUrl.contains("mediafire.com", ignoreCase = true) &&
+            !Regex("^https?://download[0-9]*\\.mediafire\\.com/", RegexOption.IGNORE_CASE).containsMatchIn(normalizedUrl)
+
+        var directUrl = normalizedUrl
         var htmlName: String? = null
         var htmlSizeText: String? = null
 
         if (isMediaFirePage) {
-            val html = fetchHtmlFollowingRedirects(sourceUrl)
+            val html = fetchHtmlFollowingRedirects(normalizedUrl)
             directUrl = extractMediaFireDirectUrl(html)
                 ?: throw IllegalStateException("Unable to extract direct APK download link from MediaFire page.")
             htmlName = extractMediaFireFileName(html)
@@ -391,7 +445,7 @@ object AppUpdateManager {
         val sizeText = when {
             headerSizeBytes > 0L -> formatBytes(headerSizeBytes)
             !htmlSizeText.isNullOrBlank() -> htmlSizeText
-            else -> "Unknown size"
+            else -> "Ready to download"
         }
 
         return UpdatePackageInfo(
@@ -404,6 +458,57 @@ object AppUpdateManager {
         )
     }
 
+    private fun tryResolveGithubReleasePage(url: String): UpdatePackageInfo? {
+        val tagMatch = Regex(
+            "^https?://github\\.com/([^/]+)/([^/]+)/releases/(?:tag/([^/?#]+)|latest)(?:[/?#].*)?$",
+            RegexOption.IGNORE_CASE
+        ).find(url.trim()) ?: return null
+
+        val owner = tagMatch.groupValues[1]
+        val repo = tagMatch.groupValues[2]
+        val tag = tagMatch.groupValues[3]
+        val apiUrl = if (tag.isNotBlank()) {
+            "https://api.github.com/repos/$owner/$repo/releases/tags/$tag"
+        } else {
+            "https://api.github.com/repos/$owner/$repo/releases/latest"
+        }
+
+        val conn = (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 12_000
+            readTimeout = 15_000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "CopuleConnect-Updater")
+        }
+        return try {
+            if (conn.responseCode !in 200..299) return null
+            val jsonText = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(jsonText)
+            val assets = json.optJSONArray("assets") ?: return null
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name")
+                val dlUrl = asset.optString("browser_download_url")
+                val size = asset.optLong("size", 0L)
+                if (name.endsWith(".apk", ignoreCase = true) && dlUrl.startsWith("http")) {
+                    return UpdatePackageInfo(
+                        remoteVersion = "",
+                        sourcePageUrl = url,
+                        directDownloadUrl = dlUrl,
+                        fileName = name,
+                        totalBytes = size,
+                        fileSizeFormatted = if (size > 0L) formatBytes(size) else "Ready to download"
+                    )
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun fetchHtmlFollowingRedirects(initialUrl: String): String {
         var current = initialUrl
         repeat(6) {
@@ -412,12 +517,12 @@ object AppUpdateManager {
             if (code in 300..399) {
                 val next = conn.getHeaderField("Location")
                 conn.disconnect()
-                if (next.isNullOrBlank()) throw IllegalStateException("Broken redirect on MediaFire link.")
+                if (next.isNullOrBlank()) throw IllegalStateException("Broken redirect on page link.")
                 current = URL(URL(current), next).toString()
             } else {
                 try {
                     if (code !in 200..299) {
-                        throw IllegalStateException("MediaFire returned HTTP $code")
+                        throw IllegalStateException("Server returned HTTP $code")
                     }
                     return conn.inputStream.bufferedReader().use { it.readText() }
                 } finally {
@@ -425,11 +530,10 @@ object AppUpdateManager {
                 }
             }
         }
-        throw IllegalStateException("Too many redirects while loading MediaFire page.")
+        throw IllegalStateException("Too many redirects while loading download page.")
     }
 
     private fun extractMediaFireDirectUrl(html: String): String? {
-        // 1) Scrambled Base64 link inside downloadButton
         val scrambledMatch = Regex("""data-scrambled-url=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(html)
         if (scrambledMatch != null) {
             val encoded = scrambledMatch.groupValues[1].trim()
@@ -440,7 +544,6 @@ object AppUpdateManager {
                 return decoded
             }
         }
-        // 2) Direct href on id="downloadButton" (either attribute order)
         val btnHref1 = Regex(
             """<a[^>]*id=["']downloadButton["'][^>]*href=["'](https?://[^"']+)["']""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
@@ -453,7 +556,6 @@ object AppUpdateManager {
         ).find(html)?.groupValues?.getOrNull(1)
         if (!btnHref2.isNullOrBlank()) return btnHref2
 
-        // 3) Fallback direct MediaFire CDN URL regex
         return Regex("""https?://download[0-9]*\.mediafire\.com/[^"'\s<>]+""", RegexOption.IGNORE_CASE)
             .find(html)?.value
     }
@@ -479,18 +581,29 @@ object AppUpdateManager {
     }
 
     private fun probeDownloadMetadata(directUrl: String): Pair<String?, Long> {
-        var current = directUrl
-        repeat(4) {
-            val conn = openHttpConnection(current, method = "HEAD", acceptHtml = false)
+        // 1) Try GET Range: bytes=0-0 following all redirects (works even on GitHub/S3 pre-signed GET URLs)
+        openFollowingRedirects(directUrl, method = "GET", rangeHeader = "bytes=0-0")?.let { conn ->
             try {
                 val code = conn.responseCode
-                if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location")
-                    if (!loc.isNullOrBlank()) {
-                        current = URL(URL(current), loc).toString()
-                        return@repeat
+                if (code in 200..299) {
+                    val name = parseFilenameFromDisposition(conn.getHeaderField("Content-Disposition"))
+                    val contentRange = conn.getHeaderField("Content-Range")
+                    val rangeTotal = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull() ?: -1L
+                    val len = if (rangeTotal > 0L) rangeTotal else conn.getHeaderFieldLong("Content-Length", -1L)
+                    if (len > 0L || name != null) {
+                        return name to len
                     }
                 }
+            } catch (_: Exception) {
+            } finally {
+                conn.disconnect()
+            }
+        }
+
+        // 2) Fallback HEAD request following all redirects
+        openFollowingRedirects(directUrl, method = "HEAD", rangeHeader = null)?.let { conn ->
+            try {
+                val code = conn.responseCode
                 if (code in 200..299) {
                     val name = parseFilenameFromDisposition(conn.getHeaderField("Content-Disposition"))
                     val len = conn.getHeaderFieldLong("Content-Length", -1L)
@@ -504,26 +617,32 @@ object AppUpdateManager {
             }
         }
 
-        // Fallback Range GET 0-0 in case server blocks HEAD
-        val rangeConn = openHttpConnection(current, method = "GET", acceptHtml = false).apply {
-            setRequestProperty("Range", "bytes=0-0")
-        }
-        return try {
-            val code = rangeConn.responseCode
-            if (code in 200..299) {
-                val name = parseFilenameFromDisposition(rangeConn.getHeaderField("Content-Disposition"))
-                val contentRange = rangeConn.getHeaderField("Content-Range")
-                val rangeTotal = contentRange?.substringAfterLast('/')?.trim()?.toLongOrNull() ?: -1L
-                val len = if (rangeTotal > 0L) rangeTotal else rangeConn.getHeaderFieldLong("Content-Length", -1L)
-                name to len
-            } else {
-                null to -1L
+        return null to -1L
+    }
+
+    private fun openFollowingRedirects(
+        initialUrl: String,
+        method: String,
+        rangeHeader: String?
+    ): HttpURLConnection? {
+        var current = initialUrl
+        repeat(8) {
+            val conn = openHttpConnection(current, method = method, acceptHtml = false).apply {
+                if (rangeHeader != null) {
+                    setRequestProperty("Range", rangeHeader)
+                }
             }
-        } catch (_: Exception) {
-            null to -1L
-        } finally {
-            rangeConn.disconnect()
+            val code = conn.responseCode
+            if (code in 300..399) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) return null
+                current = URL(URL(current), loc).toString()
+            } else {
+                return conn
+            }
         }
+        return null
     }
 
     private fun parseFilenameFromDisposition(disposition: String?): String? {

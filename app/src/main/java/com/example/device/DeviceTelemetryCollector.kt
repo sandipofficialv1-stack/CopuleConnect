@@ -160,22 +160,27 @@ class DeviceTelemetryCollector(private val context: Context) {
         return on
     }
 
+    @Suppress("DEPRECATION")
     fun collectNetworkStatus(): String {
         val cm = connectivityManager ?: return "Disconnected"
-        val network = cm.activeNetwork ?: return "Disconnected"
-        val caps = cm.getNetworkCapabilities(network) ?: return "Disconnected"
-        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        val isValidated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } else {
-            true
+        fun hasWorkingTransport(caps: NetworkCapabilities?): Boolean {
+            if (caps == null) return false
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+            return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_LOWPAN))
         }
-        val notSuspended = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
-        } else {
-            true
+        val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        if (hasWorkingTransport(activeCaps)) return "Connected"
+        val fallbackConnected = try {
+            cm.allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net)) }
+        } catch (_: Exception) {
+            false
         }
-        return if (hasInternet && isValidated && notSuspended) "Connected" else "Disconnected"
+        return if (fallbackConnected) "Connected" else "Disconnected"
     }
 
     fun hasUsageAccess(): Boolean {

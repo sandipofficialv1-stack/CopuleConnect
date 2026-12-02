@@ -7,9 +7,12 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 import com.example.R
 import com.example.data.CopuleConnectRepository
+import com.example.data.LocalChatStore
 import com.example.data.PartnerConnection
+import com.example.data.PartnerMessage
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +52,7 @@ class MessageReplyReceiver : BroadcastReceiver() {
                 val dbId = appCtx.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(dbId)
                 val repo = CopuleConnectRepository(db)
+                val chatStore = LocalChatStore.get(appCtx, currentUser.uid)
 
                 val myName = try {
                     db.collection("users").document(currentUser.uid).get().await()
@@ -67,30 +71,36 @@ class MessageReplyReceiver : BroadcastReceiver() {
                     memberUids = memberUids
                 )
 
-                // Mark unread incoming messages as read since the user replied
+                // Save & mark unread incoming messages as read since the user replied
                 val unreadSnap = db.collection("connections").document(connectionId)
                     .collection("messages")
                     .whereArrayContains("memberUids", currentUser.uid)
                     .get()
                     .await()
+                val fetchedMsgs = unreadSnap.toObjects(
+                    PartnerMessage::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                if (fetchedMsgs.isNotEmpty()) {
+                    chatStore.upsertMessages(connectionId, fetchedMsgs)
+                }
                 val now = System.currentTimeMillis()
-                unreadSnap.documents.forEach { doc ->
-                    val senderId = doc.getString("senderId")
-                    val readAt = doc.getLong("readAtMillis") ?: 0L
-                    if (senderId != currentUser.uid && readAt == 0L) {
-                        repo.markMessagesRead(connectionId, listOf(doc.id), now)
+                fetchedMsgs.forEach { msg ->
+                    if (msg.senderId != currentUser.uid && msg.readAtMillis == 0L) {
+                        chatStore.markMessageReadLocally(connectionId, msg.id, now)
+                        repo.markMessagesRead(connectionId, listOf(msg.id), now)
                     }
                 }
 
-                repo.sendMessage(activeConn, myName, replyText)
+                repo.sendMessage(activeConn, myName, replyText).onSuccess { sent ->
+                    chatStore.upsertMessages(connectionId, listOf(sent))
+                }
 
-                // Update notification briefly to confirm reply sent, then cancel
                 try {
                     NotificationManagerCompat.from(appCtx).cancel(notificationId)
                 } catch (_: Exception) {
                 }
             } catch (_: Exception) {
-                // Ignore transient errors in background receiver; still show/cancel safely
                 try {
                     PartnerNotificationHelper(appCtx).showNotification(
                         title = "Message to $partnerName",

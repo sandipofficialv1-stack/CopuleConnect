@@ -2,102 +2,38 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Authenticated user profile, unique CC connection code, Love Points balance & tasks, and live device heartbeat telemetry.",
+      "description": "Minimal authenticated user identity document storing only display name, optional Gmail/email, and CC connection code.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "displayName": { "type": "string" },
         "email": { "type": "string" },
-        "signInMethod": { "type": "string" },
         "connectionCode": { "type": "string" },
-        "lovePoints": { "type": "integer" },
-        "lovePointsExpiresAtMillis": { "type": "integer" },
-        "starterClaimed": { "type": "boolean" },
-        "welcomeBonusClaimed": { "type": "boolean" },
-        "newConnectionMilestoneClaimed": { "type": "boolean" },
-        "connectPartnerMilestoneClaimed": { "type": "boolean" },
-        "dailyResetDay": { "type": "string" },
-        "dailyFileManagerSeconds": { "type": "integer" },
-        "dailyFileManagerClaimed": { "type": "boolean" },
-        "dailyRingSessionsCount": { "type": "integer" },
-        "dailyRingSessionsClaimed": { "type": "boolean" },
-        "dailyAdminLoginsCount": { "type": "integer" },
-        "dailyAdminLoginsClaimed": { "type": "boolean" },
-        "dailyAppUseSeconds": { "type": "integer" },
-        "dailyAppUseClaimed": { "type": "boolean" },
-        "dailyMessageSeconds": { "type": "integer" },
-        "dailyMessageClaimed": { "type": "boolean" },
-        "adminUsername": { "type": "string" },
-        "adminPasswordHash": { "type": "string" },
-        "adminSalt": { "type": "string" },
-        "deviceName": { "type": "string" },
-        "deviceModel": { "type": "string" },
-        "androidVersion": { "type": "string" },
-        "batteryPercent": { "type": "integer" },
-        "screenOn": { "type": "boolean" },
-        "networkStatus": { "type": "string" },
-        "onlineStatus": { "type": "string" },
-        "foregroundAppName": { "type": "string" },
-        "totalScreenTimeMinutes": { "type": "integer" },
-        "usedAppsCount": { "type": "integer" },
-        "permissionsGrantedMap": { "type": "object" },
-        "lastActiveMillis": { "type": "integer" },
-        "lastSyncMillis": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
         "userId",
         "displayName",
-        "signInMethod",
         "connectionCode",
-        "lovePoints",
-        "lovePointsExpiresAtMillis",
-        "starterClaimed",
-        "welcomeBonusClaimed",
-        "newConnectionMilestoneClaimed",
-        "connectPartnerMilestoneClaimed",
-        "dailyResetDay",
-        "dailyFileManagerSeconds",
-        "dailyFileManagerClaimed",
-        "dailyRingSessionsCount",
-        "dailyRingSessionsClaimed",
-        "dailyAdminLoginsCount",
-        "dailyAdminLoginsClaimed",
-        "dailyAppUseSeconds",
-        "dailyAppUseClaimed",
-        "dailyMessageSeconds",
-        "dailyMessageClaimed",
-        "deviceName",
-        "deviceModel",
-        "androidVersion",
-        "batteryPercent",
-        "screenOn",
-        "networkStatus",
-        "onlineStatus",
-        "foregroundAppName",
-        "totalScreenTimeMinutes",
-        "usedAppsCount",
-        "permissionsGrantedMap",
-        "lastActiveMillis",
-        "lastSyncMillis",
         "createdAt",
         "updatedAt"
       ]
     },
     "ConnectionCode": {
       "title": "ConnectionCode",
-      "description": "Direct single-document lookup entry mapping a CC-... connection code to its owner.",
+      "description": "Direct single-document lookup entry mapping a CC-... connection code to its owner UID, name, and 1-slot lock.",
       "type": "object",
       "properties": {
         "code": { "type": "string" },
         "ownerUid": { "type": "string" },
         "ownerName": { "type": "string" },
-        "ownerDeviceName": { "type": "string" },
+        "activeOwnerCount": { "type": "integer" },
+        "activeOwnerInitiatorUid": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["code", "ownerUid", "ownerName", "ownerDeviceName", "createdAt", "updatedAt"]
+      "required": ["code", "ownerUid", "ownerName", "createdAt", "updatedAt"]
     },
     "PartnerConnection": {
       "title": "PartnerConnection",
@@ -109,9 +45,14 @@
         "ownerUid": { "type": "string" },
         "ownerName": { "type": "string" },
         "partnerNickname": { "type": "string" },
+        "ownerPartnerNickname": { "type": "string" },
         "ownerCode": { "type": "string" },
         "memberUids": { "type": "array" },
         "status": { "type": "string", "enum": ["ACTIVE", "DISCONNECTED"] },
+        "disconnectRequestStatus": { "type": "string", "enum": ["NONE", "PENDING", "APPROVED", "REJECTED"] },
+        "disconnectRequestedBy": { "type": "string" },
+        "disconnectRequestedAtMillis": { "type": "integer" },
+        "disconnectRespondedAtMillis": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -128,25 +69,42 @@
         "updatedAt"
       ]
     },
-    "TelemetrySnapshot": {
-      "title": "TelemetrySnapshot",
-      "description": "Authorized device telemetry category snapshot synced by the user and readable by active connected partners.",
+    "RelayPacket": {
+      "title": "RelayPacket",
+      "description": "Ephemeral live presence or on-demand telemetry packet deleted immediately once consumed by the connected partner.",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
-        "category": { "type": "string", "enum": ["usage", "appList", "contacts", "callLog", "files"] },
-        "totalCount": { "type": "integer" },
-        "totalScreenTimeMinutes": { "type": "integer" },
-        "foregroundAppName": { "type": "string" },
-        "dateLabel": { "type": "string" },
-        "items": { "type": "array" },
+        "connectionId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "packetType": { "type": "string", "enum": ["PRESENCE", "REQ_TELEMETRY", "RESP_TELEMETRY"] },
+        "category": { "type": "string", "enum": ["presence", "usage", "appList", "contacts", "callLog", "files", "all"] },
+        "batchId": { "type": "string" },
+        "chunkIndex": { "type": "integer" },
+        "totalChunks": { "type": "integer" },
+        "payloadJson": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "category", "totalCount", "items", "updatedAt"]
+      "required": [
+        "connectionId",
+        "senderId",
+        "targetUid",
+        "memberUids",
+        "packetType",
+        "category",
+        "batchId",
+        "chunkIndex",
+        "totalChunks",
+        "payloadJson",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "PartnerMessage": {
       "title": "PartnerMessage",
-      "description": "Private chat message within a partner connection.",
+      "description": "Ephemeral chat delivery record deleted from Firestore once delivered/read and stored on-device.",
       "type": "object",
       "properties": {
         "connectionId": { "type": "string" },
@@ -154,6 +112,8 @@
         "senderName": { "type": "string" },
         "memberUids": { "type": "array" },
         "text": { "type": "string" },
+        "deliveredAtMillis": { "type": "integer" },
+        "readAtMillis": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -161,7 +121,7 @@
     },
     "PartnerEvent": {
       "title": "PartnerEvent",
-      "description": "Real-time companion trigger (Ring Partner, Bottom Popup Nudge, Authorized Link Opener, System Notice).",
+      "description": "Ephemeral real-time companion trigger (Ring Partner, Bottom Popup Nudge, Link Opener, Disconnect notice).",
       "type": "object",
       "properties": {
         "connectionId": { "type": "string" },
@@ -169,9 +129,10 @@
         "senderName": { "type": "string" },
         "targetUid": { "type": "string" },
         "memberUids": { "type": "array" },
-        "eventType": { "type": "string", "enum": ["RING_START", "RING_STOP", "NUDGE", "OPEN_LINK", "SYSTEM"] },
+        "eventType": { "type": "string", "enum": ["RING_START", "RING_STOP", "NUDGE", "OPEN_LINK", "DISCONNECT_REQUEST", "DISCONNECT_RESPONSE", "SYSTEM"] },
         "payloadText": { "type": "string" },
         "url": { "type": "string" },
+        "respectDeviceMode": { "type": "boolean" },
         "acknowledged": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -193,27 +154,27 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User profile, Love Points & rewards state, and live device heartbeat."
-    },
-    "/users/{userId}/telemetry/{category}": {
-      "schema": { "$ref": "#/entities/TelemetrySnapshot" },
-      "description": "Synced usage, appList, contacts, callLog, and files snapshots."
+      "description": "Minimal user identity: name, email, and unique CC-... connection code only."
     },
     "/connectionCodes/{code}": {
       "schema": { "$ref": "#/entities/ConnectionCode" },
-      "description": "Single-doc CC-... connection code directory."
+      "description": "Single-doc CC-... connection code pairing directory."
     },
     "/connections/{connectionId}": {
       "schema": { "$ref": "#/entities/PartnerConnection" },
       "description": "Direct partner connection links keyed by initiatorUid_ownerUid."
     },
+    "/connections/{connectionId}/relay/{packetId}": {
+      "schema": { "$ref": "#/entities/RelayPacket" },
+      "description": "Ephemeral live presence & on-demand telemetry packets cleaned immediately after delivery."
+    },
     "/connections/{connectionId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/PartnerMessage" },
-      "description": "Private live chat messages between connected partners."
+      "description": "Ephemeral chat delivery channel between connected partners."
     },
     "/connections/{connectionId}/events/{eventId}": {
       "schema": { "$ref": "#/entities/PartnerEvent" },
-      "description": "Real-time Ring Partner, Nudge popup, Link Opener, and notification events."
+      "description": "Ephemeral Ring Partner, Nudge popup, Link Opener, and notification events."
     }
   }
 }

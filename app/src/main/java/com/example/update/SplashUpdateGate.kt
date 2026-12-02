@@ -7,6 +7,13 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -252,7 +259,15 @@ fun SplashUpdateGate(
         closeApplication(context)
     }
 
-    when (val state = gateState) {
+    AnimatedContent(
+        targetState = gateState,
+        transitionSpec = {
+            (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240))) togetherWith
+                (fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180)))
+        },
+        label = "splash_update_gate_transition"
+    ) { state ->
+    when (state) {
         is UpdateGateState.CheckingInitial -> {
             SplashSessionScreen(statusText = "Checking network & app version...")
         }
@@ -652,5 +667,6 @@ fun SplashUpdateGate(
                 }
             }
         }
+    }
     }
 }

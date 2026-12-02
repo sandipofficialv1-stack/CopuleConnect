@@ -169,7 +169,7 @@ fun DeviceInformationScreen(
             )
         } else {
             val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
-            val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs) ?: false
+            val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs, myProfile) ?: false
             val isCharging = partnerProfile?.batteryCharging == true
             val isOnline = (partnerProfile?.onlineStatus == "ONLINE") && !isNetworkDisconnected
             val battery = partnerProfile?.batteryPercent ?: 100

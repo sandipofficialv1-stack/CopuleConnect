@@ -72,7 +72,7 @@ object ActiveAudioController {
             }
         } else {
             val hasDndAccess = nm?.isNotificationPolicyAccessGranted == true
-            if (hasDndAccess && nm != null) {
+            if (hasDndAccess) {
                 try {
                     val currentFilter = nm.currentInterruptionFilter
                     if (currentFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
@@ -409,7 +409,7 @@ class PartnerNotificationHelper(private val context: Context) {
         }
 
         return NotificationCompat.Builder(context, CHANNEL_SYNC)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_copule)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -496,13 +496,13 @@ class PartnerNotificationHelper(private val context: Context) {
         )
 
         val replyAction = NotificationCompat.Action.Builder(
-            R.drawable.ic_launcher_foreground,
+            R.drawable.ic_stat_copule,
             "Reply",
             replyPi
         ).addRemoteInput(remoteInput).setAllowGeneratedReplies(true).build()
 
         val notification = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_copule)
             .setContentTitle(partnerName)
             .setContentText(messageText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(messageText))
@@ -553,7 +553,7 @@ class PartnerNotificationHelper(private val context: Context) {
 
         val channel = if (respectDeviceMode) CHANNEL_RING_RESPECT else CHANNEL_ALERTS
         val notification = NotificationCompat.Builder(context, channel)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_copule)
             .setContentTitle("Ring Partner Alert")
             .setContentText("$senderName is ringing your phone!")
             .setPriority(NotificationCompat.PRIORITY_MAX)
@@ -594,7 +594,7 @@ class PartnerNotificationHelper(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_copule)
             .setContentTitle(title)
             .setContentText(messageText)
             .setStyle(NotificationCompat.BigTextStyle().bigText(messageText))
@@ -632,7 +632,7 @@ class PartnerNotificationHelper(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val notification = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_copule)
             .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)

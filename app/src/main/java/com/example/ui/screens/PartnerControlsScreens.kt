@@ -47,7 +47,7 @@ import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.InsertDriveFile
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -361,7 +361,7 @@ private fun iconForFile(file: SharedFileEntry) = when {
     file.mimeType.startsWith("video/", ignoreCase = true) -> Icons.Rounded.VideoFile
     file.mimeType.startsWith("audio/", ignoreCase = true) -> Icons.Rounded.AudioFile
     file.matchesCategory(FileCategoryFilter.DOCS) -> Icons.Rounded.Description
-    else -> Icons.Rounded.InsertDriveFile
+    else -> Icons.AutoMirrored.Rounded.InsertDriveFile
 }
 
 @Composable
@@ -811,7 +811,7 @@ private fun InBuiltFileViewerDialog(
                                         modifier = Modifier.padding(16.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.InsertDriveFile,
+                                            imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
                                             contentDescription = null,
                                             tint = PinkPrimary,
                                             modifier = Modifier.size(56.dp)

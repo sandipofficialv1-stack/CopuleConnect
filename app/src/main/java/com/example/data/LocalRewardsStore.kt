@@ -1,0 +1,579 @@
+package com.example.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.google.firebase.Timestamp
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+data class LocalRewardsState(
+    val lovePoints: Int = 0,
+    val lovePointsExpiresAtMillis: Long = 0L,
+    val starterClaimed: Boolean = false,
+    val welcomeBonusClaimed: Boolean = false,
+    val newConnectionMilestoneClaimed: Boolean = false,
+    val connectPartnerMilestoneClaimed: Boolean = false,
+    val dailyResetDay: String = "",
+    val dailyFileManagerSeconds: Int = 0,
+    val dailyFileManagerClaimed: Boolean = false,
+    val dailyRingSessionsCount: Int = 0,
+    val dailyRingSessionsClaimed: Boolean = false,
+    val dailyAdminLoginsCount: Int = 0,
+    val dailyAdminLoginsClaimed: Boolean = false,
+    val dailyAppUseSeconds: Int = 0,
+    val dailyAppUseClaimed: Boolean = false,
+    val dailyMessageSeconds: Int = 0,
+    val dailyMessageClaimed: Boolean = false
+) {
+    fun hasActiveLovePoints(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        return lovePoints > 0 && lovePointsExpiresAtMillis > nowMillis
+    }
+}
+
+class LocalRewardsStore private constructor(
+    context: Context,
+    private val uid: String
+) {
+    companion object {
+        private val instances = ConcurrentHashMap<String, LocalRewardsStore>()
+
+        fun get(context: Context, uid: String): LocalRewardsStore {
+            return instances.getOrPut(uid) {
+                LocalRewardsStore(context.applicationContext, uid)
+            }
+        }
+
+        fun todayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    }
+
+    private val prefs: SharedPreferences = context.getSharedPreferences(
+        "copule_rewards_$uid",
+        Context.MODE_PRIVATE
+    )
+    private val mutex = Mutex()
+    private val _state = MutableStateFlow(readStateLocked())
+    val state: StateFlow<LocalRewardsState> = _state.asStateFlow()
+
+    private fun readStateLocked(): LocalRewardsState {
+        val today = todayKey()
+        val storedDay = prefs.getString("dailyResetDay", "") ?: ""
+        val sameDay = storedDay == today
+        val raw = LocalRewardsState(
+            lovePoints = prefs.getInt("lovePoints", 0).coerceIn(0, 100_000),
+            lovePointsExpiresAtMillis = prefs.getLong("lovePointsExpiresAtMillis", 0L).coerceAtLeast(0L),
+            starterClaimed = prefs.getBoolean("starterClaimed", false),
+            welcomeBonusClaimed = prefs.getBoolean("welcomeBonusClaimed", false),
+            newConnectionMilestoneClaimed = prefs.getBoolean("newConnectionMilestoneClaimed", false),
+            connectPartnerMilestoneClaimed = prefs.getBoolean("connectPartnerMilestoneClaimed", false),
+            dailyResetDay = today,
+            dailyFileManagerSeconds = if (sameDay) prefs.getInt("dailyFileManagerSeconds", 0).coerceAtLeast(0) else 0,
+            dailyFileManagerClaimed = sameDay && prefs.getBoolean("dailyFileManagerClaimed", false),
+            dailyRingSessionsCount = if (sameDay) prefs.getInt("dailyRingSessionsCount", 0).coerceAtLeast(0) else 0,
+            dailyRingSessionsClaimed = sameDay && prefs.getBoolean("dailyRingSessionsClaimed", false),
+            dailyAdminLoginsCount = if (sameDay) prefs.getInt("dailyAdminLoginsCount", 0).coerceAtLeast(0) else 0,
+            dailyAdminLoginsClaimed = sameDay && prefs.getBoolean("dailyAdminLoginsClaimed", false),
+            dailyAppUseSeconds = if (sameDay) prefs.getInt("dailyAppUseSeconds", 0).coerceAtLeast(0) else 0,
+            dailyAppUseClaimed = sameDay && prefs.getBoolean("dailyAppUseClaimed", false),
+            dailyMessageSeconds = if (sameDay) prefs.getInt("dailyMessageSeconds", 0).coerceAtLeast(0) else 0,
+            dailyMessageClaimed = sameDay && prefs.getBoolean("dailyMessageClaimed", false)
+        )
+        if (!sameDay) {
+            writeStateLocked(raw)
+        }
+        return raw
+    }
+
+    private fun writeStateLocked(next: LocalRewardsState) {
+        prefs.edit()
+            .putInt("lovePoints", next.lovePoints.coerceIn(0, 100_000))
+            .putLong("lovePointsExpiresAtMillis", next.lovePointsExpiresAtMillis.coerceAtLeast(0L))
+            .putBoolean("starterClaimed", next.starterClaimed)
+            .putBoolean("welcomeBonusClaimed", next.welcomeBonusClaimed)
+            .putBoolean("newConnectionMilestoneClaimed", next.newConnectionMilestoneClaimed)
+            .putBoolean("connectPartnerMilestoneClaimed", next.connectPartnerMilestoneClaimed)
+            .putString("dailyResetDay", next.dailyResetDay)
+            .putInt("dailyFileManagerSeconds", next.dailyFileManagerSeconds.coerceAtLeast(0))
+            .putBoolean("dailyFileManagerClaimed", next.dailyFileManagerClaimed)
+            .putInt("dailyRingSessionsCount", next.dailyRingSessionsCount.coerceAtLeast(0))
+            .putBoolean("dailyRingSessionsClaimed", next.dailyRingSessionsClaimed)
+            .putInt("dailyAdminLoginsCount", next.dailyAdminLoginsCount.coerceAtLeast(0))
+            .putBoolean("dailyAdminLoginsClaimed", next.dailyAdminLoginsClaimed)
+            .putInt("dailyAppUseSeconds", next.dailyAppUseSeconds.coerceAtLeast(0))
+            .putBoolean("dailyAppUseClaimed", next.dailyAppUseClaimed)
+            .putInt("dailyMessageSeconds", next.dailyMessageSeconds.coerceAtLeast(0))
+            .putBoolean("dailyMessageClaimed", next.dailyMessageClaimed)
+            .apply()
+        _state.value = next
+    }
+
+    suspend fun migrateFromLegacyFirestoreMap(raw: Map<String, Any?>) {
+        if (prefs.getBoolean("legacy_migrated", false)) return
+        mutex.withLock {
+            if (prefs.getBoolean("legacy_migrated", false)) return
+            val cur = readStateLocked()
+            val today = cur.dailyResetDay
+            val rawDay = raw["dailyResetDay"] as? String
+            val sameDay = rawDay == today
+            val fsPoints = (raw["lovePoints"] as? Number)?.toInt()?.coerceIn(0, 100_000) ?: 0
+            val fsExpiry = (raw["lovePointsExpiresAtMillis"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+            val next = cur.copy(
+                lovePoints = maxOf(cur.lovePoints, fsPoints),
+                lovePointsExpiresAtMillis = maxOf(cur.lovePointsExpiresAtMillis, fsExpiry),
+                starterClaimed = cur.starterClaimed || (raw["starterClaimed"] as? Boolean == true),
+                welcomeBonusClaimed = cur.welcomeBonusClaimed || (raw["welcomeBonusClaimed"] as? Boolean == true),
+                newConnectionMilestoneClaimed = cur.newConnectionMilestoneClaimed || (raw["newConnectionMilestoneClaimed"] as? Boolean == true),
+                connectPartnerMilestoneClaimed = cur.connectPartnerMilestoneClaimed || (raw["connectPartnerMilestoneClaimed"] as? Boolean == true),
+                dailyFileManagerSeconds = maxOf(cur.dailyFileManagerSeconds, if (sameDay) (raw["dailyFileManagerSeconds"] as? Number)?.toInt() ?: 0 else 0),
+                dailyFileManagerClaimed = cur.dailyFileManagerClaimed || (sameDay && raw["dailyFileManagerClaimed"] as? Boolean == true),
+                dailyRingSessionsCount = maxOf(cur.dailyRingSessionsCount, if (sameDay) (raw["dailyRingSessionsCount"] as? Number)?.toInt() ?: 0 else 0),
+                dailyRingSessionsClaimed = cur.dailyRingSessionsClaimed || (sameDay && raw["dailyRingSessionsClaimed"] as? Boolean == true),
+                dailyAdminLoginsCount = maxOf(cur.dailyAdminLoginsCount, if (sameDay) (raw["dailyAdminLoginsCount"] as? Number)?.toInt() ?: 0 else 0),
+                dailyAdminLoginsClaimed = cur.dailyAdminLoginsClaimed || (sameDay && raw["dailyAdminLoginsClaimed"] as? Boolean == true),
+                dailyAppUseSeconds = maxOf(cur.dailyAppUseSeconds, if (sameDay) (raw["dailyAppUseSeconds"] as? Number)?.toInt() ?: 0 else 0),
+                dailyAppUseClaimed = cur.dailyAppUseClaimed || (sameDay && raw["dailyAppUseClaimed"] as? Boolean == true),
+                dailyMessageSeconds = maxOf(cur.dailyMessageSeconds, if (sameDay) (raw["dailyMessageSeconds"] as? Number)?.toInt() ?: 0 else 0),
+                dailyMessageClaimed = cur.dailyMessageClaimed || (sameDay && raw["dailyMessageClaimed"] as? Boolean == true)
+            )
+            writeStateLocked(next)
+            prefs.edit().putBoolean("legacy_migrated", true).apply()
+        }
+    }
+
+    suspend fun claimMilestone(
+        claimField: String,
+        addedPoints: Int,
+        alreadyClaimedMessage: String
+    ): Result<Unit> = mutex.withLock {
+        val cur = readStateLocked()
+        val alreadyClaimed = when (claimField) {
+            "starterClaimed" -> cur.starterClaimed
+            "welcomeBonusClaimed" -> cur.welcomeBonusClaimed
+            "newConnectionMilestoneClaimed" -> cur.newConnectionMilestoneClaimed
+            "connectPartnerMilestoneClaimed" -> cur.connectPartnerMilestoneClaimed
+            else -> false
+        }
+        if (alreadyClaimed) {
+            return Result.failure(IllegalStateException(alreadyClaimedMessage))
+        }
+        val nowMs = System.currentTimeMillis()
+        val baseExpiry = maxOf(nowMs, cur.lovePointsExpiresAtMillis)
+        val addedMillis = ((addedPoints.toDouble() / 30.0) * 86_400_000.0).toLong()
+        val newPoints = (cur.lovePoints + addedPoints).coerceIn(0, 100_000)
+        val newExpiry = if (addedPoints > 0) baseExpiry + addedMillis else cur.lovePointsExpiresAtMillis
+
+        val next = when (claimField) {
+            "starterClaimed" -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                starterClaimed = true
+            )
+            "welcomeBonusClaimed" -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                welcomeBonusClaimed = true
+            )
+            "newConnectionMilestoneClaimed" -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                newConnectionMilestoneClaimed = true
+            )
+            "connectPartnerMilestoneClaimed" -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                connectPartnerMilestoneClaimed = true
+            )
+            else -> return Result.failure(IllegalArgumentException("Unknown reward key: $claimField"))
+        }
+        writeStateLocked(next)
+        Result.success(Unit)
+    }
+
+    suspend fun claimDailyTask(task: DailyTaskReward): Result<Unit> = mutex.withLock {
+        val cur = readStateLocked()
+        val (progress, claimed) = when (task) {
+            DailyTaskReward.FILE_MANAGER -> cur.dailyFileManagerSeconds to cur.dailyFileManagerClaimed
+            DailyTaskReward.RING_PARTNER -> cur.dailyRingSessionsCount to cur.dailyRingSessionsClaimed
+            DailyTaskReward.ADMIN_LOGIN -> cur.dailyAdminLoginsCount to cur.dailyAdminLoginsClaimed
+            DailyTaskReward.APP_USE -> cur.dailyAppUseSeconds to cur.dailyAppUseClaimed
+            DailyTaskReward.MESSAGE_USE -> cur.dailyMessageSeconds to cur.dailyMessageClaimed
+        }
+        if (claimed) {
+            return Result.failure(IllegalStateException("${task.title} already claimed today."))
+        }
+        if (progress < task.targetValue) {
+            return Result.failure(IllegalStateException("Complete ${task.title} before claiming."))
+        }
+        val nowMs = System.currentTimeMillis()
+        val baseExpiry = maxOf(nowMs, cur.lovePointsExpiresAtMillis)
+        val addedMillis = ((task.rewardPoints.toDouble() / 30.0) * 86_400_000.0).toLong()
+        val newPoints = (cur.lovePoints + task.rewardPoints).coerceIn(0, 100_000)
+        val newExpiry = baseExpiry + addedMillis
+
+        val next = when (task) {
+            DailyTaskReward.FILE_MANAGER -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                dailyFileManagerClaimed = true
+            )
+            DailyTaskReward.RING_PARTNER -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                dailyRingSessionsClaimed = true
+            )
+            DailyTaskReward.ADMIN_LOGIN -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                dailyAdminLoginsClaimed = true
+            )
+            DailyTaskReward.APP_USE -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                dailyAppUseClaimed = true
+            )
+            DailyTaskReward.MESSAGE_USE -> cur.copy(
+                lovePoints = newPoints,
+                lovePointsExpiresAtMillis = newExpiry,
+                dailyMessageClaimed = true
+            )
+        }
+        writeStateLocked(next)
+        Result.success(Unit)
+    }
+
+    suspend fun incrementCounters(
+        appDeltaSec: Int = 0,
+        fileDeltaSec: Int = 0,
+        msgDeltaSec: Int = 0,
+        ringDelta: Int = 0,
+        adminDelta: Int = 0
+    ) = mutex.withLock {
+        val cur = readStateLocked()
+        val nextApp = (cur.dailyAppUseSeconds + appDeltaSec.coerceAtLeast(0)).coerceAtMost(86_400)
+        val nextFile = (cur.dailyFileManagerSeconds + fileDeltaSec.coerceAtLeast(0)).coerceAtMost(86_400)
+        val nextMsg = (cur.dailyMessageSeconds + msgDeltaSec.coerceAtLeast(0)).coerceAtMost(86_400)
+        val nextRing = (cur.dailyRingSessionsCount + ringDelta.coerceAtLeast(0)).coerceAtMost(500)
+        val nextAdmin = (cur.dailyAdminLoginsCount + adminDelta.coerceAtLeast(0)).coerceAtMost(100)
+        if (nextApp == cur.dailyAppUseSeconds &&
+            nextFile == cur.dailyFileManagerSeconds &&
+            nextMsg == cur.dailyMessageSeconds &&
+            nextRing == cur.dailyRingSessionsCount &&
+            nextAdmin == cur.dailyAdminLoginsCount
+        ) {
+            return
+        }
+        writeStateLocked(
+            cur.copy(
+                dailyAppUseSeconds = nextApp,
+                dailyFileManagerSeconds = nextFile,
+                dailyMessageSeconds = nextMsg,
+                dailyRingSessionsCount = nextRing,
+                dailyAdminLoginsCount = nextAdmin
+            )
+        )
+    }
+
+    suspend fun ensureDailyFresh() = mutex.withLock {
+        val cur = readStateLocked()
+        if (_state.value != cur) {
+            _state.value = cur
+        }
+    }
+}
+
+class LocalChatStore private constructor(
+    context: Context,
+    private val uid: String
+) {
+    companion object {
+        private val instances = ConcurrentHashMap<String, LocalChatStore>()
+
+        fun get(context: Context, uid: String): LocalChatStore {
+            return instances.getOrPut(uid) {
+                LocalChatStore(context.applicationContext, uid)
+            }
+        }
+    }
+
+    private val prefs: SharedPreferences = context.getSharedPreferences(
+        "copule_chat_$uid",
+        Context.MODE_PRIVATE
+    )
+    private val lock = Any()
+    private val _messagesByConn = MutableStateFlow<Map<String, List<PartnerMessage>>>(emptyMap())
+    val messagesByConn: StateFlow<Map<String, List<PartnerMessage>>> = _messagesByConn.asStateFlow()
+
+    private val _eventsByConn = MutableStateFlow<Map<String, List<PartnerEvent>>>(emptyMap())
+    val eventsByConn: StateFlow<Map<String, List<PartnerEvent>>> = _eventsByConn.asStateFlow()
+
+    fun loadMessages(connectionId: String): List<PartnerMessage> {
+        synchronized(lock) {
+            val existing = _messagesByConn.value[connectionId]
+            if (existing != null) return existing
+            val raw = prefs.getString("msgs_$connectionId", null) ?: return emptyList()
+            val list = parseMessages(raw)
+            _messagesByConn.update { it + (connectionId to list) }
+            return list
+        }
+    }
+
+    fun upsertMessages(connectionId: String, incoming: List<PartnerMessage>) {
+        if (incoming.isEmpty()) return
+        synchronized(lock) {
+            val current = loadMessages(connectionId)
+            val byId = LinkedHashMap<String, PartnerMessage>()
+            current.forEach { if (it.id.isNotBlank()) byId[it.id] = it }
+            incoming.forEach { msg ->
+                if (msg.id.isBlank()) return@forEach
+                val prev = byId[msg.id]
+                val merged = if (prev != null) {
+                    msg.copy(
+                        deliveredAtMillis = maxOf(prev.deliveredAtMillis, msg.deliveredAtMillis),
+                        readAtMillis = maxOf(prev.readAtMillis, msg.readAtMillis),
+                        createdAt = msg.createdAt ?: prev.createdAt,
+                        updatedAt = msg.updatedAt ?: prev.updatedAt
+                    )
+                } else {
+                    msg
+                }
+                byId[msg.id] = merged
+            }
+            val sorted = byId.values
+                .sortedBy { it.createdAt?.toDate()?.time ?: System.currentTimeMillis() }
+                .takeLast(250)
+            saveMessagesLocked(connectionId, sorted)
+        }
+    }
+
+    fun markMessageReadLocally(connectionId: String, msgId: String, timestampMs: Long) {
+        synchronized(lock) {
+            val current = loadMessages(connectionId)
+            var changed = false
+            val updated = current.map { msg ->
+                if (msg.id == msgId) {
+                    changed = true
+                    msg.copy(
+                        deliveredAtMillis = maxOf(msg.deliveredAtMillis, timestampMs),
+                        readAtMillis = maxOf(msg.readAtMillis, timestampMs)
+                    )
+                } else msg
+            }
+            if (changed) saveMessagesLocked(connectionId, updated)
+        }
+    }
+
+    private fun saveMessagesLocked(connectionId: String, list: List<PartnerMessage>) {
+        val arr = JSONArray()
+        list.forEach { m ->
+            val obj = JSONObject()
+            obj.put("id", m.id)
+            obj.put("connectionId", m.connectionId)
+            obj.put("senderId", m.senderId)
+            obj.put("senderName", m.senderName)
+            obj.put("memberUids", JSONArray(m.memberUids))
+            obj.put("text", m.text)
+            obj.put("deliveredAtMillis", m.deliveredAtMillis)
+            obj.put("readAtMillis", m.readAtMillis)
+            obj.put("createdMs", m.createdAt?.toDate()?.time ?: System.currentTimeMillis())
+            arr.put(obj)
+        }
+        prefs.edit().putString("msgs_$connectionId", arr.toString()).apply()
+        _messagesByConn.update { it + (connectionId to list) }
+    }
+
+    private fun parseMessages(raw: String): List<PartnerMessage> {
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<PartnerMessage>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val membersArr = obj.optJSONArray("memberUids")
+                val members = if (membersArr != null) {
+                    (0 until membersArr.length()).mapNotNull { membersArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                } else emptyList()
+                val createdMs = obj.optLong("createdMs", 0L)
+                val ts = if (createdMs > 0L) Timestamp(Date(createdMs)) else null
+                list.add(
+                    PartnerMessage(
+                        id = obj.optString("id"),
+                        connectionId = obj.optString("connectionId"),
+                        senderId = obj.optString("senderId"),
+                        senderName = obj.optString("senderName"),
+                        memberUids = members,
+                        text = obj.optString("text"),
+                        deliveredAtMillis = obj.optLong("deliveredAtMillis", 0L),
+                        readAtMillis = obj.optLong("readAtMillis", 0L),
+                        createdAt = ts,
+                        updatedAt = ts
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun loadEvents(connectionId: String): List<PartnerEvent> {
+        synchronized(lock) {
+            val existing = _eventsByConn.value[connectionId]
+            if (existing != null) return existing
+            val raw = prefs.getString("evts_$connectionId", null) ?: return emptyList()
+            val list = parseEvents(raw)
+            _eventsByConn.update { it + (connectionId to list) }
+            return list
+        }
+    }
+
+    fun upsertEvents(connectionId: String, incoming: List<PartnerEvent>) {
+        if (incoming.isEmpty()) return
+        synchronized(lock) {
+            val current = loadEvents(connectionId)
+            val byId = LinkedHashMap<String, PartnerEvent>()
+            current.forEach { if (it.id.isNotBlank()) byId[it.id] = it }
+            incoming.forEach { evt ->
+                if (evt.id.isNotBlank()) {
+                    byId[evt.id] = evt
+                }
+            }
+            val sorted = byId.values
+                .sortedByDescending { it.createdAt?.toDate()?.time ?: System.currentTimeMillis() }
+                .take(80)
+            saveEventsLocked(connectionId, sorted)
+        }
+    }
+
+    fun markEventAcknowledged(connectionId: String, eventId: String) {
+        synchronized(lock) {
+            val current = loadEvents(connectionId)
+            var changed = false
+            val updated = current.map { evt ->
+                if (evt.id == eventId && !evt.acknowledged) {
+                    changed = true
+                    evt.copy(acknowledged = true)
+                } else evt
+            }
+            if (changed) saveEventsLocked(connectionId, updated)
+        }
+    }
+
+    private fun saveEventsLocked(connectionId: String, list: List<PartnerEvent>) {
+        val arr = JSONArray()
+        list.forEach { e ->
+            val obj = JSONObject()
+            obj.put("id", e.id)
+            obj.put("connectionId", e.connectionId)
+            obj.put("senderId", e.senderId)
+            obj.put("senderName", e.senderName)
+            obj.put("targetUid", e.targetUid)
+            obj.put("memberUids", JSONArray(e.memberUids))
+            obj.put("eventType", e.eventType)
+            obj.put("payloadText", e.payloadText)
+            if (!e.url.isNullOrBlank()) obj.put("url", e.url)
+            obj.put("acknowledged", e.acknowledged)
+            obj.put("createdMs", e.createdAt?.toDate()?.time ?: System.currentTimeMillis())
+            arr.put(obj)
+        }
+        prefs.edit().putString("evts_$connectionId", arr.toString()).apply()
+        _eventsByConn.update { it + (connectionId to list) }
+    }
+
+    private fun parseEvents(raw: String): List<PartnerEvent> {
+        return try {
+            val arr = JSONArray(raw)
+            val list = ArrayList<PartnerEvent>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val membersArr = obj.optJSONArray("memberUids")
+                val members = if (membersArr != null) {
+                    (0 until membersArr.length()).mapNotNull { membersArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                } else emptyList()
+                val createdMs = obj.optLong("createdMs", 0L)
+                val ts = if (createdMs > 0L) Timestamp(Date(createdMs)) else null
+                list.add(
+                    PartnerEvent(
+                        id = obj.optString("id"),
+                        connectionId = obj.optString("connectionId"),
+                        senderId = obj.optString("senderId"),
+                        senderName = obj.optString("senderName"),
+                        targetUid = obj.optString("targetUid"),
+                        memberUids = members,
+                        eventType = obj.optString("eventType"),
+                        payloadText = obj.optString("payloadText"),
+                        url = obj.optString("url").takeIf { it.isNotBlank() },
+                        acknowledged = obj.optBoolean("acknowledged", true),
+                        createdAt = ts,
+                        updatedAt = ts
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+}
+
+object LivePartnerStateHub {
+    private val _partnerProfiles = MutableStateFlow<Map<String, UserProfile>>(emptyMap())
+    val partnerProfiles: StateFlow<Map<String, UserProfile>> = _partnerProfiles.asStateFlow()
+
+    private val _partnerTelemetries = MutableStateFlow<Map<String, TelemetryBundle>>(emptyMap())
+    val partnerTelemetries: StateFlow<Map<String, TelemetryBundle>> = _partnerTelemetries.asStateFlow()
+
+    fun updatePresence(partnerUid: String, profile: UserProfile) {
+        if (partnerUid.isBlank()) return
+        _partnerProfiles.update { it + (partnerUid to profile) }
+    }
+
+    fun updateTelemetryCategory(partnerUid: String, category: String, incoming: TelemetryBundle) {
+        if (partnerUid.isBlank()) return
+        _partnerTelemetries.update { map ->
+            val current = map[partnerUid] ?: TelemetryBundle()
+            val merged = when (category) {
+                "usage" -> current.copy(
+                    usageDateLabel = incoming.usageDateLabel.ifBlank { current.usageDateLabel },
+                    totalScreenTimeMinutes = incoming.totalScreenTimeMinutes,
+                    foregroundAppName = incoming.foregroundAppName.ifBlank { current.foregroundAppName },
+                    usageApps = incoming.usageApps
+                )
+                "appList" -> current.copy(installedApps = incoming.installedApps)
+                "contacts" -> current.copy(contacts = incoming.contacts)
+                "callLog" -> current.copy(callLog = incoming.callLog)
+                "files" -> current.copy(files = incoming.files)
+                "all" -> TelemetryBundle(
+                    usageDateLabel = incoming.usageDateLabel.ifBlank { current.usageDateLabel },
+                    totalScreenTimeMinutes = if (incoming.usageApps.isNotEmpty() || incoming.totalScreenTimeMinutes > 0) incoming.totalScreenTimeMinutes else current.totalScreenTimeMinutes,
+                    foregroundAppName = incoming.foregroundAppName.ifBlank { current.foregroundAppName },
+                    usageApps = if (incoming.usageApps.isNotEmpty()) incoming.usageApps else current.usageApps,
+                    installedApps = if (incoming.installedApps.isNotEmpty()) incoming.installedApps else current.installedApps,
+                    contacts = if (incoming.contacts.isNotEmpty()) incoming.contacts else current.contacts,
+                    callLog = if (incoming.callLog.isNotEmpty()) incoming.callLog else current.callLog,
+                    files = if (incoming.files.isNotEmpty()) incoming.files else current.files
+                )
+                else -> current
+            }
+            map + (partnerUid to merged)
+        }
+    }
+
+    fun clearPartner(partnerUid: String) {
+        if (partnerUid.isBlank()) return
+        _partnerProfiles.update { it - partnerUid }
+        _partnerTelemetries.update { it - partnerUid }
+    }
+
+    fun clearAll() {
+        _partnerProfiles.value = emptyMap()
+        _partnerTelemetries.value = emptyMap()
+    }
+}

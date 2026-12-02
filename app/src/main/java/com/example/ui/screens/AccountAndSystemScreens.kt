@@ -65,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -84,6 +85,7 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.PartnerConnection
 import com.example.data.PartnerEvent
+import com.example.data.PendingUsageBuffer
 import com.example.data.PermissionKey
 import com.example.data.SUBSCRIPTION_TIERS
 import com.example.data.UserProfile
@@ -728,11 +730,18 @@ fun AccountAndSettingsScreen(
     connections: List<PartnerConnection>,
     userEmail: String?,
     openRewardsByDefault: Boolean = false,
+    claimingRewardKey: String? = null,
+    pendingUsageBuffer: PendingUsageBuffer = PendingUsageBuffer(),
     onRetryProfile: () -> Unit = {},
     onClaimStarter: () -> Unit,
     onClaimWelcome: () -> Unit,
     onClaimNewConnection: () -> Unit,
     onClaimConnectPartner: () -> Unit,
+    onClaimDailyFileManager: () -> Unit = {},
+    onClaimDailyRingSessions: () -> Unit = {},
+    onClaimDailyAdminLogins: () -> Unit = {},
+    onClaimDailyAppUse: () -> Unit = {},
+    onClaimDailyMessage: () -> Unit = {},
     onFeedback: (String) -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -743,6 +752,22 @@ fun AccountAndSettingsScreen(
     val coins = myProfile?.lovePoints ?: 0
     val progress = (coins.toFloat() / 60f).coerceIn(0f, 1f)
     val starterClaimed = myProfile?.starterClaimed == true
+    val todayDayKey = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date()) }
+    val isSameDailyDay = myProfile == null || myProfile.dailyResetDay.isBlank() || myProfile.dailyResetDay == todayDayKey
+    val bufferValid = pendingUsageBuffer.dayKey == todayDayKey
+    val bufApp = if (bufferValid) pendingUsageBuffer.appDeltaSec else 0
+    val bufFile = if (bufferValid) pendingUsageBuffer.fileDeltaSec else 0
+    val bufMsg = if (bufferValid) pendingUsageBuffer.msgDeltaSec else 0
+    val dailyFileSeconds = (if (isSameDailyDay) (myProfile?.dailyFileManagerSeconds ?: 0) else 0) + bufFile
+    val dailyFileClaimed = isSameDailyDay && (myProfile?.dailyFileManagerClaimed == true)
+    val dailyRingCount = if (isSameDailyDay) (myProfile?.dailyRingSessionsCount ?: 0) else 0
+    val dailyRingClaimed = isSameDailyDay && (myProfile?.dailyRingSessionsClaimed == true)
+    val dailyAdminCount = if (isSameDailyDay) (myProfile?.dailyAdminLoginsCount ?: 0) else 0
+    val dailyAdminClaimed = isSameDailyDay && (myProfile?.dailyAdminLoginsClaimed == true)
+    val dailyAppSeconds = (if (isSameDailyDay) (myProfile?.dailyAppUseSeconds ?: 0) else 0) + bufApp
+    val dailyAppClaimed = isSameDailyDay && (myProfile?.dailyAppUseClaimed == true)
+    val dailyMsgSeconds = (if (isSameDailyDay) (myProfile?.dailyMessageSeconds ?: 0) else 0) + bufMsg
+    val dailyMsgClaimed = isSameDailyDay && (myProfile?.dailyMessageClaimed == true)
 
     Column(
         modifier = Modifier
@@ -966,45 +991,70 @@ fun AccountAndSettingsScreen(
                 title = "File Manager (5m)",
                 subtitle = "Keep File Manager open for 5 minutes today",
                 rewardBadge = "+5",
-                progressText = "${(myProfile?.dailyFileManagerSeconds ?: 0) / 60}m ${(myProfile?.dailyFileManagerSeconds ?: 0) % 60}s / 5m",
-                fraction = ((myProfile?.dailyFileManagerSeconds ?: 0).toFloat() / 300f),
-                claimed = myProfile?.dailyFileManagerClaimed == true
+                progressText = "${dailyFileSeconds / 60}m ${dailyFileSeconds % 60}s / 5m",
+                fraction = (dailyFileSeconds.toFloat() / 300f),
+                completed = dailyFileSeconds >= 300,
+                claimed = dailyFileClaimed,
+                isClaiming = claimingRewardKey == "dailyFileManagerClaimed",
+                anyClaimBusy = claimingRewardKey != null,
+                onClaim = onClaimDailyFileManager,
+                testTag = "claim_daily_file_manager_btn"
             )
             DailyTaskCard(
                 icon = Icons.Rounded.NotificationsActive,
                 title = "Ring Partner (10x >2m)",
                 subtitle = "Complete 10 Ring Partner sessions",
                 rewardBadge = "+10",
-                progressText = "${myProfile?.dailyRingSessionsCount ?: 0} / 10 rings",
-                fraction = ((myProfile?.dailyRingSessionsCount ?: 0).toFloat() / 10f),
-                claimed = myProfile?.dailyRingSessionsClaimed == true
+                progressText = "$dailyRingCount / 10 rings",
+                fraction = (dailyRingCount.toFloat() / 10f),
+                completed = dailyRingCount >= 10,
+                claimed = dailyRingClaimed,
+                isClaiming = claimingRewardKey == "dailyRingSessionsClaimed",
+                anyClaimBusy = claimingRewardKey != null,
+                onClaim = onClaimDailyRingSessions,
+                testTag = "claim_daily_ring_btn"
             )
             DailyTaskCard(
                 icon = Icons.Rounded.AdminPanelSettings,
                 title = "Login Admin (2x)",
                 subtitle = "Verify Admin Login twice today",
                 rewardBadge = "+10",
-                progressText = "${myProfile?.dailyAdminLoginsCount ?: 0} / 2 logins",
-                fraction = ((myProfile?.dailyAdminLoginsCount ?: 0).toFloat() / 2f),
-                claimed = myProfile?.dailyAdminLoginsClaimed == true
+                progressText = "$dailyAdminCount / 2 logins",
+                fraction = (dailyAdminCount.toFloat() / 2f),
+                completed = dailyAdminCount >= 2,
+                claimed = dailyAdminClaimed,
+                isClaiming = claimingRewardKey == "dailyAdminLoginsClaimed",
+                anyClaimBusy = claimingRewardKey != null,
+                onClaim = onClaimDailyAdminLogins,
+                testTag = "claim_daily_admin_btn"
             )
             DailyTaskCard(
                 icon = Icons.Rounded.Schedule,
                 title = "Use App (>2h)",
                 subtitle = "Keep using CopuleConnect for 2+ hours today",
                 rewardBadge = "+20",
-                progressText = "${(myProfile?.dailyAppUseSeconds ?: 0) / 60}m ${(myProfile?.dailyAppUseSeconds ?: 0) % 60}s / 120m",
-                fraction = ((myProfile?.dailyAppUseSeconds ?: 0).toFloat() / 7200f),
-                claimed = myProfile?.dailyAppUseClaimed == true
+                progressText = "${dailyAppSeconds / 60}m ${dailyAppSeconds % 60}s / 120m",
+                fraction = (dailyAppSeconds.toFloat() / 7200f),
+                completed = dailyAppSeconds >= 7200,
+                claimed = dailyAppClaimed,
+                isClaiming = claimingRewardKey == "dailyAppUseClaimed",
+                anyClaimBusy = claimingRewardKey != null,
+                onClaim = onClaimDailyAppUse,
+                testTag = "claim_daily_app_use_btn"
             )
             DailyTaskCard(
                 icon = Icons.AutoMirrored.Rounded.Chat,
                 title = "Use Message (>1h)",
                 subtitle = "Spend 1+ hour in Messages today",
                 rewardBadge = "+10",
-                progressText = "${(myProfile?.dailyMessageSeconds ?: 0) / 60}m ${(myProfile?.dailyMessageSeconds ?: 0) % 60}s / 60m",
-                fraction = ((myProfile?.dailyMessageSeconds ?: 0).toFloat() / 3600f),
-                claimed = myProfile?.dailyMessageClaimed == true
+                progressText = "${dailyMsgSeconds / 60}m ${dailyMsgSeconds % 60}s / 60m",
+                fraction = (dailyMsgSeconds.toFloat() / 3600f),
+                completed = dailyMsgSeconds >= 3600,
+                claimed = dailyMsgClaimed,
+                isClaiming = claimingRewardKey == "dailyMessageClaimed",
+                anyClaimBusy = claimingRewardKey != null,
+                onClaim = onClaimDailyMessage,
+                testTag = "claim_daily_message_btn"
             )
         }
 
@@ -1133,8 +1183,10 @@ fun AccountAndSettingsScreen(
                         Text("Starter 2-day bonus already added to your account.", style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
                     }
                 } else {
+                    val starterBusy = claimingRewardKey == "starterClaimed"
                     GradientPinkButton(
-                        text = "Claim 2 Days Free (+60 Love Points)",
+                        text = if (starterBusy) "Claiming..." else "Claim 2 Days Free (+60 Love Points)",
+                        enabled = claimingRewardKey == null,
                         onClick = onClaimStarter,
                         testTag = "claim_starter_btn"
                     )
@@ -1158,7 +1210,10 @@ fun AccountAndSettingsScreen(
                 reward = "+30 Love Points",
                 unlocked = hasAnyConn,
                 claimed = myProfile?.newConnectionMilestoneClaimed == true,
-                onClaim = onClaimNewConnection
+                isClaiming = claimingRewardKey == "newConnectionMilestoneClaimed",
+                anyClaimBusy = claimingRewardKey != null,
+                onClaim = onClaimNewConnection,
+                testTag = "claim_new_connection_btn"
             )
             MilestoneCard(
                 title = "Connect Partner",
@@ -1166,7 +1221,10 @@ fun AccountAndSettingsScreen(
                 reward = "+10 Love Points",
                 unlocked = hasActiveConn,
                 claimed = myProfile?.connectPartnerMilestoneClaimed == true,
-                onClaim = onClaimConnectPartner
+                isClaiming = claimingRewardKey == "connectPartnerMilestoneClaimed",
+                anyClaimBusy = claimingRewardKey != null,
+                onClaim = onClaimConnectPartner,
+                testTag = "claim_connect_partner_btn"
             )
             MilestoneCard(
                 title = "Welcome Bonus",
@@ -1174,7 +1232,10 @@ fun AccountAndSettingsScreen(
                 reward = "+20 Love Points",
                 unlocked = true,
                 claimed = myProfile?.welcomeBonusClaimed == true,
-                onClaim = onClaimWelcome
+                isClaiming = claimingRewardKey == "welcomeBonusClaimed",
+                anyClaimBusy = claimingRewardKey != null,
+                onClaim = onClaimWelcome,
+                testTag = "claim_welcome_btn"
             )
         }
     }
@@ -1263,13 +1324,25 @@ private fun DailyTaskCard(
     rewardBadge: String,
     progressText: String,
     fraction: Float,
-    claimed: Boolean
+    completed: Boolean,
+    claimed: Boolean,
+    isClaiming: Boolean,
+    anyClaimBusy: Boolean,
+    onClaim: () -> Unit,
+    testTag: String? = null
 ) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         color = BgSurface,
-        border = BorderStroke(1.dp, if (claimed) GreenPillBorder else BorderRose)
+        border = BorderStroke(
+            1.dp,
+            when {
+                claimed -> GreenPillBorder
+                completed -> PinkPrimary.copy(alpha = 0.75f)
+                else -> BorderRose
+            }
+        )
     ) {
         Column(
             modifier = Modifier
@@ -1328,24 +1401,17 @@ private fun DailyTaskCard(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (claimed) "Done" else rewardBadge,
+                        text = if (claimed) "Claimed" else rewardBadge,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
                         color = if (claimed) GreenActive else Color.White
                     )
                 }
-
-                Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
-                    contentDescription = null,
-                    tint = RoseMuted,
-                    modifier = Modifier.size(18.dp)
-                )
             }
 
             PremiumProgressBar(
                 progress = fraction,
                 height = 5.dp,
-                fillColors = if (claimed) listOf(GreenActive, GreenActive) else listOf(PinkPrimary, PinkSecondary)
+                fillColors = if (claimed || completed) listOf(GreenActive, GreenActive) else listOf(PinkPrimary, PinkSecondary)
             )
 
             Row(
@@ -1354,14 +1420,48 @@ private fun DailyTaskCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (claimed) "Awarded today" else "In progress",
+                    text = when {
+                        claimed -> "Awarded today"
+                        completed -> "Completed • Ready to claim"
+                        else -> "In progress"
+                    },
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (claimed) GreenActive else AmberGold
+                    color = when {
+                        claimed || completed -> GreenActive
+                        else -> AmberGold
+                    }
                 )
                 Text(
                     text = progressText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (claimed) GreenActive else PinkPrimary
+                    color = if (claimed || completed) GreenActive else PinkPrimary
+                )
+            }
+
+            when {
+                claimed -> OutlinedRoseButton(
+                    text = "Claimed Today",
+                    icon = Icons.Rounded.CheckCircle,
+                    enabled = false,
+                    borderColor = GreenPillBorder,
+                    contentColor = GreenActive,
+                    onClick = {},
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = testTag
+                )
+                completed -> GradientPinkButton(
+                    text = if (isClaiming) "Claiming..." else "Claim $rewardBadge Love Points",
+                    enabled = !anyClaimBusy,
+                    onClick = onClaim,
+                    testTag = testTag
+                )
+                else -> OutlinedRoseButton(
+                    text = "Complete Task to Claim",
+                    icon = Icons.Rounded.Lock,
+                    enabled = false,
+                    onClick = {},
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = testTag
                 )
             }
         }
@@ -1375,9 +1475,12 @@ private fun MilestoneCard(
     reward: String,
     unlocked: Boolean,
     claimed: Boolean,
-    onClaim: () -> Unit
+    isClaiming: Boolean,
+    anyClaimBusy: Boolean,
+    onClaim: () -> Unit,
+    testTag: String? = null
 ) {
-    CopuleCard(borderColor = if (claimed) GreenPillBorder else BorderRose) {
+    CopuleCard(borderColor = if (claimed) GreenPillBorder else if (unlocked) PinkPrimary.copy(alpha = 0.75f) else BorderRose) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1397,20 +1500,27 @@ private fun MilestoneCard(
         when {
             claimed -> OutlinedRoseButton(
                 text = "Claimed",
+                icon = Icons.Rounded.CheckCircle,
                 enabled = false,
+                borderColor = GreenPillBorder,
+                contentColor = GreenActive,
                 onClick = {},
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(),
+                testTag = testTag
             )
             unlocked -> GradientPinkButton(
-                text = "Claim $reward",
-                onClick = onClaim
+                text = if (isClaiming) "Claiming..." else "Claim $reward",
+                enabled = !anyClaimBusy,
+                onClick = onClaim,
+                testTag = testTag
             )
             else -> OutlinedRoseButton(
                 text = "Complete Milestone to Unlock",
                 icon = Icons.Rounded.Lock,
                 enabled = false,
                 onClick = {},
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth(),
+                testTag = testTag
             )
         }
     }

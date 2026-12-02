@@ -67,11 +67,33 @@ data class UserProfile(
         return "${days}d ${hours}h left"
     }
 
-    fun isNetworkDisconnected(nowMillis: Long = System.currentTimeMillis()): Boolean {
-        if (networkStatus != "Connected") return true
-        if (lastActiveMillis <= 0L) return false
-        val ageMs = (nowMillis - lastActiveMillis).coerceAtLeast(0L)
-        val staleThresholdMs = if (screenOn) 10_000L else 24_000L
+    fun estimatedClockOffsetMillis(): Long {
+        val serverMs = updatedAt?.toDate()?.time ?: return 0L
+        if (lastSyncMillis <= 0L || serverMs <= 0L) return 0L
+        val diff = lastSyncMillis - serverMs
+        return if (kotlin.math.abs(diff) <= 86_400_000L) diff else 0L
+    }
+
+    fun isNetworkDisconnected(
+        nowMillis: Long = System.currentTimeMillis(),
+        observerProfile: UserProfile? = null
+    ): Boolean {
+        if (!networkStatus.equals("Connected", ignoreCase = true)) return true
+        val partnerServerMs = updatedAt?.toDate()?.time ?: 0L
+        val referenceMs = maxOf(lastActiveMillis, partnerServerMs)
+        if (referenceMs <= 0L) return false
+
+        val canUseServerClock = partnerServerMs > 0L &&
+            observerProfile?.updatedAt != null &&
+            observerProfile.lastSyncMillis > 0L
+
+        val ageMs = if (canUseServerClock) {
+            val adjustedNowMs = nowMillis - (observerProfile?.estimatedClockOffsetMillis() ?: 0L)
+            (adjustedNowMs - partnerServerMs).coerceAtLeast(0L)
+        } else {
+            (nowMillis - referenceMs).coerceAtLeast(0L)
+        }
+        val staleThresholdMs = if (screenOn) 55_000L else 120_000L
         return ageMs > staleThresholdMs
     }
 }
@@ -147,6 +169,22 @@ data class PartnerEvent(
     val url: String? = null,
     val respectDeviceMode: Boolean = false,
     val acknowledged: Boolean = false,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
+)
+
+data class RelayPacket(
+    @DocumentId val id: String = "",
+    val connectionId: String = "",
+    val senderId: String = "",
+    val targetUid: String = "",
+    val memberUids: List<String> = emptyList(),
+    val packetType: String = "PRESENCE", // PRESENCE, REQ_TELEMETRY, RESP_TELEMETRY
+    val category: String = "presence",   // presence, usage, appList, contacts, callLog, files, all
+    val batchId: String = "",
+    val chunkIndex: Int = 0,
+    val totalChunks: Int = 1,
+    val payloadJson: String = "",
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
 )
@@ -318,3 +356,55 @@ val SUBSCRIPTION_TIERS = listOf(
     SubscriptionTier("Elite Master", "6 Months", 5400, "৳1699", true, "Unlimited Admin", goldAccent = true),
     SubscriptionTier("Grand Master", "1 Year", 10800, "৳3490", true, "Unlimited Admin", goldAccent = true)
 )
+
+enum class DailyTaskReward(
+    val title: String,
+    val countField: String,
+    val claimedField: String,
+    val targetValue: Int,
+    val rewardPoints: Int
+) {
+    FILE_MANAGER(
+        title = "File Manager (5m)",
+        countField = "dailyFileManagerSeconds",
+        claimedField = "dailyFileManagerClaimed",
+        targetValue = 300,
+        rewardPoints = 5
+    ),
+    RING_PARTNER(
+        title = "Ring Partner (10x >2m)",
+        countField = "dailyRingSessionsCount",
+        claimedField = "dailyRingSessionsClaimed",
+        targetValue = 10,
+        rewardPoints = 10
+    ),
+    ADMIN_LOGIN(
+        title = "Login Admin (2x)",
+        countField = "dailyAdminLoginsCount",
+        claimedField = "dailyAdminLoginsClaimed",
+        targetValue = 2,
+        rewardPoints = 10
+    ),
+    APP_USE(
+        title = "Use App (>2h)",
+        countField = "dailyAppUseSeconds",
+        claimedField = "dailyAppUseClaimed",
+        targetValue = 7200,
+        rewardPoints = 20
+    ),
+    MESSAGE_USE(
+        title = "Use Message (>1h)",
+        countField = "dailyMessageSeconds",
+        claimedField = "dailyMessageClaimed",
+        targetValue = 3600,
+        rewardPoints = 10
+    )
+}
+
+data class PendingUsageBuffer(
+    val dayKey: String = "",
+    val appDeltaSec: Int = 0,
+    val fileDeltaSec: Int = 0,
+    val msgDeltaSec: Int = 0
+)
+

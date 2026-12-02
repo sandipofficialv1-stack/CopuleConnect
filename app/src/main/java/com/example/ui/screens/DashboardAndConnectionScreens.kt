@@ -441,7 +441,7 @@ fun HomeDashboardScreen(
         } else {
             // Connected Home Dashboard — Signature Wavy Aurora Hero Banner
             val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
-            val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs) ?: false
+            val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs, myProfile) ?: false
             val isCharging = partnerProfile?.batteryCharging == true
             val isPartnerOnline = (partnerProfile?.onlineStatus == "ONLINE") && !isNetworkDisconnected
             val battery = partnerProfile?.batteryPercent ?: 100

@@ -46,105 +46,13 @@ service cloud.firestore {
              uids[0] != uids[1];
     }
 
-    function hasActiveConnectionWith(targetUid) {
-      return (
-        exists(/databases/$(database)/documents/connections/$(request.auth.uid + '_' + targetUid)) &&
-        get(/databases/$(database)/documents/connections/$(request.auth.uid + '_' + targetUid)).data.status == 'ACTIVE'
-      ) || (
-        exists(/databases/$(database)/documents/connections/$(targetUid + '_' + request.auth.uid)) &&
-        get(/databases/$(database)/documents/connections/$(targetUid + '_' + request.auth.uid)).data.status == 'ACTIVE'
-      );
-    }
-
     // --- Entity Validation Helpers ---
-    function isValidUserProfile(data) {
+    function isValidMinimalUserProfile(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
              (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 140)) &&
-             data.signInMethod is string && data.signInMethod.size() >= 1 && data.signInMethod.size() <= 40 &&
              isValidConnectionCode(data.connectionCode) &&
-             data.lovePoints is int && data.lovePoints >= 0 && data.lovePoints <= 100000 &&
-             data.lovePointsExpiresAtMillis is int && data.lovePointsExpiresAtMillis >= 0 &&
-             data.starterClaimed is bool &&
-             data.welcomeBonusClaimed is bool &&
-             data.newConnectionMilestoneClaimed is bool &&
-             data.connectPartnerMilestoneClaimed is bool &&
-             data.dailyResetDay is string && data.dailyResetDay.size() == 10 &&
-             data.dailyFileManagerSeconds is int && data.dailyFileManagerSeconds >= 0 &&
-             data.dailyFileManagerClaimed is bool &&
-             data.dailyRingSessionsCount is int && data.dailyRingSessionsCount >= 0 &&
-             data.dailyRingSessionsClaimed is bool &&
-             data.dailyAdminLoginsCount is int && data.dailyAdminLoginsCount >= 0 &&
-             data.dailyAdminLoginsClaimed is bool &&
-             data.dailyAppUseSeconds is int && data.dailyAppUseSeconds >= 0 &&
-             data.dailyAppUseClaimed is bool &&
-             data.dailyMessageSeconds is int && data.dailyMessageSeconds >= 0 &&
-             data.dailyMessageClaimed is bool &&
-             (!('adminUsername' in data) || data.adminUsername == null || (data.adminUsername is string && data.adminUsername.size() <= 60)) &&
-             (!('adminPasswordHash' in data) || data.adminPasswordHash == null || (data.adminPasswordHash is string && data.adminPasswordHash.size() <= 128)) &&
-             (!('adminSalt' in data) || data.adminSalt == null || (data.adminSalt is string && data.adminSalt.size() <= 64)) &&
-             data.deviceName is string && data.deviceName.size() <= 100 &&
-             data.deviceModel is string && data.deviceModel.size() <= 120 &&
-             data.androidVersion is string && data.androidVersion.size() <= 60 &&
-             data.batteryPercent is int && data.batteryPercent >= 0 && data.batteryPercent <= 100 &&
-             (!('batteryCharging' in data) || data.batteryCharging is bool) &&
-             data.screenOn is bool &&
-             data.networkStatus is string && data.networkStatus.size() <= 40 &&
-             data.onlineStatus is string && data.onlineStatus.size() <= 30 &&
-             data.foregroundAppName is string && data.foregroundAppName.size() <= 100 &&
-             data.totalScreenTimeMinutes is int && data.totalScreenTimeMinutes >= 0 &&
-             data.usedAppsCount is int && data.usedAppsCount >= 0 &&
-             data.permissionsGrantedMap is map &&
-             data.lastActiveMillis is int && data.lastActiveMillis >= 0 &&
-             data.lastSyncMillis is int && data.lastSyncMillis >= 0 &&
-             (!('lastScreenOnMillis' in data) || (data.lastScreenOnMillis is int && data.lastScreenOnMillis >= 0)) &&
              isValidTimestamp(data.createdAt) &&
-             isValidTimestamp(data.updatedAt);
-    }
-
-    function isValidUserProfilePatch(data, prev) {
-      return (!('userId' in data) || data.userId == request.auth.uid) &&
-             (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80)) &&
-             (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 140)) &&
-             (!('signInMethod' in data) || (data.signInMethod is string && data.signInMethod.size() >= 1 && data.signInMethod.size() <= 40)) &&
-             (!('connectionCode' in data) || (data.connectionCode is string && data.connectionCode.size() >= 1 && data.connectionCode.size() <= 64)) &&
-             (!('lovePoints' in data) || (data.lovePoints is int && data.lovePoints >= 0 && data.lovePoints <= 100000)) &&
-             (!('lovePointsExpiresAtMillis' in data) || (data.lovePointsExpiresAtMillis is int && data.lovePointsExpiresAtMillis >= 0)) &&
-             (!('starterClaimed' in data) || data.starterClaimed is bool) &&
-             (!('welcomeBonusClaimed' in data) || data.welcomeBonusClaimed is bool) &&
-             (!('newConnectionMilestoneClaimed' in data) || data.newConnectionMilestoneClaimed is bool) &&
-             (!('connectPartnerMilestoneClaimed' in data) || data.connectPartnerMilestoneClaimed is bool) &&
-             (!('dailyResetDay' in data) || (data.dailyResetDay is string && data.dailyResetDay.size() <= 16)) &&
-             (!('dailyFileManagerSeconds' in data) || (data.dailyFileManagerSeconds is int && data.dailyFileManagerSeconds >= 0)) &&
-             (!('dailyFileManagerClaimed' in data) || data.dailyFileManagerClaimed is bool) &&
-             (!('dailyRingSessionsCount' in data) || (data.dailyRingSessionsCount is int && data.dailyRingSessionsCount >= 0)) &&
-             (!('dailyRingSessionsClaimed' in data) || data.dailyRingSessionsClaimed is bool) &&
-             (!('dailyAdminLoginsCount' in data) || (data.dailyAdminLoginsCount is int && data.dailyAdminLoginsCount >= 0)) &&
-             (!('dailyAdminLoginsClaimed' in data) || data.dailyAdminLoginsClaimed is bool) &&
-             (!('dailyAppUseSeconds' in data) || (data.dailyAppUseSeconds is int && data.dailyAppUseSeconds >= 0)) &&
-             (!('dailyAppUseClaimed' in data) || data.dailyAppUseClaimed is bool) &&
-             (!('dailyMessageSeconds' in data) || (data.dailyMessageSeconds is int && data.dailyMessageSeconds >= 0)) &&
-             (!('dailyMessageClaimed' in data) || data.dailyMessageClaimed is bool) &&
-             (!('adminUsername' in data) || data.adminUsername == null || (data.adminUsername is string && data.adminUsername.size() <= 60)) &&
-             (!('adminPasswordHash' in data) || data.adminPasswordHash == null || (data.adminPasswordHash is string && data.adminPasswordHash.size() <= 128)) &&
-             (!('adminSalt' in data) || data.adminSalt == null || (data.adminSalt is string && data.adminSalt.size() <= 64)) &&
-             (!('deviceName' in data) || (data.deviceName is string && data.deviceName.size() <= 100)) &&
-             (!('deviceModel' in data) || (data.deviceModel is string && data.deviceModel.size() <= 120)) &&
-             (!('androidVersion' in data) || (data.androidVersion is string && data.androidVersion.size() <= 60)) &&
-             (!('batteryPercent' in data) || (data.batteryPercent is int && data.batteryPercent >= 0 && data.batteryPercent <= 100)) &&
-             (!('batteryCharging' in data) || data.batteryCharging is bool) &&
-             (!('screenOn' in data) || data.screenOn is bool) &&
-             (!('networkStatus' in data) || (data.networkStatus is string && data.networkStatus.size() <= 40)) &&
-             (!('onlineStatus' in data) || (data.onlineStatus is string && data.onlineStatus.size() <= 30)) &&
-             (!('foregroundAppName' in data) || (data.foregroundAppName is string && data.foregroundAppName.size() <= 100)) &&
-             (!('totalScreenTimeMinutes' in data) || (data.totalScreenTimeMinutes is int && data.totalScreenTimeMinutes >= 0)) &&
-             (!('usedAppsCount' in data) || (data.usedAppsCount is int && data.usedAppsCount >= 0)) &&
-             (!('permissionsGrantedMap' in data) || data.permissionsGrantedMap is map) &&
-             (!('lastActiveMillis' in data) || (data.lastActiveMillis is int && data.lastActiveMillis >= 0)) &&
-             (!('lastSyncMillis' in data) || (data.lastSyncMillis is int && data.lastSyncMillis >= 0)) &&
-             (!('lastScreenOnMillis' in data) || (data.lastScreenOnMillis is int && data.lastScreenOnMillis >= 0)) &&
-             (!('createdAt' in prev && prev.createdAt is timestamp) || data.createdAt == prev.createdAt) &&
-             (!('createdAt' in data) || data.createdAt == null || isValidTimestamp(data.createdAt)) &&
              isValidTimestamp(data.updatedAt);
     }
 
@@ -152,7 +60,6 @@ service cloud.firestore {
       return isValidConnectionCode(data.code) &&
              data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
              data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 80 &&
-             data.ownerDeviceName is string && data.ownerDeviceName.size() <= 100 &&
              (!('activeOwnerCount' in data) || (data.activeOwnerCount is int && data.activeOwnerCount >= 0)) &&
              (!('activeOwnerInitiatorUid' in data) || data.activeOwnerInitiatorUid == null || (data.activeOwnerInitiatorUid is string && data.activeOwnerInitiatorUid.size() <= 128)) &&
              isValidTimestamp(data.createdAt) &&
@@ -180,14 +87,21 @@ service cloud.firestore {
              isValidTimestamp(data.updatedAt);
     }
 
-    function isValidTelemetrySnapshot(data) {
-      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
-             data.category in ['usage', 'appList', 'contacts', 'callLog', 'files'] &&
-             data.totalCount is int && data.totalCount >= 0 && data.totalCount <= 5000 &&
-             (!('totalScreenTimeMinutes' in data) || (data.totalScreenTimeMinutes is int && data.totalScreenTimeMinutes >= 0)) &&
-             (!('foregroundAppName' in data) || (data.foregroundAppName is string && data.foregroundAppName.size() <= 100)) &&
-             (!('dateLabel' in data) || (data.dateLabel is string && data.dateLabel.size() <= 40)) &&
-             data.items is list && data.items.size() <= 5000 &&
+    function isValidRelayPacket(data) {
+      return isValidId(data.connectionId) &&
+             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.targetUid is string && data.targetUid.size() >= 1 && data.targetUid.size() <= 128 &&
+             data.senderId != data.targetUid &&
+             isValidMemberUids(data.memberUids) &&
+             data.senderId in data.memberUids &&
+             data.targetUid in data.memberUids &&
+             data.packetType in ['PRESENCE', 'REQ_TELEMETRY', 'RESP_TELEMETRY'] &&
+             data.category in ['presence', 'usage', 'appList', 'contacts', 'callLog', 'files', 'all'] &&
+             data.batchId is string && data.batchId.size() <= 80 &&
+             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 30 &&
+             data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 30 &&
+             data.payloadJson is string && data.payloadJson.size() <= 750000 &&
+             isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
 
@@ -249,101 +163,35 @@ service cloud.firestore {
 
     // --- Collection Rules ---
 
+    // Users collection strictly stores ONLY: userId, displayName, email (optional), connectionCode, createdAt, updatedAt.
+    // Never readable by partners or strangers, and never allows storing device/telemetry/points/personal data.
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (
-        request.auth.uid == userId || hasActiveConnectionWith(userId)
-      );
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
       allow list: if isSignedIn() && request.auth.uid == userId;
 
       allow create: if isSignedIn() &&
                        isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
-                       incoming().keys().hasAll([
-                         'userId', 'displayName', 'signInMethod', 'connectionCode',
-                         'lovePoints', 'lovePointsExpiresAtMillis',
-                         'starterClaimed', 'welcomeBonusClaimed',
-                         'newConnectionMilestoneClaimed', 'connectPartnerMilestoneClaimed',
-                         'dailyResetDay',
-                         'dailyFileManagerSeconds', 'dailyFileManagerClaimed',
-                         'dailyRingSessionsCount', 'dailyRingSessionsClaimed',
-                         'dailyAdminLoginsCount', 'dailyAdminLoginsClaimed',
-                         'dailyAppUseSeconds', 'dailyAppUseClaimed',
-                         'dailyMessageSeconds', 'dailyMessageClaimed',
-                         'deviceName', 'deviceModel', 'androidVersion',
-                         'batteryPercent', 'screenOn', 'networkStatus', 'onlineStatus',
-                         'foregroundAppName', 'totalScreenTimeMinutes', 'usedAppsCount',
-                         'permissionsGrantedMap', 'lastActiveMillis', 'lastSyncMillis',
-                         'createdAt', 'updatedAt'
-                       ]) &&
-                       incoming().keys().hasOnly([
-                         'userId', 'displayName', 'email', 'signInMethod', 'connectionCode',
-                         'lovePoints', 'lovePointsExpiresAtMillis',
-                         'starterClaimed', 'welcomeBonusClaimed',
-                         'newConnectionMilestoneClaimed', 'connectPartnerMilestoneClaimed',
-                         'dailyResetDay',
-                         'dailyFileManagerSeconds', 'dailyFileManagerClaimed',
-                         'dailyRingSessionsCount', 'dailyRingSessionsClaimed',
-                         'dailyAdminLoginsCount', 'dailyAdminLoginsClaimed',
-                         'dailyAppUseSeconds', 'dailyAppUseClaimed',
-                         'dailyMessageSeconds', 'dailyMessageClaimed',
-                         'adminUsername', 'adminPasswordHash', 'adminSalt',
-                         'deviceName', 'deviceModel', 'androidVersion',
-                         'batteryPercent', 'batteryCharging', 'screenOn', 'networkStatus', 'onlineStatus',
-                         'foregroundAppName', 'totalScreenTimeMinutes', 'usedAppsCount',
-                         'permissionsGrantedMap', 'lastActiveMillis', 'lastSyncMillis', 'lastScreenOnMillis',
-                         'createdAt', 'updatedAt'
-                       ]) &&
-                       isValidUserProfile(incoming());
+                       incoming().keys().hasAll(['userId', 'displayName', 'connectionCode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'createdAt', 'updatedAt']) &&
+                       isValidMinimalUserProfile(incoming());
 
       allow update: if isSignedIn() &&
                        isValidId(userId) &&
                        request.auth.uid == userId &&
-                       isValidUserProfilePatch(incoming(), existing()) &&
-                       (!('userId' in existing()) || incoming().userId == existing().userId) &&
-                       (!('connectionCode' in existing() && isValidConnectionCode(existing().connectionCode)) || incoming().connectionCode == existing().connectionCode) &&
-                       (!('connectionCode' in incoming().diff(existing()).affectedKeys()) || isValidConnectionCode(incoming().connectionCode)) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly([
-                         'userId', 'displayName', 'email', 'signInMethod', 'connectionCode',
-                         'lovePoints', 'lovePointsExpiresAtMillis',
-                         'starterClaimed', 'welcomeBonusClaimed',
-                         'newConnectionMilestoneClaimed', 'connectPartnerMilestoneClaimed',
-                         'dailyResetDay',
-                         'dailyFileManagerSeconds', 'dailyFileManagerClaimed',
-                         'dailyRingSessionsCount', 'dailyRingSessionsClaimed',
-                         'dailyAdminLoginsCount', 'dailyAdminLoginsClaimed',
-                         'dailyAppUseSeconds', 'dailyAppUseClaimed',
-                         'dailyMessageSeconds', 'dailyMessageClaimed',
-                         'adminUsername', 'adminPasswordHash', 'adminSalt',
-                         'deviceName', 'deviceModel', 'androidVersion',
-                         'batteryPercent', 'batteryCharging', 'screenOn', 'networkStatus', 'onlineStatus',
-                         'foregroundAppName', 'totalScreenTimeMinutes', 'usedAppsCount',
-                         'permissionsGrantedMap', 'lastActiveMillis', 'lastSyncMillis', 'lastScreenOnMillis',
-                         'createdAt', 'updatedAt'
-                       ]);
+                       incoming().userId == request.auth.uid &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'connectionCode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'createdAt', 'updatedAt']) &&
+                       isValidMinimalUserProfile(incoming()) &&
+                       (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+                       (!('connectionCode' in existing()) || !isValidConnectionCode(existing().connectionCode) || incoming().connectionCode == existing().connectionCode);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
 
+      // Telemetry subcollection is completely disabled for read & write (owner delete permitted only to purge pre-existing legacy docs).
       match /telemetry/{category} {
-        allow get: if isSignedIn() && isValidId(userId) && category in ['usage', 'appList', 'contacts', 'callLog', 'files'] && (
-          request.auth.uid == userId || hasActiveConnectionWith(userId)
-        );
-        allow list: if isSignedIn() && request.auth.uid == userId;
-
-        allow create, update: if isSignedIn() &&
-                                 isValidId(userId) &&
-                                 request.auth.uid == userId &&
-                                 category in ['usage', 'appList', 'contacts', 'callLog', 'files'] &&
-                                 incoming().userId == request.auth.uid &&
-                                 incoming().category == category &&
-                                 incoming().keys().hasAll(['userId', 'category', 'totalCount', 'items', 'updatedAt']) &&
-                                 incoming().keys().hasOnly([
-                                   'userId', 'category', 'totalCount',
-                                   'totalScreenTimeMinutes', 'foregroundAppName', 'dateLabel',
-                                   'items', 'updatedAt'
-                                 ]) &&
-                                 isValidTelemetrySnapshot(incoming());
-
+        allow get, list, create, update: if false;
         allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
       }
     }
@@ -358,27 +206,35 @@ service cloud.firestore {
                        isValidConnectionCodeDoc(incoming()) &&
                        incoming().code == code &&
                        incoming().ownerUid == request.auth.uid &&
-                       incoming().keys().hasAll(['code', 'ownerUid', 'ownerName', 'ownerDeviceName', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['code', 'ownerUid', 'ownerName', 'ownerDeviceName', 'activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'updatedAt']);
+                       incoming().keys().hasAll(['code', 'ownerUid', 'ownerName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['code', 'ownerUid', 'ownerName', 'activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'updatedAt']);
 
       allow update: if isSignedIn() &&
                        isValidConnectionCode(code) &&
                        isValidConnectionCodeDoc(incoming()) &&
                        incoming().code == existing().code &&
                        incoming().ownerUid == existing().ownerUid &&
-                       incoming().createdAt == existing().createdAt &&
                        (
                          (
                            existing().ownerUid == request.auth.uid &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'ownerDeviceName', 'activeOwnerCount', 'activeOwnerInitiatorUid', 'updatedAt'])
+                           incoming().keys().hasAll(['code', 'ownerUid', 'ownerName', 'createdAt', 'updatedAt']) &&
+                           incoming().keys().hasOnly(['code', 'ownerUid', 'ownerName', 'activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'updatedAt']) &&
+                           (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt)
                          ) ||
                          (
+                           ('createdAt' in existing()) && existing().createdAt != null &&
+                           incoming().createdAt == existing().createdAt &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['activeOwnerCount', 'activeOwnerInitiatorUid', 'updatedAt']) &&
                            (
                              (
                                incoming().activeOwnerCount == 1 &&
                                incoming().activeOwnerInitiatorUid == request.auth.uid &&
-                               (!('activeOwnerInitiatorUid' in existing()) || existing().activeOwnerInitiatorUid == null || existing().activeOwnerInitiatorUid == request.auth.uid) &&
+                               (
+                                 !('activeOwnerInitiatorUid' in existing()) ||
+                                 existing().activeOwnerInitiatorUid == null ||
+                                 existing().activeOwnerInitiatorUid == request.auth.uid ||
+                                 (('activeOwnerCount' in existing()) && existing().activeOwnerCount == 0)
+                               ) &&
                                getAfter(/databases/$(database)/documents/connections/$(request.auth.uid + '_' + existing().ownerUid)).data.status == 'ACTIVE'
                              ) ||
                              (
@@ -422,7 +278,11 @@ service cloud.firestore {
                        (
                          !('activeOwnerInitiatorUid' in get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data) ||
                          get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == null ||
-                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == incoming().initiatorUid
+                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == incoming().initiatorUid ||
+                         (
+                           ('activeOwnerCount' in get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data) &&
+                           get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerCount == 0
+                         )
                        );
 
       allow update: if isSignedIn() &&
@@ -431,27 +291,94 @@ service cloud.firestore {
                        isValidPartnerConnection(incoming()) &&
                        incoming().initiatorUid == existing().initiatorUid &&
                        incoming().ownerUid == existing().ownerUid &&
-                       incoming().ownerCode == existing().ownerCode &&
+                       (
+                         incoming().ownerCode == existing().ownerCode ||
+                         (
+                           request.auth.uid == existing().initiatorUid &&
+                           exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) &&
+                           get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.ownerUid == existing().ownerUid
+                         )
+                       ) &&
                        incoming().memberUids == existing().memberUids &&
-                       incoming().createdAt == existing().createdAt &&
+                       (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
                        (
                          incoming().status == existing().status ||
                          request.auth.uid == existing().initiatorUid
                        ) &&
                        (
                          !(existing().status != 'ACTIVE' && incoming().status == 'ACTIVE') ||
-                         !exists(/databases/$(database)/documents/connectionCodes/$(existing().ownerCode)) ||
-                         !('activeOwnerInitiatorUid' in get(/databases/$(database)/documents/connectionCodes/$(existing().ownerCode)).data) ||
-                         get(/databases/$(database)/documents/connectionCodes/$(existing().ownerCode)).data.activeOwnerInitiatorUid == null ||
-                         get(/databases/$(database)/documents/connectionCodes/$(existing().ownerCode)).data.activeOwnerInitiatorUid == existing().initiatorUid
+                         !exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) ||
+                         !('activeOwnerInitiatorUid' in get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data) ||
+                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == null ||
+                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == existing().initiatorUid ||
+                         (
+                           ('activeOwnerCount' in get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data) &&
+                           get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerCount == 0
+                         )
                        ) &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
-                         'status', 'partnerNickname', 'ownerPartnerNickname', 'initiatorName', 'ownerName',
+                         'status', 'ownerCode', 'partnerNickname', 'ownerPartnerNickname', 'initiatorName', 'ownerName',
                          'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
-                         'updatedAt'
+                         'createdAt', 'updatedAt'
                        ]);
 
       allow delete: if isSignedIn() && isValidId(connectionId) && request.auth.uid in existing().memberUids;
+
+      match /relay/{packetId} {
+        allow get: if isSignedIn() && isValidId(connectionId) && isValidId(packetId) && (
+          (resource != null && request.auth.uid in existing().memberUids) ||
+          (resource == null &&
+           exists(/databases/$(database)/documents/connections/$(connectionId)) &&
+           request.auth.uid in get(/databases/$(database)/documents/connections/$(connectionId)).data.memberUids)
+        );
+        allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+
+        allow create: if isSignedIn() &&
+                         isValidId(connectionId) &&
+                         isValidId(packetId) &&
+                         isValidRelayPacket(incoming()) &&
+                         incoming().connectionId == connectionId &&
+                         incoming().senderId == request.auth.uid &&
+                         incoming().keys().hasAll([
+                           'connectionId', 'senderId', 'targetUid', 'memberUids',
+                           'packetType', 'category', 'batchId', 'chunkIndex', 'totalChunks',
+                           'payloadJson', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'connectionId', 'senderId', 'targetUid', 'memberUids',
+                           'packetType', 'category', 'batchId', 'chunkIndex', 'totalChunks',
+                           'payloadJson', 'createdAt', 'updatedAt'
+                         ]) &&
+                         exists(/databases/$(database)/documents/connections/$(connectionId)) &&
+                         get(/databases/$(database)/documents/connections/$(connectionId)).data.status == 'ACTIVE' &&
+                         request.auth.uid in get(/databases/$(database)/documents/connections/$(connectionId)).data.memberUids &&
+                         incoming().memberUids == get(/databases/$(database)/documents/connections/$(connectionId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+                         isValidId(connectionId) &&
+                         isValidId(packetId) &&
+                         request.auth.uid in existing().memberUids &&
+                         existing().senderId == request.auth.uid &&
+                         isValidRelayPacket(incoming()) &&
+                         incoming().connectionId == connectionId &&
+                         incoming().senderId == request.auth.uid &&
+                         incoming().memberUids == existing().memberUids &&
+                         incoming().keys().hasAll([
+                           'connectionId', 'senderId', 'targetUid', 'memberUids',
+                           'packetType', 'category', 'batchId', 'chunkIndex', 'totalChunks',
+                           'payloadJson', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'connectionId', 'senderId', 'targetUid', 'memberUids',
+                           'packetType', 'category', 'batchId', 'chunkIndex', 'totalChunks',
+                           'payloadJson', 'createdAt', 'updatedAt'
+                         ]) &&
+                         exists(/databases/$(database)/documents/connections/$(connectionId)) &&
+                         get(/databases/$(database)/documents/connections/$(connectionId)).data.status == 'ACTIVE';
+
+        allow delete: if isSignedIn() && isValidId(connectionId) && isValidId(packetId) &&
+                         request.auth.uid in existing().memberUids;
+      }
 
       match /messages/{messageId} {
         allow get: if isSignedIn() && isValidId(connectionId) && isValidId(messageId) && (
@@ -491,7 +418,7 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['deliveredAtMillis', 'readAtMillis', 'updatedAt']);
 
         allow delete: if isSignedIn() && isValidId(connectionId) && isValidId(messageId) &&
-                         request.auth.uid in existing().memberUids && existing().senderId == request.auth.uid;
+                         request.auth.uid in existing().memberUids;
       }
 
       match /events/{eventId} {

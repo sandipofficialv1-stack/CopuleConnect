@@ -7,11 +7,25 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -96,15 +110,20 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -120,6 +139,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.CopuleConnectRepository
+import com.example.data.LivePartnerStateHub
 import com.example.data.UiState
 import com.example.device.AppForegroundTracker
 import com.example.device.PartnerSyncService
@@ -310,7 +330,7 @@ private fun CopuleConnectRoot(
         key = currentUser.uid,
         factory = viewModelFactory {
             initializer {
-                val app = checkNotNull(this[APPLICATION_KEY]) as Application
+                val app = checkNotNull(this[APPLICATION_KEY])
                 val databaseId = app.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(databaseId)
                 CopuleConnectViewModel(
@@ -341,16 +361,20 @@ private fun CopuleConnectRoot(
     val activeNudgePopup by viewModel.activeNudgePopup.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val profileSyncError by viewModel.profileSyncError.collectAsStateWithLifecycle()
+    val claimingRewardKey by viewModel.claimingRewardKey.collectAsStateWithLifecycle()
+    val pendingUsageBuffer by viewModel.pendingUsageBuffer.collectAsStateWithLifecycle()
 
     var currentDestination by rememberSaveable { mutableStateOf(CopuleDestination.HOME_DASHBOARD) }
     val navHistory = remember { mutableStateListOf<CopuleDestination>() }
     var openRewardsByDefault by rememberSaveable { mutableStateOf(false) }
+    var isNavigatingBack by rememberSaveable { mutableStateOf(false) }
 
     fun navigateTo(dest: CopuleDestination, openRewardsTab: Boolean = false) {
         if (dest == CopuleDestination.ACCOUNT_SETTINGS) {
             openRewardsByDefault = openRewardsTab
         }
         if (dest != currentDestination) {
+            isNavigatingBack = false
             navHistory.add(currentDestination)
             currentDestination = dest
         }
@@ -358,8 +382,10 @@ private fun CopuleConnectRoot(
 
     fun navigateBack() {
         if (navHistory.isNotEmpty()) {
+            isNavigatingBack = true
             currentDestination = navHistory.removeAt(navHistory.lastIndex)
         } else if (currentDestination != CopuleDestination.HOME_DASHBOARD) {
+            isNavigatingBack = true
             currentDestination = CopuleDestination.HOME_DASHBOARD
         }
     }
@@ -379,6 +405,22 @@ private fun CopuleConnectRoot(
     LaunchedEffect(currentDestination) {
         AppForegroundTracker.isMessagesOpen = AppForegroundTracker.isForeground &&
             (currentDestination == CopuleDestination.MESSAGES)
+    }
+
+    LaunchedEffect(currentDestination, activeConnection?.id) {
+        val category = when (currentDestination) {
+            CopuleDestination.HOME_DASHBOARD,
+            CopuleDestination.DEVICE_INFORMATION -> "presence"
+            CopuleDestination.APP_USAGE -> "usage"
+            CopuleDestination.APP_LIST -> "appList"
+            CopuleDestination.CONTACTS -> "contacts"
+            CopuleDestination.CALL_LIST -> "callLog"
+            CopuleDestination.FILE_MANAGER -> "files"
+            else -> null
+        }
+        if (category != null) {
+            viewModel.requestPartnerTelemetry(category, force = false)
+        }
     }
 
     BackHandler(enabled = drawerState.isOpen || currentDestination != CopuleDestination.HOME_DASHBOARD) {
@@ -416,14 +458,45 @@ private fun CopuleConnectRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // 15-second usage tracker for Daily Tasks (App >2h, File Manager 5m, Messages >1h)
-    LaunchedEffect(currentDestination) {
+    // Continuous lifecycle-aware usage tracker for Daily Tasks (App >2h, File Manager 5m, Messages >1h)
+    val latestDestination by rememberUpdatedState(currentDestination)
+    LaunchedEffect(lifecycleOwner, viewModel) {
+        var pendingAppSec = 0
+        var pendingFileSec = 0
+        var pendingMsgSec = 0
+        var wasInFileManager = false
+        var wasInMessages = false
         while (true) {
-            delay(15_000L)
-            viewModel.recordActiveUsageTick(
-                inFileManager = currentDestination == CopuleDestination.FILE_MANAGER,
-                inMessages = currentDestination == CopuleDestination.MESSAGES
-            )
+            delay(1_000L)
+            val isStarted = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            val dest = latestDestination
+            val inFileManager = dest == CopuleDestination.FILE_MANAGER
+            val inMessages = dest == CopuleDestination.MESSAGES
+
+            if (isStarted) {
+                pendingAppSec += 1
+                if (inFileManager) pendingFileSec += 1
+                if (inMessages) pendingMsgSec += 1
+            }
+
+            val leftTrackedScreen = (wasInFileManager && !inFileManager) || (wasInMessages && !inMessages)
+            val shouldPushToBuffer = (pendingAppSec >= 5) ||
+                (!isStarted && pendingAppSec > 0) ||
+                (leftTrackedScreen && pendingAppSec > 0)
+
+            if (shouldPushToBuffer) {
+                viewModel.recordUsageDelta(
+                    appDeltaSec = pendingAppSec,
+                    fileDeltaSec = pendingFileSec,
+                    msgDeltaSec = pendingMsgSec,
+                    forceSync = !isStarted || leftTrackedScreen
+                )
+                pendingAppSec = 0
+                pendingFileSec = 0
+                pendingMsgSec = 0
+            }
+            wasInFileManager = inFileManager
+            wasInMessages = inMessages
         }
     }
 
@@ -435,6 +508,7 @@ private fun CopuleConnectRoot(
 
     val handleSignOut: () -> Unit = {
         PartnerSyncService.stop(context)
+        LivePartnerStateHub.clearAll()
         signOut(credentialManager = credentialManager, scope = scope)
     }
 
@@ -570,7 +644,11 @@ private fun CopuleConnectRoot(
                             )
                         }
 
-                        if (isExpanded) {
+                        AnimatedVisibility(
+                            visible = isExpanded,
+                            enter = expandVertically(tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(200)),
+                            exit = shrinkVertically(tween(180, easing = FastOutSlowInEasing)) + fadeOut(tween(150))
+                        ) {
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 itemsInCategory.forEach { dest ->
                                     val selected = currentDestination == dest
@@ -757,23 +835,23 @@ private fun CopuleConnectRoot(
                                     ),
                                     modifier = Modifier.testTag("bottom_nav_home")
                                 )
-                                NavigationBarItem(
-                                    selected = connectSelected,
-                                    onClick = { navigateTo(CopuleDestination.CONNECT_PARTNER) },
-                                    icon = {
-                                        IntertwinedHeartsIcon(
-                                            selected = connectSelected,
-                                            modifier = Modifier.size(34.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(64.dp)
+                                        .clickable(
+                                            role = Role.Tab,
+                                            onClick = { navigateTo(CopuleDestination.CONNECT_PARTNER) }
                                         )
-                                    },
-                                    label = null,
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = PinkPrimary,
-                                        unselectedIconColor = PinkPrimary,
-                                        indicatorColor = Color.Transparent
-                                    ),
-                                    modifier = Modifier.testTag("bottom_nav_connect")
-                                )
+                                        .semantics { contentDescription = "Connect Partner" }
+                                        .testTag("bottom_nav_connect"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    IntertwinedHeartsIcon(
+                                        selected = connectSelected,
+                                        modifier = Modifier.size(50.dp)
+                                    )
+                                }
                                 NavigationBarItem(
                                     selected = accountSelected,
                                     onClick = { navigateTo(CopuleDestination.ACCOUNT_SETTINGS, openRewardsTab = false) },
@@ -836,7 +914,7 @@ private fun CopuleConnectRoot(
                                     icon = {
                                         IntertwinedHeartsIcon(
                                             selected = currentDestination == CopuleDestination.CONNECT_PARTNER,
-                                            modifier = Modifier.size(30.dp)
+                                            modifier = Modifier.size(40.dp)
                                         )
                                     },
                                     label = { Text("Connect") },
@@ -881,7 +959,27 @@ private fun CopuleConnectRoot(
                                 CopuleDestination.ACCOUNT_SETTINGS
                             )
 
-                            if (isCodeSharerMode && !allowedInSharerMode) {
+                            val isBlockedInSharer = isCodeSharerMode && !allowedInSharerMode
+                            AnimatedContent(
+                                targetState = Pair(currentDestination, isBlockedInSharer),
+                                transitionSpec = {
+                                    if (!isNavigatingBack) {
+                                        (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 6 } +
+                                            fadeIn(tween(240)) +
+                                            scaleIn(initialScale = 0.97f, animationSpec = tween(260))) togetherWith
+                                            (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it / 8 } +
+                                                fadeOut(tween(180)))
+                                    } else {
+                                        (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { -it / 6 } +
+                                            fadeIn(tween(240))) togetherWith
+                                            (slideOutHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 5 } +
+                                                fadeOut(tween(200)) +
+                                                scaleOut(targetScale = 0.96f, animationSpec = tween(240)))
+                                    }
+                                },
+                                label = "panel_screen_transition"
+                            ) { (dest, sharerBlocked) ->
+                            if (sharerBlocked) {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -893,7 +991,7 @@ private fun CopuleConnectRoot(
                                         onOpenAdminLogin = { navigateTo(CopuleDestination.ADMIN_LOGIN) }
                                     )
                                 }
-                            } else when (currentDestination) {
+                            } else when (dest) {
                                 CopuleDestination.HOME_DASHBOARD -> HomeDashboardScreen(
                                     myProfile = myProfile,
                                     profileSyncError = profileSyncError,
@@ -1125,11 +1223,18 @@ private fun CopuleConnectRoot(
                                     connections = connections,
                                     userEmail = currentUser.email,
                                     openRewardsByDefault = openRewardsByDefault,
+                                    claimingRewardKey = claimingRewardKey,
+                                    pendingUsageBuffer = pendingUsageBuffer,
                                     onRetryProfile = viewModel::retryProfileSetup,
                                     onClaimStarter = viewModel::claimStarterPack,
                                     onClaimWelcome = viewModel::claimWelcomeBonus,
                                     onClaimNewConnection = viewModel::claimNewConnectionMilestone,
                                     onClaimConnectPartner = viewModel::claimConnectPartnerMilestone,
+                                    onClaimDailyFileManager = viewModel::claimDailyFileManagerTask,
+                                    onClaimDailyRingSessions = viewModel::claimDailyRingSessionsTask,
+                                    onClaimDailyAdminLogins = viewModel::claimDailyAdminLoginsTask,
+                                    onClaimDailyAppUse = viewModel::claimDailyAppUseTask,
+                                    onClaimDailyMessage = viewModel::claimDailyMessageTask,
                                     onFeedback = viewModel::notifyMessage,
                                     onSignOut = handleSignOut
                                 )
@@ -1140,6 +1245,7 @@ private fun CopuleConnectRoot(
                                     currentUserId = currentUser.uid,
                                     onOpenUrl = { url -> viewModel.openSafeUrl(url) }
                                 )
+                            }
                             }
                         }
                     }
@@ -1299,8 +1405,56 @@ private fun IntertwinedHeartsIcon(
     selected: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val transition = rememberInfiniteTransition(label = "connect_footer_hearts")
+    val pulseScale by transition.animateFloat(
+        initialValue = 1.0f,
+        targetValue = 1.14f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 950, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "heart_pulse_scale"
+    )
+    val glowAlpha by transition.animateFloat(
+        initialValue = if (selected) 0.34f else 0.20f,
+        targetValue = if (selected) 0.68f else 0.48f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 950, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "heart_glow_alpha"
+    )
+    val floatY by transition.animateFloat(
+        initialValue = 1.5f,
+        targetValue = -1.5f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "heart_float_y"
+    )
+
     Box(
-        modifier = modifier,
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = pulseScale
+                scaleY = pulseScale
+                translationY = floatY
+            }
+            .clip(CircleShape)
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(
+                        PinkPrimary.copy(alpha = if (selected) 0.28f else 0.16f),
+                        Color.Transparent
+                    )
+                )
+            )
+            .border(
+                width = if (selected) 1.6.dp else 1.dp,
+                color = if (selected) PinkPrimary.copy(alpha = 0.78f) else BorderRose.copy(alpha = 0.7f),
+                shape = CircleShape
+            ),
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -1309,18 +1463,19 @@ private fun IntertwinedHeartsIcon(
             val cx = w / 2f
             val cy = h / 2f
 
-            // Soft radial glow behind the center heart emblem
+            // Animated radial aura glow behind the enlarged intertwined hearts
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        PinkPrimary.copy(alpha = if (selected) 0.42f else 0.24f),
+                        PinkPrimary.copy(alpha = glowAlpha),
+                        PinkSecondary.copy(alpha = glowAlpha * 0.35f),
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
-                    radius = w * 0.65f
+                    radius = w * 0.62f
                 ),
                 center = Offset(cx, cy),
-                radius = w * 0.65f
+                radius = w * 0.62f
             )
 
             fun drawOutlineHeart(offsetX: Float, offsetY: Float, s: Float, color: Color) {
@@ -1342,16 +1497,16 @@ private fun IntertwinedHeartsIcon(
                     path = p,
                     color = color,
                     style = Stroke(
-                        width = 2.3.dp.toPx(),
+                        width = 2.4.dp.toPx(),
                         cap = StrokeCap.Round,
                         join = StrokeJoin.Round
                     )
                 )
             }
 
-            val heartScale = minOf(w, h) * 0.30f
-            drawOutlineHeart(offsetX = -w * 0.11f, offsetY = 0f, s = heartScale, color = PinkSoft)
-            drawOutlineHeart(offsetX = w * 0.11f, offsetY = 0f, s = heartScale, color = PinkPrimary)
+            val heartScale = minOf(w, h) * 0.27f
+            drawOutlineHeart(offsetX = -w * 0.10f, offsetY = 0f, s = heartScale, color = PinkSoft)
+            drawOutlineHeart(offsetX = w * 0.10f, offsetY = 0f, s = heartScale, color = PinkPrimary)
         }
     }
 }

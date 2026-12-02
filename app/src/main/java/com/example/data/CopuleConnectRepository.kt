@@ -18,15 +18,11 @@ import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
-import java.security.MessageDigest
 import java.security.SecureRandom
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 class CopuleConnectRepository(
@@ -53,8 +49,6 @@ class CopuleConnectRepository(
         }
     }
 
-    private fun todayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-
     private fun generateConnectionCode(): String {
         val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
         val random = SecureRandom()
@@ -64,18 +58,17 @@ class CopuleConnectRepository(
         }
     }
 
-    private fun sha256Hex(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    private fun generateSalt(): String {
-        val chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-        val random = SecureRandom()
-        return buildString(24) { repeat(24) { append(chars[random.nextInt(chars.length)]) } }
-    }
-
-    suspend fun ensureUserProfile(user: FirebaseUser, heartbeat: HeartbeatSnapshot): Result<UserProfile> {
+    /**
+     * Initializes or repairs `/users/{uid}` and `/connectionCodes/{code}` storing ONLY:
+     * userId, displayName, email, connectionCode, createdAt, updatedAt.
+     * Any legacy user-document rewards/daily-progress fields are migrated once to `rewardsStore`
+     * before scrubbing the Firestore document down to those minimal identity fields.
+     */
+    suspend fun ensureUserProfile(
+        user: FirebaseUser,
+        heartbeat: HeartbeatSnapshot,
+        rewardsStore: LocalRewardsStore
+    ): Result<UserProfile> {
         val docPath = "users/${user.uid}"
         return try {
             val uid = requireUserId()
@@ -92,13 +85,7 @@ class CopuleConnectRepository(
                 ?: "Partner").take(80)
             val signInMethod = resolveSignInMethod(user).take(40)
             val safeEmail = (user.email?.trim() ?: "").take(140)
-            val safeDeviceName = heartbeat.deviceName.take(100)
-            val safeDeviceModel = heartbeat.deviceModel.take(120)
-            val safeAndroidVersion = heartbeat.androidVersion.take(60)
-            val safeFgApp = heartbeat.foregroundAppName.ifBlank { "CopuleConnect" }.take(100)
-            val safeNet = heartbeat.networkStatus.ifBlank { "Connected" }.take(40)
-            val today = todayKey()
-            val nowMs = System.currentTimeMillis()
+            val codeRegex = Regex("^CC-[a-z0-9]{16,40}$")
 
             if (!snap.exists()) {
                 val code = generateConnectionCode()
@@ -106,40 +93,7 @@ class CopuleConnectRepository(
                     "userId" to uid,
                     "displayName" to safeName,
                     "email" to safeEmail,
-                    "signInMethod" to signInMethod,
                     "connectionCode" to code,
-                    "lovePoints" to 0,
-                    "lovePointsExpiresAtMillis" to 0L,
-                    "starterClaimed" to false,
-                    "welcomeBonusClaimed" to false,
-                    "newConnectionMilestoneClaimed" to false,
-                    "connectPartnerMilestoneClaimed" to false,
-                    "dailyResetDay" to today,
-                    "dailyFileManagerSeconds" to 0,
-                    "dailyFileManagerClaimed" to false,
-                    "dailyRingSessionsCount" to 0,
-                    "dailyRingSessionsClaimed" to false,
-                    "dailyAdminLoginsCount" to 0,
-                    "dailyAdminLoginsClaimed" to false,
-                    "dailyAppUseSeconds" to 0,
-                    "dailyAppUseClaimed" to false,
-                    "dailyMessageSeconds" to 0,
-                    "dailyMessageClaimed" to false,
-                    "deviceName" to safeDeviceName,
-                    "deviceModel" to safeDeviceModel,
-                    "androidVersion" to safeAndroidVersion,
-                    "batteryPercent" to heartbeat.batteryPercent.coerceIn(0, 100),
-                    "batteryCharging" to heartbeat.batteryCharging,
-                    "screenOn" to heartbeat.screenOn,
-                    "networkStatus" to safeNet,
-                    "onlineStatus" to "ONLINE",
-                    "foregroundAppName" to safeFgApp,
-                    "totalScreenTimeMinutes" to heartbeat.totalScreenTimeMinutes.coerceAtLeast(0),
-                    "usedAppsCount" to heartbeat.usedAppsCount.coerceAtLeast(0),
-                    "permissionsGrantedMap" to heartbeat.permissionsGrantedMap,
-                    "lastActiveMillis" to nowMs,
-                    "lastSyncMillis" to nowMs,
-                    "lastScreenOnMillis" to heartbeat.lastScreenOnMillis.coerceAtLeast(0L),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -148,7 +102,6 @@ class CopuleConnectRepository(
                     "code" to code,
                     "ownerUid" to uid,
                     "ownerName" to safeName,
-                    "ownerDeviceName" to safeDeviceName,
                     "activeOwnerCount" to 0,
                     "activeOwnerInitiatorUid" to null,
                     "createdAt" to FieldValue.serverTimestamp(),
@@ -159,123 +112,117 @@ class CopuleConnectRepository(
                 batch.set(codeRef, codePayload)
                 batch.commit().await()
 
-                val created = UserProfile(
-                    id = uid,
-                    userId = uid,
-                    displayName = safeName,
-                    email = safeEmail,
-                    signInMethod = signInMethod,
-                    connectionCode = code,
-                    dailyResetDay = today,
-                    deviceName = safeDeviceName,
-                    deviceModel = safeDeviceModel,
-                    androidVersion = safeAndroidVersion,
-                    batteryPercent = heartbeat.batteryPercent.coerceIn(0, 100),
-                    batteryCharging = heartbeat.batteryCharging,
-                    screenOn = heartbeat.screenOn,
-                    networkStatus = safeNet,
-                    onlineStatus = "ONLINE",
-                    foregroundAppName = safeFgApp,
-                    totalScreenTimeMinutes = heartbeat.totalScreenTimeMinutes.coerceAtLeast(0),
-                    usedAppsCount = heartbeat.usedAppsCount.coerceAtLeast(0),
-                    permissionsGrantedMap = heartbeat.permissionsGrantedMap,
-                    lastActiveMillis = nowMs,
-                    lastSyncMillis = nowMs,
-                    lastScreenOnMillis = heartbeat.lastScreenOnMillis.coerceAtLeast(0L)
+                val rewards = rewardsStore.state.value
+                Result.success(
+                    buildMergedProfile(
+                        uid = uid,
+                        displayName = safeName,
+                        email = safeEmail,
+                        signInMethod = signInMethod,
+                        connectionCode = code,
+                        heartbeat = heartbeat,
+                        rewards = rewards
+                    )
                 )
-                Result.success(created)
             } else {
                 val raw = snap.data.orEmpty()
-                val existing = snap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                    ?: UserProfile(id = uid, userId = uid, displayName = safeName)
-                val codeRegex = Regex("^CC-[a-z0-9]{16,40}$")
-                val effectiveCode = existing.connectionCode.takeIf { codeRegex.matches(it) } ?: generateConnectionCode()
-                val effectiveDisplayName = (pendingName ?: existing.displayName.ifBlank { safeName }).take(80)
-                val effectiveEmail = (existing.email?.ifBlank { safeEmail } ?: safeEmail).take(140)
+                val minimalKeys = setOf("userId", "displayName", "email", "connectionCode", "createdAt", "updatedAt")
+                val hasLegacyExtraFields = raw.keys.any { it !in minimalKeys }
+                if (hasLegacyExtraFields) {
+                    rewardsStore.migrateFromLegacyFirestoreMap(raw)
+                }
 
-                val updates = mutableMapOf<String, Any>(
-                    "displayName" to effectiveDisplayName,
-                    "email" to effectiveEmail,
-                    "signInMethod" to signInMethod,
-                    "deviceName" to safeDeviceName,
-                    "deviceModel" to safeDeviceModel,
-                    "androidVersion" to safeAndroidVersion,
-                    "batteryPercent" to heartbeat.batteryPercent.coerceIn(0, 100),
-                    "batteryCharging" to heartbeat.batteryCharging,
-                    "screenOn" to heartbeat.screenOn,
-                    "networkStatus" to safeNet,
-                    "onlineStatus" to "ONLINE",
-                    "foregroundAppName" to safeFgApp,
-                    "totalScreenTimeMinutes" to heartbeat.totalScreenTimeMinutes.coerceAtLeast(0),
-                    "usedAppsCount" to heartbeat.usedAppsCount.coerceAtLeast(0),
-                    "permissionsGrantedMap" to heartbeat.permissionsGrantedMap,
-                    "lastActiveMillis" to nowMs,
-                    "lastSyncMillis" to nowMs,
-                    "lastScreenOnMillis" to if (heartbeat.screenOn) nowMs else maxOf(existing.lastScreenOnMillis, heartbeat.lastScreenOnMillis),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                if (raw["userId"] !is String || (raw["userId"] as? String).isNullOrBlank()) {
-                    updates["userId"] = uid
-                }
-                if (existing.connectionCode != effectiveCode) {
-                    updates["connectionCode"] = effectiveCode
-                }
-                if (raw["createdAt"] !is Timestamp) {
-                    updates["createdAt"] = FieldValue.serverTimestamp()
-                }
-                if (raw["lovePoints"] !is Number) {
-                    updates["lovePoints"] = existing.lovePoints
-                }
-                if (raw["lovePointsExpiresAtMillis"] !is Number) {
-                    updates["lovePointsExpiresAtMillis"] = existing.lovePointsExpiresAtMillis
-                }
-                if (raw["starterClaimed"] !is Boolean) updates["starterClaimed"] = existing.starterClaimed
-                if (raw["welcomeBonusClaimed"] !is Boolean) updates["welcomeBonusClaimed"] = existing.welcomeBonusClaimed
-                if (raw["newConnectionMilestoneClaimed"] !is Boolean) updates["newConnectionMilestoneClaimed"] = existing.newConnectionMilestoneClaimed
-                if (raw["connectPartnerMilestoneClaimed"] !is Boolean) updates["connectPartnerMilestoneClaimed"] = existing.connectPartnerMilestoneClaimed
+                val existingDisplayName = (raw["displayName"] as? String).orEmpty()
+                val existingEmail = (raw["email"] as? String).orEmpty()
+                val existingCode = (raw["connectionCode"] as? String).orEmpty()
+                val existingCreatedAt = raw["createdAt"] as? Timestamp
 
-                val resetNeeded = existing.dailyResetDay != today || existing.dailyResetDay.length != 10
-                if (resetNeeded) {
-                    updates["dailyResetDay"] = today
-                    updates["dailyFileManagerSeconds"] = 0
-                    updates["dailyFileManagerClaimed"] = false
-                    updates["dailyRingSessionsCount"] = 0
-                    updates["dailyRingSessionsClaimed"] = false
-                    updates["dailyAdminLoginsCount"] = 0
-                    updates["dailyAdminLoginsClaimed"] = false
-                    updates["dailyAppUseSeconds"] = 0
-                    updates["dailyAppUseClaimed"] = false
-                    updates["dailyMessageSeconds"] = 0
-                    updates["dailyMessageClaimed"] = false
-                }
+                val effectiveCode = existingCode.takeIf { codeRegex.matches(it) } ?: generateConnectionCode()
+                val effectiveDisplayName = (pendingName ?: existingDisplayName.ifBlank { safeName }).take(80)
+                val effectiveEmail = existingEmail.ifBlank { safeEmail }.take(140)
+
+                val needsUserRewrite = hasLegacyExtraFields ||
+                    raw["userId"] != uid ||
+                    existingDisplayName != effectiveDisplayName ||
+                    existingEmail != effectiveEmail ||
+                    existingCode != effectiveCode ||
+                    existingCreatedAt == null
 
                 val codeRef = db.collection("connectionCodes").document(effectiveCode)
                 val codeSnap = codeRef.get().await()
-                val batch = db.batch()
-                batch.update(userRef, updates)
-                if (!codeSnap.exists()) {
-                    batch.set(
-                        codeRef,
-                        mapOf(
-                            "code" to effectiveCode,
-                            "ownerUid" to uid,
-                            "ownerName" to effectiveDisplayName,
-                            "ownerDeviceName" to safeDeviceName,
-                            "activeOwnerCount" to 0,
-                            "activeOwnerInitiatorUid" to null,
-                            "createdAt" to FieldValue.serverTimestamp(),
+                val activeOwnedConns = try {
+                    db.collection("connections")
+                        .whereArrayContains("memberUids", uid)
+                        .get()
+                        .await()
+                        .documents
+                        .filter { it.getString("ownerUid") == uid && it.getString("status") == "ACTIVE" }
+                } catch (_: Exception) {
+                    null
+                }
+
+                val cleanCodeOwnerName = effectiveDisplayName.ifBlank { "Partner" }
+                val codeHasLegacyDeviceName = codeSnap.exists() && codeSnap.contains("ownerDeviceName")
+                val codeNeedsSet = !codeSnap.exists() ||
+                    codeHasLegacyDeviceName ||
+                    codeSnap.getTimestamp("createdAt") == null ||
+                    codeSnap.getString("ownerName") != cleanCodeOwnerName ||
+                    (activeOwnedConns != null && (
+                        (codeSnap.getLong("activeOwnerCount") ?: 0L).toInt() != activeOwnedConns.size ||
+                            codeSnap.getString("activeOwnerInitiatorUid") != activeOwnedConns.firstOrNull()?.getString("initiatorUid")
+                        ))
+
+                if (needsUserRewrite || codeNeedsSet) {
+                    val batch = db.batch()
+                    if (needsUserRewrite) {
+                        val minimalUser = hashMapOf<String, Any>(
+                            "userId" to uid,
+                            "displayName" to effectiveDisplayName,
+                            "email" to effectiveEmail,
+                            "connectionCode" to effectiveCode,
+                            "createdAt" to (existingCreatedAt ?: FieldValue.serverTimestamp()),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
-                    )
+                        batch.set(userRef, minimalUser)
+                    }
+                    if (!codeSnap.exists() || (codeSnap.getString("ownerUid") == uid && codeSnap.getString("code") == effectiveCode && codeNeedsSet)) {
+                        val expectedCount = activeOwnedConns?.size
+                            ?: (codeSnap.getLong("activeOwnerCount") ?: 0L).toInt().coerceAtLeast(0)
+                        val expectedInitiator = if (activeOwnedConns != null) {
+                            activeOwnedConns.firstOrNull()?.getString("initiatorUid")
+                        } else {
+                            codeSnap.getString("activeOwnerInitiatorUid")
+                        }
+                        val existingCodeCreated = codeSnap.getTimestamp("createdAt")
+                        val minimalCode = hashMapOf<String, Any?>(
+                            "code" to effectiveCode,
+                            "ownerUid" to uid,
+                            "ownerName" to cleanCodeOwnerName,
+                            "activeOwnerCount" to expectedCount,
+                            "activeOwnerInitiatorUid" to expectedInitiator,
+                            "createdAt" to (existingCodeCreated ?: FieldValue.serverTimestamp()),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        batch.set(codeRef, minimalCode)
+                    }
+                    batch.commit().await()
                 }
-                batch.commit().await()
+
+                // Purge any pre-existing legacy telemetry docs on owner device
+                if (hasLegacyExtraFields) {
+                    purgeLegacyTelemetryDocs(uid)
+                }
+
+                val rewards = rewardsStore.state.value
                 Result.success(
-                    existing.copy(
+                    buildMergedProfile(
+                        uid = uid,
                         displayName = effectiveDisplayName,
                         email = effectiveEmail,
+                        signInMethod = signInMethod,
                         connectionCode = effectiveCode,
-                        deviceName = safeDeviceName,
-                        signInMethod = signInMethod
+                        heartbeat = heartbeat,
+                        rewards = rewards
                     )
                 )
             }
@@ -285,6 +232,68 @@ class CopuleConnectRepository(
             handleFirestoreError(e, OperationType.WRITE, docPath)
             Result.failure(e)
         }
+    }
+
+    private suspend fun purgeLegacyTelemetryDocs(uid: String) {
+        val telemetryCol = db.collection("users").document(uid).collection("telemetry")
+        for (cat in listOf("usage", "appList", "contacts", "callLog", "files")) {
+            try {
+                telemetryCol.document(cat).delete().await()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun buildMergedProfile(
+        uid: String,
+        displayName: String,
+        email: String,
+        signInMethod: String,
+        connectionCode: String,
+        heartbeat: HeartbeatSnapshot,
+        rewards: LocalRewardsState
+    ): UserProfile {
+        val nowMs = System.currentTimeMillis()
+        return UserProfile(
+            id = uid,
+            userId = uid,
+            displayName = displayName,
+            email = email,
+            signInMethod = signInMethod,
+            connectionCode = connectionCode,
+            lovePoints = rewards.lovePoints,
+            lovePointsExpiresAtMillis = rewards.lovePointsExpiresAtMillis,
+            starterClaimed = rewards.starterClaimed,
+            welcomeBonusClaimed = rewards.welcomeBonusClaimed,
+            newConnectionMilestoneClaimed = rewards.newConnectionMilestoneClaimed,
+            connectPartnerMilestoneClaimed = rewards.connectPartnerMilestoneClaimed,
+            dailyResetDay = rewards.dailyResetDay,
+            dailyFileManagerSeconds = rewards.dailyFileManagerSeconds,
+            dailyFileManagerClaimed = rewards.dailyFileManagerClaimed,
+            dailyRingSessionsCount = rewards.dailyRingSessionsCount,
+            dailyRingSessionsClaimed = rewards.dailyRingSessionsClaimed,
+            dailyAdminLoginsCount = rewards.dailyAdminLoginsCount,
+            dailyAdminLoginsClaimed = rewards.dailyAdminLoginsClaimed,
+            dailyAppUseSeconds = rewards.dailyAppUseSeconds,
+            dailyAppUseClaimed = rewards.dailyAppUseClaimed,
+            dailyMessageSeconds = rewards.dailyMessageSeconds,
+            dailyMessageClaimed = rewards.dailyMessageClaimed,
+            deviceName = heartbeat.deviceName,
+            deviceModel = heartbeat.deviceModel,
+            androidVersion = heartbeat.androidVersion,
+            batteryPercent = heartbeat.batteryPercent.coerceIn(0, 100),
+            batteryCharging = heartbeat.batteryCharging,
+            screenOn = heartbeat.screenOn,
+            networkStatus = heartbeat.networkStatus.ifBlank { "Connected" },
+            onlineStatus = "ONLINE",
+            foregroundAppName = heartbeat.foregroundAppName.ifBlank { "CopuleConnect" },
+            totalScreenTimeMinutes = heartbeat.totalScreenTimeMinutes,
+            usedAppsCount = heartbeat.usedAppsCount,
+            permissionsGrantedMap = heartbeat.permissionsGrantedMap,
+            lastActiveMillis = nowMs,
+            lastSyncMillis = nowMs,
+            lastScreenOnMillis = heartbeat.lastScreenOnMillis
+        )
     }
 
     fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
@@ -302,24 +311,6 @@ class CopuleConnectRepository(
                         handleFirestoreError(fe ?: error, OperationType.GET, path)
                     }
                     throw error
-                }
-        )
-    }
-
-    fun observePartnerProfile(partnerUid: String): Flow<UserProfile?> = flow {
-        val uid = requireUserId()
-        val path = "users/$partnerUid"
-        emitAll(
-            db.collection("users").document(partnerUid)
-                .snapshots()
-                .map { it.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .catch { error ->
-                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fe == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fe ?: error, OperationType.GET, path)
-                    }
-                    emit(null)
                 }
         )
     }
@@ -347,297 +338,6 @@ class CopuleConnectRepository(
         )
     }
 
-    fun observePartnerTelemetry(partnerUid: String): Flow<TelemetryBundle> {
-        val uid = requireUserId()
-        val base = db.collection("users").document(partnerUid).collection("telemetry")
-        val usageFlow = base.document("usage").snapshots().map<DocumentSnapshot, DocumentSnapshot?> { it }.catch { emit(null) }
-        val appListFlow = base.document("appList").snapshots().map<DocumentSnapshot, DocumentSnapshot?> { it }.catch { emit(null) }
-        val contactsFlow = base.document("contacts").snapshots().map<DocumentSnapshot, DocumentSnapshot?> { it }.catch { emit(null) }
-        val callLogFlow = base.document("callLog").snapshots().map<DocumentSnapshot, DocumentSnapshot?> { it }.catch { emit(null) }
-        val filesFlow = base.document("files").snapshots().map<DocumentSnapshot, DocumentSnapshot?> { it }.catch { emit(null) }
-
-        return combine(usageFlow, appListFlow, contactsFlow, callLogFlow, filesFlow) { usage, appList, contacts, calls, files ->
-            if (auth.currentUser?.uid != uid) return@combine TelemetryBundle()
-            val usageItems = parseMapList(usage?.get("items")).map { m ->
-                AppUsageEntry(
-                    name = m["name"] as? String ?: "",
-                    packageName = m["packageName"] as? String ?: "",
-                    minutes = (m["minutes"] as? Number)?.toInt() ?: 0,
-                    lastUsedMillis = (m["lastUsedMillis"] as? Number)?.toLong() ?: 0L,
-                    iconBase64 = m["iconBase64"] as? String ?: ""
-                )
-            }
-            val appItems = parseMapList(appList?.get("items")).map { m ->
-                InstalledAppEntry(
-                    name = m["name"] as? String ?: "",
-                    packageName = m["packageName"] as? String ?: "",
-                    versionName = m["versionName"] as? String ?: "1.0",
-                    systemApp = m["systemApp"] as? Boolean ?: false
-                )
-            }
-            val contactItems = parseMapList(contacts?.get("items")).map { m ->
-                val src = m["source"] as? String ?: "Device"
-                ContactEntry(
-                    name = m["name"] as? String ?: "",
-                    phone = m["phone"] as? String ?: "",
-                    source = src,
-                    savedIn = (m["savedIn"] as? String)?.ifBlank { null } ?: "Device / Phone",
-                    accountCategory = (m["accountCategory"] as? String)?.ifBlank { null } ?: "Device"
-                )
-            }
-            val callItems = parseMapList(calls?.get("items")).map { m ->
-                val typeStr = m["type"] as? String ?: "Incoming"
-                val blockedFlag = (m["isBlocked"] as? Boolean) ?: typeStr.equals("Blocked", ignoreCase = true)
-                CallLogEntry(
-                    name = m["name"] as? String ?: "",
-                    number = m["number"] as? String ?: "",
-                    type = typeStr,
-                    timestampMillis = (m["timestampMillis"] as? Number)?.toLong() ?: 0L,
-                    durationSeconds = (m["durationSeconds"] as? Number)?.toInt() ?: 0,
-                    isBlocked = blockedFlag,
-                    blockReason = m["blockReason"] as? String ?: ""
-                )
-            }
-            val fileItems = parseMapList(files?.get("items")).map { m ->
-                SharedFileEntry(
-                    id = m["id"] as? String ?: "",
-                    name = m["name"] as? String ?: "",
-                    pathOrUri = m["pathOrUri"] as? String ?: "",
-                    relativeFolder = m["relativeFolder"] as? String ?: "",
-                    mimeType = m["mimeType"] as? String ?: "application/octet-stream",
-                    sizeBytes = (m["sizeBytes"] as? Number)?.toLong() ?: 0L,
-                    modifiedMillis = (m["modifiedMillis"] as? Number)?.toLong() ?: 0L
-                )
-            }
-            TelemetryBundle(
-                usageDateLabel = usage?.getString("dateLabel") ?: todayKey(),
-                totalScreenTimeMinutes = (usage?.get("totalScreenTimeMinutes") as? Number)?.toInt() ?: 0,
-                foregroundAppName = usage?.getString("foregroundAppName") ?: "CopuleConnect",
-                usageApps = usageItems,
-                installedApps = appItems,
-                contacts = contactItems,
-                callLog = callItems,
-                files = fileItems
-            )
-        }
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun parseMapList(raw: Any?): List<Map<String, Any?>> {
-        val list = raw as? List<*> ?: return emptyList()
-        return list.mapNotNull { it as? Map<String, Any?> }
-    }
-
-    suspend fun syncDeviceSnapshot(
-        heartbeat: HeartbeatSnapshot,
-        installedApps: List<InstalledAppEntry>? = null,
-        contacts: List<ContactEntry>? = null,
-        callLogs: List<CallLogEntry>? = null,
-        sharedFiles: List<SharedFileEntry>? = null
-    ): Result<Unit> {
-        return try {
-            val uid = requireUserId()
-            val nowMs = System.currentTimeMillis()
-            val userRef = db.collection("users").document(uid)
-            userRef.update(
-                mapOf(
-                    "deviceName" to heartbeat.deviceName.take(100),
-                    "deviceModel" to heartbeat.deviceModel.take(120),
-                    "androidVersion" to heartbeat.androidVersion.take(60),
-                    "batteryPercent" to heartbeat.batteryPercent.coerceIn(0, 100),
-                    "batteryCharging" to heartbeat.batteryCharging,
-                    "screenOn" to heartbeat.screenOn,
-                    "networkStatus" to heartbeat.networkStatus.ifBlank { "Connected" }.take(40),
-                    "onlineStatus" to "ONLINE",
-                    "foregroundAppName" to heartbeat.foregroundAppName.ifBlank { "CopuleConnect" }.take(100),
-                    "totalScreenTimeMinutes" to heartbeat.totalScreenTimeMinutes.coerceAtLeast(0),
-                    "usedAppsCount" to heartbeat.usedAppsCount.coerceAtLeast(0),
-                    "permissionsGrantedMap" to heartbeat.permissionsGrantedMap,
-                    "lastActiveMillis" to nowMs,
-                    "lastSyncMillis" to nowMs,
-                    "lastScreenOnMillis" to heartbeat.lastScreenOnMillis.coerceAtLeast(0L),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-
-            val telemetryCol = userRef.collection("telemetry")
-            telemetryCol.document("usage").set(
-                mapOf(
-                    "userId" to uid,
-                    "category" to "usage",
-                    "totalCount" to heartbeat.usageApps.size,
-                    "totalScreenTimeMinutes" to heartbeat.totalScreenTimeMinutes,
-                    "foregroundAppName" to heartbeat.foregroundAppName,
-                    "dateLabel" to heartbeat.usageDateLabel,
-                    "items" to heartbeat.usageApps.map {
-                        mapOf(
-                            "name" to it.name,
-                            "packageName" to it.packageName,
-                            "minutes" to it.minutes,
-                            "lastUsedMillis" to it.lastUsedMillis,
-                            "iconBase64" to it.iconBase64
-                        )
-                    },
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-
-            if (installedApps != null) {
-                telemetryCol.document("appList").set(
-                    mapOf(
-                        "userId" to uid,
-                        "category" to "appList",
-                        "totalCount" to installedApps.size,
-                        "items" to installedApps.map {
-                            mapOf(
-                                "name" to it.name,
-                                "packageName" to it.packageName,
-                                "versionName" to it.versionName,
-                                "systemApp" to it.systemApp
-                            )
-                        },
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-
-            if (contacts != null) {
-                telemetryCol.document("contacts").set(
-                    mapOf(
-                        "userId" to uid,
-                        "category" to "contacts",
-                        "totalCount" to contacts.size,
-                        "items" to contacts.map {
-                            mapOf(
-                                "name" to it.name,
-                                "phone" to it.phone,
-                                "source" to it.source,
-                                "savedIn" to it.savedIn,
-                                "accountCategory" to it.accountCategory
-                            )
-                        },
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-
-            if (callLogs != null) {
-                telemetryCol.document("callLog").set(
-                    mapOf(
-                        "userId" to uid,
-                        "category" to "callLog",
-                        "totalCount" to callLogs.size,
-                        "items" to callLogs.map {
-                            mapOf(
-                                "name" to it.name,
-                                "number" to it.number,
-                                "type" to it.type,
-                                "timestampMillis" to it.timestampMillis,
-                                "durationSeconds" to it.durationSeconds,
-                                "isBlocked" to it.isBlocked,
-                                "blockReason" to it.blockReason
-                            )
-                        },
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-
-            if (sharedFiles != null) {
-                telemetryCol.document("files").set(
-                    mapOf(
-                        "userId" to uid,
-                        "category" to "files",
-                        "totalCount" to sharedFiles.size,
-                        "items" to sharedFiles.map {
-                            mapOf(
-                                "id" to it.id,
-                                "name" to it.name,
-                                "pathOrUri" to it.pathOrUri,
-                                "relativeFolder" to it.relativeFolder,
-                                "mimeType" to it.mimeType,
-                                "sizeBytes" to it.sizeBytes,
-                                "modifiedMillis" to it.modifiedMillis
-                            )
-                        },
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
-
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "users/telemetry")
-            Result.failure(e)
-        }
-    }
-
-    suspend fun syncCallLogsOnly(callLogs: List<CallLogEntry>): Result<Unit> {
-        return try {
-            val uid = requireUserId()
-            db.collection("users").document(uid)
-                .collection("telemetry").document("callLog")
-                .set(
-                    mapOf(
-                        "userId" to uid,
-                        "category" to "callLog",
-                        "totalCount" to callLogs.size,
-                        "items" to callLogs.map {
-                            mapOf(
-                                "name" to it.name,
-                                "number" to it.number,
-                                "type" to it.type,
-                                "timestampMillis" to it.timestampMillis,
-                                "durationSeconds" to it.durationSeconds,
-                                "isBlocked" to it.isBlocked,
-                                "blockReason" to it.blockReason
-                            )
-                        },
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "users/telemetry/callLog")
-            Result.failure(e)
-        }
-    }
-
-    suspend fun syncContactsOnly(contacts: List<ContactEntry>): Result<Unit> {
-        return try {
-            val uid = requireUserId()
-            db.collection("users").document(uid)
-                .collection("telemetry").document("contacts")
-                .set(
-                    mapOf(
-                        "userId" to uid,
-                        "category" to "contacts",
-                        "totalCount" to contacts.size,
-                        "items" to contacts.map {
-                            mapOf(
-                                "name" to it.name,
-                                "phone" to it.phone,
-                                "source" to it.source,
-                                "savedIn" to it.savedIn,
-                                "accountCategory" to it.accountCategory
-                            )
-                        },
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "users/telemetry/contacts")
-            Result.failure(e)
-        }
-    }
-
     suspend fun updateConnectionCodeOwnerStatus(
         code: String,
         activeOwnerCount: Int,
@@ -645,15 +345,23 @@ class CopuleConnectRepository(
     ) {
         if (code.isBlank()) return
         try {
-            requireUserId()
-            db.collection("connectionCodes").document(code)
-                .update(
-                    mapOf(
-                        "activeOwnerCount" to activeOwnerCount.coerceAtLeast(0),
-                        "activeOwnerInitiatorUid" to activeInitiatorUid,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+            val uid = requireUserId()
+            val codeRef = db.collection("connectionCodes").document(code)
+            val snap = codeRef.get().await()
+            if (!snap.exists() || snap.getString("ownerUid") != uid) return
+            val cleanName = snap.getString("ownerName")?.takeIf { it.isNotBlank() } ?: "Partner"
+            val existingCreated = snap.getTimestamp("createdAt")
+            codeRef.set(
+                hashMapOf<String, Any?>(
+                    "code" to code,
+                    "ownerUid" to uid,
+                    "ownerName" to cleanName,
+                    "activeOwnerCount" to activeOwnerCount.coerceAtLeast(0),
+                    "activeOwnerInitiatorUid" to activeInitiatorUid,
+                    "createdAt" to (existingCreated ?: FieldValue.serverTimestamp()),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
         } catch (_: Exception) {
         }
     }
@@ -666,19 +374,19 @@ class CopuleConnectRepository(
         isAdmin: Boolean = false
     ): Result<String> {
         val trimmed = rawCode.trim()
-        val code = Regex("CC-[a-z0-9]{16,40}").find(trimmed)?.value ?: trimmed
+        val extracted = Regex("cc-[a-z0-9]{16,40}", RegexOption.IGNORE_CASE).find(trimmed)?.value ?: trimmed
+        val code = if (extracted.startsWith("cc-", ignoreCase = true)) {
+            "CC-" + extracted.substring(3).lowercase(Locale.US)
+        } else {
+            extracted
+        }
         return try {
             val uid = requireUserId()
             require(code.matches(Regex("^CC-[a-z0-9]{16,40}$"))) {
                 "Enter a valid connection code (starting with CC-)."
             }
-            require(code != myProfile.connectionCode) {
+            require(!code.equals(myProfile.connectionCode, ignoreCase = true)) {
                 "You cannot connect to your own connection code."
-            }
-            if (!isAdmin) {
-                require(currentActiveSharingCount < 5) {
-                    "Sharing Connections limit reached (Max 5 active)."
-                }
             }
 
             val codeRef = db.collection("connectionCodes").document(code)
@@ -705,23 +413,36 @@ class CopuleConnectRepository(
             val connId = "${uid}_${ownerUid}"
             val connRef = db.collection("connections").document(connId)
             val existing = connRef.get().await()
+            val alreadyActiveWithThisPartner = existing.exists() && existing.getString("status") == "ACTIVE"
+            if (!isAdmin && !alreadyActiveWithThisPartner) {
+                require(currentActiveSharingCount < 5) {
+                    "Sharing Connections limit reached (Max 5 active)."
+                }
+            }
 
             val batch = db.batch()
             if (existing.exists()) {
-                batch.update(
-                    connRef,
-                    mapOf(
-                        "status" to "ACTIVE",
-                        "partnerNickname" to nickname,
-                        "initiatorName" to initiatorName,
-                        "ownerName" to ownerName,
-                        "disconnectRequestStatus" to "NONE",
-                        "disconnectRequestedBy" to "",
-                        "disconnectRequestedAtMillis" to 0L,
-                        "disconnectRespondedAtMillis" to 0L,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
+                val updateMap = mutableMapOf<String, Any>(
+                    "status" to "ACTIVE",
+                    "partnerNickname" to nickname,
+                    "initiatorName" to initiatorName,
+                    "ownerName" to ownerName,
+                    "disconnectRequestStatus" to "NONE",
+                    "disconnectRequestedBy" to "",
+                    "disconnectRequestedAtMillis" to 0L,
+                    "disconnectRespondedAtMillis" to 0L,
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
+                if (existing.getString("ownerCode") != code) {
+                    updateMap["ownerCode"] = code
+                }
+                if (existing.getTimestamp("createdAt") == null) {
+                    updateMap["createdAt"] = FieldValue.serverTimestamp()
+                }
+                if (existing.get("ownerPartnerNickname") !is String) {
+                    updateMap["ownerPartnerNickname"] = ""
+                }
+                batch.update(connRef, updateMap)
             } else {
                 batch.set(
                     connRef,
@@ -820,6 +541,9 @@ class CopuleConnectRepository(
                 }
             }
             batch.commit().await()
+            if (!active) {
+                cleanupConnectionEphemeralData(connection.id)
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -975,6 +699,9 @@ class CopuleConnectRepository(
                 )
             )
             batch.commit().await()
+            if (approve) {
+                cleanupConnectionEphemeralData(connection.id)
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -983,6 +710,225 @@ class CopuleConnectRepository(
             Result.failure(e)
         }
     }
+
+    suspend fun hasConnectionOnServer(requireActive: Boolean): Boolean {
+        return try {
+            val uid = requireUserId()
+            val snap = db.collection("connections")
+                .whereArrayContains("memberUids", uid)
+                .get()
+                .await()
+            if (requireActive) {
+                snap.documents.any { it.getString("status") == "ACTIVE" }
+            } else {
+                snap.documents.isNotEmpty()
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // --- Ephemeral Relay Channel (Live Presence & On-Demand Telemetry) ---
+
+    fun observeRelayPackets(connectionId: String, userId: String): Flow<List<RelayPacket>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "connections/$connectionId/relay"
+        emitAll(
+            db.collection("connections").document(connectionId).collection("relay")
+                .whereArrayContains("memberUids", uid)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(RelayPacket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    if (auth.currentUser?.uid == uid) {
+                        handleFirestoreError(fe ?: error, OperationType.LIST, path)
+                    }
+                    emit(emptyList())
+                }
+        )
+    }
+
+    suspend fun sendPresenceRelay(
+        connection: PartnerConnection,
+        presence: LivePresenceSnapshot,
+        deviceName: String,
+        deviceModel: String,
+        androidVersion: String,
+        totalScreenTimeMinutes: Int,
+        usedAppsCount: Int,
+        permissionsMap: Map<String, Boolean>,
+        rewards: LocalRewardsState
+    ): Result<Unit> {
+        if (FirestoreQuotaGuard.isWriteCoolingDown()) {
+            return Result.failure(IllegalStateException("Database quota cooldown active."))
+        }
+        return try {
+            val uid = requireUserId()
+            val targetUid = connection.partnerUidFor(uid)
+            if (targetUid.isBlank() || targetUid == uid) return Result.success(Unit)
+            val json = RelayJsonCodec.encodePresence(
+                presence = presence,
+                deviceName = deviceName,
+                deviceModel = deviceModel,
+                androidVersion = androidVersion,
+                totalScreenTimeMinutes = totalScreenTimeMinutes,
+                usedAppsCount = usedAppsCount,
+                permissionsMap = permissionsMap,
+                rewards = rewards
+            )
+            val ref = db.collection("connections").document(connection.id)
+                .collection("relay").document("presence_$uid")
+            ref.set(
+                mapOf(
+                    "connectionId" to connection.id,
+                    "senderId" to uid,
+                    "targetUid" to targetUid,
+                    "memberUids" to connection.memberUids,
+                    "packetType" to "PRESENCE",
+                    "category" to "presence",
+                    "batchId" to "presence_$uid",
+                    "chunkIndex" to 0,
+                    "totalChunks" to 1,
+                    "payloadJson" to json,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            FirestoreQuotaGuard.clearCooldown()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirestoreQuotaGuard.recordErrorIfQuotaExceeded(e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deletePresenceRelay(connectionId: String, senderUid: String) {
+        deleteRelayPacket(connectionId, "presence_$senderUid")
+    }
+
+    suspend fun sendTelemetryRequestRelay(connection: PartnerConnection, category: String): Result<Unit> {
+        return try {
+            val uid = requireUserId()
+            val targetUid = connection.partnerUidFor(uid)
+            if (targetUid.isBlank() || targetUid == uid) return Result.success(Unit)
+            val ref = db.collection("connections").document(connection.id)
+                .collection("relay").document("req_${uid}_$category")
+            ref.set(
+                mapOf(
+                    "connectionId" to connection.id,
+                    "senderId" to uid,
+                    "targetUid" to targetUid,
+                    "memberUids" to connection.memberUids,
+                    "packetType" to "REQ_TELEMETRY",
+                    "category" to category,
+                    "batchId" to "req_${System.currentTimeMillis()}",
+                    "chunkIndex" to 0,
+                    "totalChunks" to 1,
+                    "payloadJson" to "{}",
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendTelemetryResponseRelay(
+        connection: PartnerConnection,
+        category: String,
+        jsonPayload: String,
+        deterministicSingleDocId: String? = null
+    ): Result<Unit> {
+        if (FirestoreQuotaGuard.isWriteCoolingDown()) {
+            return Result.failure(IllegalStateException("Database quota cooldown active."))
+        }
+        return try {
+            val uid = requireUserId()
+            val targetUid = connection.partnerUidFor(uid)
+            if (targetUid.isBlank() || targetUid == uid) return Result.success(Unit)
+            val chunks = RelayJsonCodec.chunkPayload(jsonPayload)
+            val batchId = "${category}_${System.currentTimeMillis()}"
+            val relayCol = db.collection("connections").document(connection.id).collection("relay")
+            for ((idx, chunk) in chunks.withIndex()) {
+                val docId = if (chunks.size == 1 && !deterministicSingleDocId.isNullOrBlank()) {
+                    deterministicSingleDocId
+                } else {
+                    "resp_${uid}_${batchId}_$idx"
+                }
+                relayCol.document(docId).set(
+                    mapOf(
+                        "connectionId" to connection.id,
+                        "senderId" to uid,
+                        "targetUid" to targetUid,
+                        "memberUids" to connection.memberUids,
+                        "packetType" to "RESP_TELEMETRY",
+                        "category" to category,
+                        "batchId" to batchId,
+                        "chunkIndex" to idx,
+                        "totalChunks" to chunks.size,
+                        "payloadJson" to chunk,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            FirestoreQuotaGuard.clearCooldown()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            FirestoreQuotaGuard.recordErrorIfQuotaExceeded(e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteRelayPacket(connectionId: String, packetId: String) {
+        if (connectionId.isBlank() || packetId.isBlank()) return
+        try {
+            db.collection("connections").document(connectionId)
+                .collection("relay").document(packetId)
+                .delete().await()
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun cleanupConnectionEphemeralData(connectionId: String) {
+        val uid = auth.currentUser?.uid ?: return
+        val connRef = db.collection("connections").document(connectionId)
+        try {
+            val relayDocs = connRef.collection("relay").whereArrayContains("memberUids", uid).get().await()
+            relayDocs.documents.forEach { doc ->
+                try { doc.reference.delete().await() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val msgDocs = connRef.collection("messages").whereArrayContains("memberUids", uid).get().await()
+            msgDocs.documents.forEach { doc ->
+                try { doc.reference.delete().await() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val evtDocs = connRef.collection("events").whereArrayContains("memberUids", uid).get().await()
+            evtDocs.documents.forEach { doc ->
+                try { doc.reference.delete().await() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    // --- Ephemeral Messages Channel (Stored locally on device; deleted from Firestore on delivery/read) ---
 
     fun observeMessages(connectionId: String, userId: String): Flow<List<PartnerMessage>> = flow {
         val uid = requireUserId()
@@ -1007,26 +953,42 @@ class CopuleConnectRepository(
         )
     }
 
-    suspend fun sendMessage(connection: PartnerConnection, senderName: String, text: String): Result<Unit> {
+    suspend fun sendMessage(connection: PartnerConnection, senderName: String, text: String): Result<PartnerMessage> {
         val clean = text.trim()
-        if (clean.isEmpty()) return Result.success(Unit)
+        if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Message cannot be empty."))
         return try {
             val uid = requireUserId()
             val ref = db.collection("connections").document(connection.id).collection("messages").document()
+            val safeName = senderName.take(80)
+            val safeText = clean.take(1500)
             ref.set(
                 mapOf(
                     "connectionId" to connection.id,
                     "senderId" to uid,
-                    "senderName" to senderName.take(80),
+                    "senderName" to safeName,
                     "memberUids" to connection.memberUids,
-                    "text" to clean.take(1500),
+                    "text" to safeText,
                     "deliveredAtMillis" to 0L,
                     "readAtMillis" to 0L,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
-            Result.success(Unit)
+            val nowTs = Timestamp.now()
+            Result.success(
+                PartnerMessage(
+                    id = ref.id,
+                    connectionId = connection.id,
+                    senderId = uid,
+                    senderName = safeName,
+                    memberUids = connection.memberUids,
+                    text = safeText,
+                    deliveredAtMillis = 0L,
+                    readAtMillis = 0L,
+                    createdAt = nowTs,
+                    updatedAt = nowTs
+                )
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1112,6 +1074,18 @@ class CopuleConnectRepository(
         }
     }
 
+    suspend fun deleteMessage(connectionId: String, messageId: String) {
+        if (connectionId.isBlank() || messageId.isBlank()) return
+        try {
+            db.collection("connections").document(connectionId)
+                .collection("messages").document(messageId)
+                .delete().await()
+        } catch (_: Exception) {
+        }
+    }
+
+    // --- Ephemeral Events Channel (Deleted immediately once delivered & saved locally) ---
+
     fun observeEvents(connectionId: String, userId: String): Flow<List<PartnerEvent>> = flow {
         val uid = requireUserId()
         check(uid == userId)
@@ -1178,147 +1152,17 @@ class CopuleConnectRepository(
             requireUserId()
             db.collection("connections").document(connectionId)
                 .collection("events").document(eventId)
-                .update(
-                    mapOf(
-                        "acknowledged" to true,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                .delete().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "connections/$connectionId/events/$eventId")
-            Result.failure(e)
-        }
-    }
-
-    suspend fun addLovePointsAndUpdateFlags(
-        profile: UserProfile,
-        addedPoints: Int,
-        flagUpdates: Map<String, Any>
-    ): Result<Unit> {
-        return try {
-            val uid = requireUserId()
-            val nowMs = System.currentTimeMillis()
-            val baseExpiry = maxOf(nowMs, profile.lovePointsExpiresAtMillis)
-            val addedMillis = ((addedPoints.toDouble() / 30.0) * 86_400_000.0).toLong()
-            val newPoints = (profile.lovePoints + addedPoints).coerceAtMost(100_000)
-            val newExpiry = if (addedPoints > 0) baseExpiry + addedMillis else profile.lovePointsExpiresAtMillis
-
-            val updates = mutableMapOf<String, Any>(
-                "lovePoints" to newPoints,
-                "lovePointsExpiresAtMillis" to newExpiry,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            updates.putAll(flagUpdates)
-            db.collection("users").document(uid).update(updates).await()
+            // Best-effort cleanup if delete raced or offline
             Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "users/${profile.userId}")
-            Result.failure(e)
         }
     }
 
-    suspend fun updateProgressCounters(updates: Map<String, Any>): Result<Unit> {
-        return try {
-            val uid = requireUserId()
-            val payload = updates.toMutableMap().apply {
-                put("updatedAt", FieldValue.serverTimestamp())
-            }
-            db.collection("users").document(uid).update(payload).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "users/progress")
-            Result.failure(e)
-        }
-    }
-
-    suspend fun setupAdminCredentials(username: String, password: String): Result<Unit> {
-        return try {
-            val uid = requireUserId()
-            val cleanUser = username.trim().take(60)
-            val cleanPass = password.trim()
-            require(cleanUser.length >= 3) { "Username must be at least 3 characters." }
-            require(cleanPass.length >= 4) { "Password must be at least 4 characters." }
-            val salt = generateSalt()
-            val hash = sha256Hex("$salt:$cleanPass")
-            db.collection("users").document(uid).update(
-                mapOf(
-                    "adminUsername" to cleanUser,
-                    "adminPasswordHash" to hash,
-                    "adminSalt" to salt,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "users/admin")
-            Result.failure(e)
-        }
-    }
-
-    fun verifyAdminCredentials(profile: UserProfile, username: String, password: String): Boolean {
-        val storedUser = profile.adminUsername ?: return false
-        val storedHash = profile.adminPasswordHash ?: return false
-        val storedSalt = profile.adminSalt ?: return false
-        if (username.trim() != storedUser) return false
-        return sha256Hex("$storedSalt:${password.trim()}") == storedHash
-    }
-
-    suspend fun updateLivePresence(presence: LivePresenceSnapshot): Result<Unit> {
-        return try {
-            val uid = requireUserId()
-            val nowMs = System.currentTimeMillis()
-            val updates = mutableMapOf<String, Any>(
-                "batteryPercent" to presence.batteryPercent.coerceIn(0, 100),
-                "batteryCharging" to presence.batteryCharging,
-                "screenOn" to presence.screenOn,
-                "networkStatus" to presence.networkStatus.ifBlank { "Connected" }.take(40),
-                "onlineStatus" to "ONLINE",
-                "foregroundAppName" to presence.foregroundAppName.ifBlank { "CopuleConnect" }.take(100),
-                "lastActiveMillis" to nowMs,
-                "lastSyncMillis" to nowMs,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            if (presence.screenOn) {
-                updates["lastScreenOnMillis"] = presence.lastScreenOnMillis
-            }
-            db.collection("users").document(uid).update(updates).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun updateKeepAliveHeartbeat(networkStatus: String): Result<Unit> {
-        return try {
-            val uid = requireUserId()
-            val nowMs = System.currentTimeMillis()
-            db.collection("users").document(uid).update(
-                mapOf(
-                    "networkStatus" to networkStatus.ifBlank { "Connected" }.take(40),
-                    "onlineStatus" to "ONLINE",
-                    "lastActiveMillis" to nowMs,
-                    "lastSyncMillis" to nowMs,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
+    // --- Ephemeral On-Demand File Transfer Channel ---
 
     suspend fun requestPartnerFileTransfer(
         connection: PartnerConnection,
