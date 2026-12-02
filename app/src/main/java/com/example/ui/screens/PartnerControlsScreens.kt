@@ -853,6 +853,7 @@ private fun InBuiltImageViewer(file: File) {
             try {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(file.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
                 var sampleSize = 1
                 val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
                 while (maxDim / sampleSize > 1920) {
@@ -862,7 +863,7 @@ private fun InBuiltImageViewer(file: File) {
                     file.absolutePath,
                     BitmapFactory.Options().apply { inSampleSize = sampleSize }
                 )
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 null
             }
         }
@@ -884,6 +885,15 @@ private fun InBuiltImageViewer(file: File) {
     }
 }
 
+private class PdfRenderHolder(
+    val pfd: ParcelFileDescriptor,
+    val renderer: PdfRenderer
+) {
+    val lock = Any()
+    @Volatile
+    var closed = false
+}
+
 @Composable
 private fun InBuiltPdfViewer(
     file: File,
@@ -899,45 +909,73 @@ private fun InBuiltPdfViewer(
             val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             val renderer = PdfRenderer(pfd)
             pageCount = renderer.pageCount
-            Pair(pfd, renderer)
-        } catch (e: Exception) {
-            pdfError = e.localizedMessage ?: "Unable to open PDF"
+            if (renderer.pageCount <= 0) {
+                pdfError = "PDF contains no readable pages."
+            }
+            PdfRenderHolder(pfd, renderer)
+        } catch (t: Throwable) {
+            pdfError = t.localizedMessage ?: "Unable to open PDF"
             null
         }
     }
 
     DisposableEffect(holder) {
         onDispose {
-            try {
-                holder?.second?.close()
-                holder?.first?.close()
-            } catch (_: Exception) {
+            if (holder != null) {
+                synchronized(holder.lock) {
+                    holder.closed = true
+                    try {
+                        holder.renderer.close()
+                    } catch (_: Throwable) {
+                    }
+                    try {
+                        holder.pfd.close()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }
     }
 
     LaunchedEffect(holder, pageIndex) {
-        val renderer = holder?.second ?: return@LaunchedEffect
-        if (renderer.pageCount <= 0) return@LaunchedEffect
-        val safeIdx = pageIndex.coerceIn(0, renderer.pageCount - 1)
+        val activeHolder = holder ?: return@LaunchedEffect
+        val count = activeHolder.renderer.pageCount
+        if (count <= 0) return@LaunchedEffect
+        val safeIdx = pageIndex.coerceIn(0, count - 1)
         val rendered = withContext(Dispatchers.IO) {
-            try {
-                val page = renderer.openPage(safeIdx)
-                val scale = 2
-                val bmp = Bitmap.createBitmap(
-                    (page.width * scale).coerceAtLeast(1),
-                    (page.height * scale).coerceAtLeast(1),
-                    Bitmap.Config.ARGB_8888
-                )
-                bmp.eraseColor(android.graphics.Color.WHITE)
-                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                page.close()
-                bmp
-            } catch (_: Exception) {
-                null
+            synchronized(activeHolder.lock) {
+                if (activeHolder.closed) return@withContext null
+                var page: PdfRenderer.Page? = null
+                try {
+                    page = activeHolder.renderer.openPage(safeIdx)
+                    val rawW = (page.width * 2).coerceAtLeast(1)
+                    val rawH = (page.height * 2).coerceAtLeast(1)
+                    val maxDim = 2048f
+                    val downScale = if (rawW > maxDim || rawH > maxDim) {
+                        maxDim / maxOf(rawW, rawH).toFloat()
+                    } else {
+                        1f
+                    }
+                    val targetW = (rawW * downScale).toInt().coerceIn(1, 2048)
+                    val targetH = (rawH * downScale).toInt().coerceIn(1, 2048)
+                    val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(android.graphics.Color.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bmp
+                } catch (t: Throwable) {
+                    pdfError = t.localizedMessage ?: "Unable to render PDF page"
+                    null
+                } finally {
+                    try {
+                        page?.close()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         }
-        pageBitmap = rendered
+        if (rendered != null) {
+            pageBitmap = rendered
+        }
     }
 
     if (pdfError != null) {
@@ -1049,6 +1087,18 @@ private fun InBuiltMediaPlayer(
     isAudioOnly: Boolean,
     onOpenExternal: () -> Unit
 ) {
+    var mediaError by remember(file.absolutePath) { mutableStateOf<String?>(null) }
+    var videoViewRef by remember(file.absolutePath) { mutableStateOf<VideoView?>(null) }
+
+    DisposableEffect(file.absolutePath) {
+        onDispose {
+            try {
+                videoViewRef?.stopPlayback()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     Column(
         modifier = Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1070,23 +1120,51 @@ private fun InBuiltMediaPlayer(
             )
         }
 
-        AndroidView(
-            factory = { ctx ->
-                VideoView(ctx).apply {
-                    val controller = MediaController(ctx)
-                    controller.setAnchorView(this)
-                    setMediaController(controller)
-                    setVideoPath(file.absolutePath)
-                    setOnPreparedListener { mp ->
-                        mp.isLooping = false
-                        start()
+        if (mediaError != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = mediaError ?: "Playback error",
+                    color = RedAlert,
+                    textAlign = TextAlign.Center
+                )
+            }
+        } else {
+            AndroidView(
+                factory = { ctx ->
+                    VideoView(ctx).apply {
+                        videoViewRef = this
+                        val controller = MediaController(ctx)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        setOnErrorListener { _, _, _ ->
+                            mediaError = "Unable to play this media file in-app."
+                            true
+                        }
+                        setOnPreparedListener { mp ->
+                            try {
+                                mp.isLooping = false
+                                start()
+                            } catch (_: Throwable) {
+                                mediaError = "Unable to start media playback."
+                            }
+                        }
+                        try {
+                            setVideoPath(file.absolutePath)
+                        } catch (_: Throwable) {
+                            mediaError = "Unable to load media file."
+                        }
                     }
-                }
-            },
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-        )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        }
 
         OutlinedRoseButton(
             text = "Open In External Player",

@@ -123,6 +123,18 @@ private fun openMobileDataSettings(context: Context) {
     }
 }
 
+private enum class UpdateGateStage {
+    CHECKING_INITIAL,
+    NO_NETWORK,
+    OUT_OF_DATE,
+    CHECKING_FOR_UPDATE,
+    UPDATE_AVAILABLE,
+    DOWNLOADING,
+    NEEDS_INSTALL_PERMISSION,
+    INSTALLING,
+    ERROR
+}
+
 @Composable
 fun SplashUpdateGate(
     content: @Composable () -> Unit
@@ -148,8 +160,16 @@ fun SplashUpdateGate(
                 AppUpdateManager.openUnknownAppSourcesSettings(context)
             }
         } else {
-            gateState = UpdateGateState.Installing(info, apkFile)
-            AppUpdateManager.launchApkInstaller(context, apkFile)
+            val launched = AppUpdateManager.launchApkInstaller(context, apkFile)
+            gateState = if (launched) {
+                UpdateGateState.Installing(info, apkFile)
+            } else {
+                UpdateGateState.Error(
+                    title = "Installer Unavailable",
+                    message = "Could not open the Android package installer. Please enable Install Unknown Apps and retry.",
+                    retryDownloadsStep = true
+                )
+            }
         }
     }
 
@@ -238,8 +258,16 @@ fun SplashUpdateGate(
                     }
                     is UpdateGateState.NeedsInstallPermission -> {
                         if (AppUpdateManager.canInstallUnknownApps(context)) {
-                            gateState = UpdateGateState.Installing(current.info, current.apkFile)
-                            AppUpdateManager.launchApkInstaller(context, current.apkFile)
+                            val launched = AppUpdateManager.launchApkInstaller(context, current.apkFile)
+                            gateState = if (launched) {
+                                UpdateGateState.Installing(current.info, current.apkFile)
+                            } else {
+                                UpdateGateState.Error(
+                                    title = "Installer Unavailable",
+                                    message = "Could not open the Android package installer. Please retry.",
+                                    retryDownloadsStep = true
+                                )
+                            }
                         }
                     }
                     else -> Unit
@@ -259,20 +287,55 @@ fun SplashUpdateGate(
         closeApplication(context)
     }
 
+    var latestCheckingForUpdate by remember { mutableStateOf<UpdateGateState.CheckingForUpdate?>(null) }
+    var latestOutOfDate by remember { mutableStateOf<UpdateGateState.OutOfDate?>(null) }
+    var latestUpdateAvailable by remember { mutableStateOf<UpdateGateState.UpdateAvailable?>(null) }
+    var latestDownloading by remember { mutableStateOf<UpdateGateState.Downloading?>(null) }
+    var latestNeedsPermission by remember { mutableStateOf<UpdateGateState.NeedsInstallPermission?>(null) }
+    var latestInstalling by remember { mutableStateOf<UpdateGateState.Installing?>(null) }
+    var latestError by remember { mutableStateOf<UpdateGateState.Error?>(null) }
+
+    when (val s = gateState) {
+        is UpdateGateState.CheckingForUpdate -> latestCheckingForUpdate = s
+        is UpdateGateState.OutOfDate -> latestOutOfDate = s
+        is UpdateGateState.UpdateAvailable -> latestUpdateAvailable = s
+        is UpdateGateState.Downloading -> latestDownloading = s
+        is UpdateGateState.NeedsInstallPermission -> latestNeedsPermission = s
+        is UpdateGateState.Installing -> latestInstalling = s
+        is UpdateGateState.Error -> latestError = s
+        else -> Unit
+    }
+
+    val stage = when (gateState) {
+        is UpdateGateState.CheckingInitial -> UpdateGateStage.CHECKING_INITIAL
+        is UpdateGateState.NoNetwork -> UpdateGateStage.NO_NETWORK
+        is UpdateGateState.OutOfDate -> UpdateGateStage.OUT_OF_DATE
+        is UpdateGateState.CheckingForUpdate -> UpdateGateStage.CHECKING_FOR_UPDATE
+        is UpdateGateState.UpdateAvailable -> UpdateGateStage.UPDATE_AVAILABLE
+        is UpdateGateState.Downloading -> UpdateGateStage.DOWNLOADING
+        is UpdateGateState.NeedsInstallPermission -> UpdateGateStage.NEEDS_INSTALL_PERMISSION
+        is UpdateGateState.Installing -> UpdateGateStage.INSTALLING
+        is UpdateGateState.Error -> UpdateGateStage.ERROR
+        is UpdateGateState.Passed -> UpdateGateStage.CHECKING_INITIAL
+    }
+
     AnimatedContent(
-        targetState = gateState,
+        targetState = stage,
         transitionSpec = {
             (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240))) togetherWith
                 (fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180)))
         },
         label = "splash_update_gate_transition"
-    ) { state ->
-    when (state) {
-        is UpdateGateState.CheckingInitial -> {
+    ) { currentStage ->
+    when (currentStage) {
+        UpdateGateStage.CHECKING_INITIAL -> {
             SplashSessionScreen(statusText = "Checking network & app version...")
         }
-        is UpdateGateState.CheckingForUpdate -> {
-            SplashSessionScreen(statusText = "Checking for update (${state.remoteVersion})...")
+        UpdateGateStage.CHECKING_FOR_UPDATE -> {
+            val verLabel = latestCheckingForUpdate?.remoteVersion.orEmpty()
+            SplashSessionScreen(
+                statusText = if (verLabel.isNotBlank()) "Checking for update ($verLabel)..." else "Checking for update..."
+            )
         }
         else -> {
             Box(
@@ -290,8 +353,8 @@ fun SplashUpdateGate(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    when (state) {
-                        is UpdateGateState.NoNetwork -> {
+                    when (currentStage) {
+                        UpdateGateStage.NO_NETWORK -> {
                             PremiumHeroBannerCard(borderColor = RedPillBorder) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -357,7 +420,8 @@ fun SplashUpdateGate(
                             }
                         }
 
-                        is UpdateGateState.OutOfDate -> {
+                        UpdateGateStage.OUT_OF_DATE -> {
+                            val outState = latestOutOfDate ?: return@Column
                             PremiumHeroBannerCard(borderColor = RedPillBorder) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -379,7 +443,7 @@ fun SplashUpdateGate(
                                             color = TextPrimary
                                         )
                                         Text(
-                                            text = "Installed: ${state.installedVersion} • Server: ${state.remoteVersion}",
+                                            text = "Installed: ${outState.installedVersion} • Server: ${outState.remoteVersion}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = RoseMuted
                                         )
@@ -402,8 +466,9 @@ fun SplashUpdateGate(
                             }
                         }
 
-                        is UpdateGateState.UpdateAvailable -> {
-                            val info = state.info
+                        UpdateGateStage.UPDATE_AVAILABLE -> {
+                            val availState = latestUpdateAvailable ?: return@Column
+                            val info = availState.info
                             PremiumHeroBannerCard(borderColor = BorderBright.copy(alpha = 0.72f)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -465,9 +530,10 @@ fun SplashUpdateGate(
                             }
                         }
 
-                        is UpdateGateState.Downloading -> {
-                            val info = state.info
-                            val prog = state.progress
+                        UpdateGateStage.DOWNLOADING -> {
+                            val dlState = latestDownloading ?: return@Column
+                            val info = dlState.info
+                            val prog = dlState.progress
                             PremiumHeroBannerCard {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -530,7 +596,8 @@ fun SplashUpdateGate(
                             }
                         }
 
-                        is UpdateGateState.NeedsInstallPermission -> {
+                        UpdateGateStage.NEEDS_INSTALL_PERMISSION -> {
+                            val permState = latestNeedsPermission ?: return@Column
                             CopuleCard(borderColor = BorderBright) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -549,7 +616,7 @@ fun SplashUpdateGate(
                                             color = TextPrimary
                                         )
                                         Text(
-                                            text = "Required once to install ${state.info.fileName}",
+                                            text = "Required once to install ${permState.info.fileName}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = RoseMuted
                                         )
@@ -576,7 +643,8 @@ fun SplashUpdateGate(
                             }
                         }
 
-                        is UpdateGateState.Installing -> {
+                        UpdateGateStage.INSTALLING -> {
+                            val instState = latestInstalling ?: return@Column
                             CopuleCard {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -595,7 +663,7 @@ fun SplashUpdateGate(
                                             color = TextPrimary
                                         )
                                         Text(
-                                            text = state.info.fileName,
+                                            text = instState.info.fileName,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = PinkPrimary
                                         )
@@ -609,7 +677,7 @@ fun SplashUpdateGate(
                                 GradientPinkButton(
                                     text = "Install Update",
                                     icon = Icons.Rounded.InstallMobile,
-                                    onClick = { handleInstallApk(state.info, state.apkFile) },
+                                    onClick = { handleInstallApk(instState.info, instState.apkFile) },
                                     testTag = "update_relaunch_install_btn"
                                 )
                                 OutlinedRoseButton(
@@ -622,7 +690,8 @@ fun SplashUpdateGate(
                             }
                         }
 
-                        is UpdateGateState.Error -> {
+                        UpdateGateStage.ERROR -> {
+                            val errState = latestError ?: return@Column
                             CopuleCard(borderColor = RedPillBorder) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -630,19 +699,19 @@ fun SplashUpdateGate(
                                 ) {
                                     PremiumIconBadge(
                                         icon = Icons.Rounded.WarningAmber,
-                                        contentDescription = state.title,
+                                        contentDescription = errState.title,
                                         tint = RedAlert,
                                         containerColor = RedPillBg,
                                         borderColor = RedPillBorder
                                     )
                                     Text(
-                                        text = state.title,
+                                        text = errState.title,
                                         style = MaterialTheme.typography.titleLarge,
                                         color = TextPrimary
                                     )
                                 }
                                 Text(
-                                    text = state.message,
+                                    text = errState.message,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = TextSecondary
                                 )
@@ -662,7 +731,8 @@ fun SplashUpdateGate(
                             }
                         }
 
-                        else -> Unit
+                        UpdateGateStage.CHECKING_INITIAL,
+                        UpdateGateStage.CHECKING_FOR_UPDATE -> Unit
                     }
                 }
             }

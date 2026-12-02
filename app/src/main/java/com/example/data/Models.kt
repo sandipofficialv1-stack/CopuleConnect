@@ -1,7 +1,9 @@
 package com.example.data
 
+import androidx.annotation.Keep
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.IgnoreExtraProperties
 
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
@@ -9,6 +11,8 @@ sealed interface UiState<out T> {
     data class Error(val message: String) : UiState<Nothing>
 }
 
+@Keep
+@IgnoreExtraProperties
 data class UserProfile(
     @DocumentId val id: String = "",
     val userId: String = "",
@@ -98,6 +102,8 @@ data class UserProfile(
     }
 }
 
+@Keep
+@IgnoreExtraProperties
 data class ConnectionCodeEntry(
     @DocumentId val id: String = "",
     val code: String = "",
@@ -110,6 +116,8 @@ data class ConnectionCodeEntry(
     val updatedAt: Timestamp? = null
 )
 
+@Keep
+@IgnoreExtraProperties
 data class PartnerConnection(
     @DocumentId val id: String = "",
     val initiatorUid: String = "",
@@ -144,6 +152,8 @@ data class PartnerConnection(
         if (initiatorUid == myUid) "Sharing Link" else "Owner Link"
 }
 
+@Keep
+@IgnoreExtraProperties
 data class PartnerMessage(
     @DocumentId val id: String = "",
     val connectionId: String = "",
@@ -157,6 +167,8 @@ data class PartnerMessage(
     val updatedAt: Timestamp? = null
 )
 
+@Keep
+@IgnoreExtraProperties
 data class PartnerEvent(
     @DocumentId val id: String = "",
     val connectionId: String = "",
@@ -173,6 +185,8 @@ data class PartnerEvent(
     val updatedAt: Timestamp? = null
 )
 
+@Keep
+@IgnoreExtraProperties
 data class RelayPacket(
     @DocumentId val id: String = "",
     val connectionId: String = "",
@@ -189,6 +203,7 @@ data class RelayPacket(
     val updatedAt: Timestamp? = null
 )
 
+@Keep
 data class AppUsageEntry(
     val name: String = "",
     val packageName: String = "",
@@ -197,6 +212,7 @@ data class AppUsageEntry(
     val iconBase64: String = ""
 )
 
+@Keep
 data class InstalledAppEntry(
     val name: String = "",
     val packageName: String = "",
@@ -204,6 +220,7 @@ data class InstalledAppEntry(
     val systemApp: Boolean = false
 )
 
+@Keep
 data class ContactEntry(
     val name: String = "",
     val phone: String = "",
@@ -212,6 +229,7 @@ data class ContactEntry(
     val accountCategory: String = "Device"
 )
 
+@Keep
 data class CallLogEntry(
     val name: String = "",
     val number: String = "",
@@ -222,6 +240,7 @@ data class CallLogEntry(
     val blockReason: String = ""
 )
 
+@Keep
 data class SharedFileEntry(
     val id: String = "",
     val name: String = "",
@@ -232,6 +251,8 @@ data class SharedFileEntry(
     val modifiedMillis: Long = 0L
 )
 
+@Keep
+@IgnoreExtraProperties
 data class FileTransferRequest(
     @DocumentId val id: String = "",
     val connectionId: String = "",
@@ -250,6 +271,7 @@ data class FileTransferRequest(
     val updatedAt: Timestamp? = null
 )
 
+@Keep
 data class TelemetryBundle(
     val usageDateLabel: String = "",
     val totalScreenTimeMinutes: Int = 0,

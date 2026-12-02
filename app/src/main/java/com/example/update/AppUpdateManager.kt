@@ -82,11 +82,16 @@ object AppUpdateManager {
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_LOWPAN))
         }
-        val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-        if (hasWorkingTransport(activeCaps)) return true
+        val activeConnected = try {
+            val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            hasWorkingTransport(activeCaps)
+        } catch (_: Throwable) {
+            false
+        }
+        if (activeConnected) return true
         return try {
             cm.allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net)) }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
     }
@@ -135,7 +140,11 @@ object AppUpdateManager {
 
     fun canInstallUnknownApps(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
+            try {
+                context.packageManager.canRequestPackageInstalls()
+            } catch (_: Throwable) {
+                false
+            }
         } else {
             true
         }
@@ -152,10 +161,13 @@ object AppUpdateManager {
             try {
                 context.startActivity(intent)
             } catch (_: Exception) {
-                context.startActivity(
-                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
-                        .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                )
+                try {
+                    context.startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                            .apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                    )
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -191,6 +203,7 @@ object AppUpdateManager {
         val localParts = BuildConfig.VERSION_NAME.trim()
             .removePrefix("v")
             .removePrefix("V")
+            .trimStart('.')
             .split('.')
             .map { it.toIntOrNull() ?: 0 }
 
@@ -295,34 +308,36 @@ object AppUpdateManager {
                                 } else {
                                     0
                                 }
-                                onProgress(
-                                    DownloadProgress(
-                                        downloadedBytes = downloaded,
-                                        totalBytes = totalBytes,
-                                        progress = frac,
-                                        percent = pct,
-                                        speedFormatted = lastSpeedText,
-                                        downloadedFormatted = formatBytes(downloaded),
-                                        totalFormatted = totalStr
-                                    )
+                                val prog = DownloadProgress(
+                                    downloadedBytes = downloaded,
+                                    totalBytes = totalBytes,
+                                    progress = frac,
+                                    percent = pct,
+                                    speedFormatted = lastSpeedText,
+                                    downloadedFormatted = formatBytes(downloaded),
+                                    totalFormatted = totalStr
                                 )
+                                withContext(Dispatchers.Main.immediate) {
+                                    onProgress(prog)
+                                }
                             }
                         }
                         output.flush()
                     }
                 }
 
-                onProgress(
-                    DownloadProgress(
-                        downloadedBytes = downloaded,
-                        totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
-                        progress = 1f,
-                        percent = 100,
-                        speedFormatted = lastSpeedText,
-                        downloadedFormatted = formatBytes(downloaded),
-                        totalFormatted = if (totalBytes > 0L) totalStr else formatBytes(downloaded)
-                    )
+                val finalProg = DownloadProgress(
+                    downloadedBytes = downloaded,
+                    totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                    progress = 1f,
+                    percent = 100,
+                    speedFormatted = lastSpeedText,
+                    downloadedFormatted = formatBytes(downloaded),
+                    totalFormatted = if (totalBytes > 0L) totalStr else formatBytes(downloaded)
                 )
+                withContext(Dispatchers.Main.immediate) {
+                    onProgress(finalProg)
+                }
 
                 if (!targetFile.exists() || targetFile.length() < 50_000L || !isValidApkZipHeader(targetFile)) {
                     throw IllegalStateException("Downloaded file is not a valid Android APK package.")
@@ -439,7 +454,8 @@ object AppUpdateManager {
             ?: htmlName
             ?: Uri.parse(directUrl).lastPathSegment?.takeIf { it.isNotBlank() }
             ?: "CopuleConnect-$remoteVersionLabel.apk"
-        val cleanName = URLDecoder.decode(rawName, "UTF-8")
+        val cleanName = runCatching { URLDecoder.decode(rawName, "UTF-8") }
+            .getOrElse { rawName }
             .trim()
             .let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
         val sizeText = when {

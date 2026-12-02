@@ -82,6 +82,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.PartnerConnection
 import com.example.data.PartnerEvent
@@ -157,17 +158,25 @@ fun PermissionsScreen(
     }
 
     fun openAppDetailsSettings() {
-        val intent = Intent(
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.fromParts("package", context.packageName, null)
-        )
-        context.startActivity(intent)
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            )
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            onFeedback("Unable to open app settings on this device.")
+        }
     }
 
     fun launchGrantFor(key: PermissionKey) {
         when (key) {
             PermissionKey.USAGE_ACCESS -> {
-                context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                try {
+                    context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                } catch (_: Exception) {
+                    openAppDetailsSettings()
+                }
             }
             PermissionKey.OVERLAY_POPUPS -> {
                 try {
@@ -183,16 +192,36 @@ fun PermissionsScreen(
             }
             PermissionKey.NOTIFICATIONS, PermissionKey.RING_ALERTS -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && permMap[PermissionKey.NOTIFICATIONS.key] != true) {
-                    notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    try {
+                        notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } catch (_: Exception) {
+                        openAppDetailsSettings()
                     }
-                    context.startActivity(intent)
+                } else {
+                    try {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                        }
+                        context.startActivity(intent)
+                    } catch (_: Exception) {
+                        openAppDetailsSettings()
+                    }
                 }
             }
-            PermissionKey.CONTACTS -> contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
-            PermissionKey.CALL_LOG -> callLogLauncher.launch(Manifest.permission.READ_CALL_LOG)
+            PermissionKey.CONTACTS -> {
+                try {
+                    contactsLauncher.launch(Manifest.permission.READ_CONTACTS)
+                } catch (_: Exception) {
+                    openAppDetailsSettings()
+                }
+            }
+            PermissionKey.CALL_LOG -> {
+                try {
+                    callLogLauncher.launch(Manifest.permission.READ_CALL_LOG)
+                } catch (_: Exception) {
+                    openAppDetailsSettings()
+                }
+            }
             PermissionKey.FILES -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
@@ -230,7 +259,11 @@ fun PermissionsScreen(
                 }
             }
             PermissionKey.DND_ACCESS -> {
-                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                try {
+                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                } catch (_: Exception) {
+                    openAppDetailsSettings()
+                }
             }
             PermissionKey.FOREGROUND_SERVICES, PermissionKey.LINK_OPENER -> {
                 onRefreshPermissions()
@@ -420,7 +453,7 @@ fun DeveloperSupportScreen(
                         )
                         Column {
                             Text("Developer Support", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
-                            Text("CopuleConnect • v1.2.0", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            Text("CopuleConnect • v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         }
                     }
                     StatusPill(text = "Fast Reply", tone = PillTone.GREEN)

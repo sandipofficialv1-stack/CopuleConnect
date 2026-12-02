@@ -502,6 +502,7 @@ private fun CopuleConnectRoot(
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { msg ->
+            snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(msg)
         }
     }
@@ -1460,6 +1461,7 @@ private fun IntertwinedHeartsIcon(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
+            if (w <= 1f || h <= 1f) return@Canvas
             val cx = w / 2f
             val cy = h / 2f
 

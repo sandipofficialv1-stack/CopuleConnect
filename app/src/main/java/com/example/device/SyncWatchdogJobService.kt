@@ -6,6 +6,7 @@ import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
+import androidx.core.os.UserManagerCompat
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 
@@ -15,6 +16,7 @@ class SyncWatchdogJobService : JobService() {
 
         fun schedule(context: Context) {
             try {
+                if (!UserManagerCompat.isUserUnlocked(context)) return
                 val appCtx = context.applicationContext
                 val scheduler = appCtx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
                 val existing = scheduler.getPendingJob(JOB_ID)
@@ -41,11 +43,21 @@ class SyncWatchdogJobService : JobService() {
     }
 
     override fun onStartJob(params: JobParameters?): Boolean {
-        if (Firebase.auth.currentUser != null && !PartnerSyncService.isExplicitlyStopped()) {
-            PartnerSyncService.start(applicationContext)
-            PartnerSyncService.restoreLiveNotification(applicationContext)
+        try {
+            if (UserManagerCompat.isUserUnlocked(applicationContext) &&
+                Firebase.auth.currentUser != null &&
+                !PartnerSyncService.isExplicitlyStopped()
+            ) {
+                PartnerSyncService.start(applicationContext)
+                PartnerSyncService.restoreLiveNotification(applicationContext)
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try {
+                jobFinished(params, false)
+            } catch (_: Exception) {
+            }
         }
-        jobFinished(params, false)
         return false
     }
 

@@ -455,3 +455,189 @@ test("Legacy connectionCodes doc repair and stale activeOwnerCount == 0 lock all
   });
   await assertSucceeds(connectBatch.commit());
 });
+
+test("connectByCode handles pre-create get, legacy code doc missing createdAt, stale activeOwnerCount == 1 lock, and legacy DISCONNECTED reconnect", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+  const LEGACY_BOB_CODE = "CC-LEGACY1234";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc(ALICE_UID).set(buildMinimalUserDoc(ALICE_UID, ALICE_CODE));
+    await db.collection("users").doc(BOB_UID).set(buildMinimalUserDoc(BOB_UID, LEGACY_BOB_CODE));
+    // Legacy code doc missing createdAt and carrying stale 1-slot lock whose prior connection is DISCONNECTED
+    await db.collection("connectionCodes").doc(LEGACY_BOB_CODE).set({
+      code: LEGACY_BOB_CODE,
+      ownerUid: BOB_UID,
+      ownerName: "Snehuu",
+      ownerDeviceName: "OPPO CPH2631",
+      activeOwnerCount: 1,
+      activeOwnerInitiatorUid: EVE_UID,
+      updatedAt: pastDate(10000),
+    });
+    await db.collection("connections").doc(`${EVE_UID}_${BOB_UID}`).set({
+      initiatorUid: EVE_UID,
+      initiatorName: "Eve",
+      ownerUid: BOB_UID,
+      ownerName: "Snehuu",
+      partnerNickname: "Snehuu",
+      ownerCode: LEGACY_BOB_CODE,
+      memberUids: [EVE_UID, BOB_UID],
+      status: "DISCONNECTED",
+      createdAt: pastDate(20000),
+      updatedAt: pastDate(10000),
+    });
+    // Also a legacy DISCONNECTED connection doc for Alice with extra legacy fields
+    await db.collection("connections").doc(CONN_ID).set({
+      initiatorUid: ALICE_UID,
+      initiatorName: "Alice",
+      ownerUid: BOB_UID,
+      ownerName: "Snehuu",
+      partnerNickname: "OldNick",
+      ownerCode: LEGACY_BOB_CODE,
+      memberUids: [ALICE_UID, BOB_UID],
+      status: "DISCONNECTED",
+      legacyExtraField: "should_be_removed",
+      createdAt: pastDate(30000),
+      updatedAt: pastDate(15000),
+    });
+  });
+
+  // Pre-connect get on existing legacy connection doc succeeds
+  const existingSnap = await assertSucceeds(aliceDb.collection("connections").doc(CONN_ID).get());
+
+  // Alice reconnects + canonicalizes legacy DISCONNECTED doc + heals legacy connectionCodes missing createdAt + overrides stale EVE lock
+  const createdTs = existingSnap.data().createdAt;
+  const connectBatch = aliceDb.batch();
+  connectBatch.set(aliceDb.collection("connections").doc(CONN_ID), {
+    initiatorUid: ALICE_UID,
+    initiatorName: "Alice",
+    ownerUid: BOB_UID,
+    ownerName: "Snehuu",
+    partnerNickname: "Snehuu",
+    ownerPartnerNickname: "",
+    ownerCode: LEGACY_BOB_CODE,
+    memberUids: [ALICE_UID, BOB_UID],
+    status: "ACTIVE",
+    disconnectRequestStatus: "NONE",
+    disconnectRequestedBy: "",
+    disconnectRequestedAtMillis: 0,
+    disconnectRespondedAtMillis: 0,
+    createdAt: createdTs,
+    updatedAt: pastDate(),
+  });
+  connectBatch.update(aliceDb.collection("connectionCodes").doc(LEGACY_BOB_CODE), {
+    activeOwnerCount: 1,
+    activeOwnerInitiatorUid: ALICE_UID,
+    createdAt: pastDate(),
+    updatedAt: pastDate(),
+  });
+  await assertSucceeds(connectBatch.commit());
+
+  // Now that Alice is genuinely ACTIVE, Eve CANNOT steal the slot
+  await assertFails(
+    eveDb.collection("connections").doc(`${EVE_UID}_${BOB_UID}`).update({
+      status: "ACTIVE",
+      updatedAt: pastDate(),
+    })
+  );
+});
+
+test("User B queries and sees User A as connected, self-connection is rejected, and reconnect after disconnect works", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const assertModule = require("node:assert/strict");
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc(ALICE_UID).set(buildMinimalUserDoc(ALICE_UID, ALICE_CODE));
+    await db.collection("users").doc(BOB_UID).set(buildMinimalUserDoc(BOB_UID, BOB_CODE));
+    await db.collection("connectionCodes").doc(BOB_CODE).set(buildMinimalCodeDoc(BOB_UID, BOB_CODE));
+  });
+
+  // Self-connection fails security rules (ownerUid != initiatorUid)
+  await assertFails(
+    bobDb.collection("connections").doc(`${BOB_UID}_${BOB_UID}`).set({
+      initiatorUid: BOB_UID,
+      initiatorName: "Snehuu",
+      ownerUid: BOB_UID,
+      ownerName: "Snehuu",
+      partnerNickname: "Snehuu",
+      ownerPartnerNickname: "",
+      ownerCode: BOB_CODE,
+      memberUids: [BOB_UID, BOB_UID],
+      status: "ACTIVE",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+
+  // User A connects to User B
+  const connectBatch = aliceDb.batch();
+  connectBatch.set(aliceDb.collection("connections").doc(CONN_ID), {
+    initiatorUid: ALICE_UID,
+    initiatorName: "Alice",
+    ownerUid: BOB_UID,
+    ownerName: "Snehuu",
+    partnerNickname: "Snehuu",
+    ownerPartnerNickname: "",
+    ownerCode: BOB_CODE,
+    memberUids: [ALICE_UID, BOB_UID],
+    status: "ACTIVE",
+    disconnectRequestStatus: "NONE",
+    disconnectRequestedBy: "",
+    disconnectRequestedAtMillis: 0,
+    disconnectRespondedAtMillis: 0,
+    createdAt: pastDate(),
+    updatedAt: pastDate(),
+  });
+  connectBatch.update(aliceDb.collection("connectionCodes").doc(BOB_CODE), {
+    activeOwnerCount: 1,
+    activeOwnerInitiatorUid: ALICE_UID,
+    updatedAt: pastDate(),
+  });
+  await assertSucceeds(connectBatch.commit());
+
+  // User B sees User A as connected
+  const bobViewSnap = await assertSucceeds(
+    bobDb.collection("connections").where("memberUids", "array-contains", BOB_UID).get()
+  );
+  assertModule.equal(bobViewSnap.docs.length, 1);
+  assertModule.equal(bobViewSnap.docs[0].data().initiatorUid, ALICE_UID);
+  assertModule.equal(bobViewSnap.docs[0].data().status, "ACTIVE");
+
+  // User A disconnects
+  const discBatch = aliceDb.batch();
+  discBatch.update(aliceDb.collection("connections").doc(CONN_ID), {
+    status: "DISCONNECTED",
+    disconnectRequestStatus: "NONE",
+    disconnectRequestedBy: "",
+    disconnectRequestedAtMillis: 0,
+    disconnectRespondedAtMillis: 0,
+    updatedAt: pastDate(500),
+  });
+  discBatch.update(aliceDb.collection("connectionCodes").doc(BOB_CODE), {
+    activeOwnerCount: 0,
+    activeOwnerInitiatorUid: null,
+    updatedAt: pastDate(500),
+  });
+  await assertSucceeds(discBatch.commit());
+
+  // User A reconnects after disconnect
+  const reconnBatch = aliceDb.batch();
+  reconnBatch.update(aliceDb.collection("connections").doc(CONN_ID), {
+    status: "ACTIVE",
+    disconnectRequestStatus: "NONE",
+    disconnectRequestedBy: "",
+    disconnectRequestedAtMillis: 0,
+    disconnectRespondedAtMillis: 0,
+    updatedAt: pastDate(100),
+  });
+  reconnBatch.update(aliceDb.collection("connectionCodes").doc(BOB_CODE), {
+    activeOwnerCount: 1,
+    activeOwnerInitiatorUid: ALICE_UID,
+    updatedAt: pastDate(100),
+  });
+  await assertSucceeds(reconnBatch.commit());
+});
+

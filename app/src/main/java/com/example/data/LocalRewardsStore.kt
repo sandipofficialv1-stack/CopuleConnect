@@ -61,8 +61,12 @@ class LocalRewardsStore private constructor(
         Context.MODE_PRIVATE
     )
     private val mutex = Mutex()
-    private val _state = MutableStateFlow(readStateLocked())
+    private val _state = MutableStateFlow(LocalRewardsState())
     val state: StateFlow<LocalRewardsState> = _state.asStateFlow()
+
+    init {
+        _state.value = readStateLocked()
+    }
 
     private fun readStateLocked(): LocalRewardsState {
         val today = todayKey()

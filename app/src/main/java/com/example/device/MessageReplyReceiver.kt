@@ -14,6 +14,8 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -43,11 +45,20 @@ class MessageReplyReceiver : BroadcastReceiver() {
         val partnerName = intent.getStringExtra(EXTRA_PARTNER_NAME)?.ifBlank { "Partner" } ?: "Partner"
         val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, PartnerNotificationHelper.MESSAGE_NOTIFICATION_ID)
 
-        val currentUser = Firebase.auth.currentUser ?: return
+        val currentUser = try {
+            Firebase.auth.currentUser
+        } catch (_: Throwable) {
+            null
+        } ?: return
         val pendingResult = goAsync()
         val appCtx = context.applicationContext
+        val handler = CoroutineExceptionHandler { _, t ->
+            if (t !is CancellationException) {
+                try { pendingResult.finish() } catch (_: Exception) {}
+            }
+        }
 
-        CoroutineScope(Dispatchers.IO).launch {
+        CoroutineScope(Dispatchers.IO + handler).launch {
             try {
                 val dbId = appCtx.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(dbId)

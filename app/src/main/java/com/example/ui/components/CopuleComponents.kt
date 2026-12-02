@@ -218,6 +218,7 @@ fun PremiumHeroBannerCard(
             Canvas(modifier = Modifier.matchParentSize()) {
                 val w = size.width
                 val h = size.height
+                if (w <= 1f || h <= 1f) return@Canvas
 
                 // Deep dark plum-to-crimson base gradient
                 drawRect(
@@ -416,6 +417,11 @@ fun PremiumProgressBar(
     trackColor: Color = PinkMutedFill
 ) {
     val clamped = progress.coerceIn(0.02f, 1f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = clamped,
+        animationSpec = tween(durationMillis = 140, easing = FastOutSlowInEasing),
+        label = "premium_progress"
+    )
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -425,7 +431,7 @@ fun PremiumProgressBar(
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth(clamped)
+                .fillMaxWidth(animatedProgress)
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(50))
                 .background(Brush.horizontalGradient(fillColors))

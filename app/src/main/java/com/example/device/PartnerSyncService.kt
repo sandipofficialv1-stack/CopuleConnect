@@ -23,6 +23,7 @@ import android.os.SystemClock
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.CopuleConnectRepository
@@ -40,6 +41,8 @@ import com.example.data.UserProfile
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -47,6 +50,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -117,7 +121,12 @@ class PartnerSyncService : Service() {
         }
     }
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            Log.e("PartnerSyncService", "Unhandled background coroutine error", throwable)
+        }
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + serviceExceptionHandler)
     private lateinit var collector: DeviceTelemetryCollector
     private lateinit var notificationHelper: PartnerNotificationHelper
     private lateinit var repository: CopuleConnectRepository
@@ -128,6 +137,8 @@ class PartnerSyncService : Service() {
     private lateinit var presencePrefs: SharedPreferences
     private var presenceWakeLock: PowerManager.WakeLock? = null
 
+    @Volatile
+    private var foregroundStarted = false
     private var loopsStarted = false
     private var lastSyncedScreenOn: Boolean? = null
     private var lastSyncedFgApp: String? = null
@@ -146,13 +157,13 @@ class PartnerSyncService : Service() {
     private var cachedPermissionsMap: Map<String, Boolean> = emptyMap()
     private var lastMetaRefreshMs: Long = 0L
 
-    private val activeTransfersInFlight = HashSet<String>()
-    private val notifiedMessageIds = HashSet<String>()
-    private val initializedConnIds = HashSet<String>()
+    private val activeTransfersInFlight = ConcurrentHashMap.newKeySet<String>()
+    private val notifiedMessageIds = ConcurrentHashMap.newKeySet<String>()
+    private val initializedConnIds = ConcurrentHashMap.newKeySet<String>()
     private val activeConnectionsById = ConcurrentHashMap<String, PartnerConnection>()
-    private val handledRelayKeys = Collections.synchronizedSet(HashSet<String>())
+    private val handledRelayKeys = ConcurrentHashMap.newKeySet<String>()
     private val chunkBuffers = ConcurrentHashMap<String, MutableMap<Int, RelayPacket>>()
-    private val requestedPresenceForConn = HashSet<String>()
+    private val requestedPresenceForConn = ConcurrentHashMap.newKeySet<String>()
     private var lastOwnerCodeSyncKey: String? = null
     private var lastRenderedNotificationSignature: String? = null
 
@@ -208,25 +219,33 @@ class PartnerSyncService : Service() {
         notificationHelper = PartnerNotificationHelper(applicationContext)
         val dbId = getString(R.string.firestore_database_id)
         repository = CopuleConnectRepository(FirebaseFirestore.getInstance(dbId))
-        cachedBatteryPercent = collector.collectBatteryPercent()
-        cachedBatteryCharging = collector.collectBatteryCharging()
-        cachedDeviceName = collector.collectDeviceName()
-        cachedDeviceModel = collector.collectDeviceModel()
-        cachedAndroidVersion = collector.collectAndroidVersion()
-        notificationHelper.ensureChannels()
-        startForeground(
-            PartnerNotificationHelper.FOREGROUND_SYNC_NOTIFICATION_ID,
-            notificationHelper.buildLivePartnerNotification(
-                partnerName = null,
-                screenOn = true,
-                foregroundAppName = "CopuleConnect",
-                batteryPercent = cachedBatteryPercent ?: 100,
-                batteryCharging = cachedBatteryCharging == true,
-                networkDisconnected = false,
-                lastScreenOnMillis = 0L,
-                lastActiveMillis = 0L
+        cachedBatteryPercent = try { collector.collectBatteryPercent() } catch (_: Exception) { 100 }
+        cachedBatteryCharging = try { collector.collectBatteryCharging() } catch (_: Exception) { false }
+        cachedDeviceName = try { collector.collectDeviceName() } catch (_: Exception) { "Android Device" }
+        cachedDeviceModel = try { collector.collectDeviceModel() } catch (_: Exception) { "Android" }
+        cachedAndroidVersion = try { collector.collectAndroidVersion() } catch (_: Exception) { "Android" }
+        try {
+            notificationHelper.ensureChannels()
+            startForeground(
+                PartnerNotificationHelper.FOREGROUND_SYNC_NOTIFICATION_ID,
+                notificationHelper.buildLivePartnerNotification(
+                    partnerName = null,
+                    screenOn = true,
+                    foregroundAppName = "CopuleConnect",
+                    batteryPercent = cachedBatteryPercent ?: 100,
+                    batteryCharging = cachedBatteryCharging == true,
+                    networkDisconnected = false,
+                    lastScreenOnMillis = 0L,
+                    lastActiveMillis = 0L
+                )
             )
-        )
+            foregroundStarted = true
+        } catch (t: Throwable) {
+            Log.w("PartnerSyncService", "startForeground not allowed or failed in onCreate", t)
+            foregroundStarted = false
+            stopSelf()
+            return
+        }
         registerDeviceStateReceiver()
         registerNetworkCallback()
         SyncWatchdogJobService.schedule(applicationContext)
@@ -234,15 +253,32 @@ class PartnerSyncService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!foregroundStarted) {
+            try {
+                stopSelf()
+            } catch (_: Exception) {
+            }
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_STOP_EXPLICIT || explicitStopRequested) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
             stopSelf()
             return START_NOT_STICKY
         }
 
-        val currentUser = Firebase.auth.currentUser
+        val currentUser = try {
+            Firebase.auth.currentUser
+        } catch (_: Throwable) {
+            null
+        }
         if (currentUser == null) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Exception) {
+            }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -259,51 +295,54 @@ class PartnerSyncService : Service() {
     private fun registerDeviceStateReceiver() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
-                val action = intent?.action
-                var powerOrChargingChanged = false
-                when (action) {
-                    Intent.ACTION_BATTERY_CHANGED -> {
-                        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-                        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-                        if (level >= 0 && scale > 0) {
-                            cachedBatteryPercent = ((level * 100f) / scale).toInt().coerceIn(0, 100)
+                try {
+                    val action = intent?.action
+                    var powerOrChargingChanged = false
+                    when (action) {
+                        Intent.ACTION_BATTERY_CHANGED -> {
+                            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                            if (level >= 0 && scale > 0) {
+                                cachedBatteryPercent = ((level * 100f) / scale).toInt().coerceIn(0, 100)
+                            }
+                            val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                            val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                            val chargingNow = plugged > 0 ||
+                                status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                                status == BatteryManager.BATTERY_STATUS_FULL
+                            if (cachedBatteryCharging != chargingNow) {
+                                cachedBatteryCharging = chargingNow
+                                powerOrChargingChanged = true
+                            }
                         }
-                        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-                        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
-                        val chargingNow = plugged > 0 ||
-                            status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                            status == BatteryManager.BATTERY_STATUS_FULL
-                        if (cachedBatteryCharging != chargingNow) {
-                            cachedBatteryCharging = chargingNow
-                            powerOrChargingChanged = true
+                        Intent.ACTION_POWER_CONNECTED -> {
+                            if (cachedBatteryCharging != true) {
+                                cachedBatteryCharging = true
+                                powerOrChargingChanged = true
+                            }
+                        }
+                        Intent.ACTION_POWER_DISCONNECTED -> {
+                            if (cachedBatteryCharging != false) {
+                                cachedBatteryCharging = false
+                                powerOrChargingChanged = true
+                            }
                         }
                     }
-                    Intent.ACTION_POWER_CONNECTED -> {
-                        if (cachedBatteryCharging != true) {
-                            cachedBatteryCharging = true
-                            powerOrChargingChanged = true
-                        }
+                    if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
+                        val now = System.currentTimeMillis()
+                        myLastScreenOnMillis = now
+                        presencePrefs.edit().putLong(KEY_LAST_SCREEN_ON, now).apply()
                     }
-                    Intent.ACTION_POWER_DISCONNECTED -> {
-                        if (cachedBatteryCharging != false) {
-                            cachedBatteryCharging = false
-                            powerOrChargingChanged = true
-                        }
+                    if (Firebase.auth.currentUser == null) return
+                    if (!isSharingActive) return
+                    val isImmediateTrigger = powerOrChargingChanged ||
+                        action == Intent.ACTION_SCREEN_ON ||
+                        action == Intent.ACTION_SCREEN_OFF ||
+                        action == Intent.ACTION_USER_PRESENT
+                    serviceScope.launch {
+                        pushPresenceIfNeeded(force = isImmediateTrigger)
                     }
-                }
-                if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
-                    val now = System.currentTimeMillis()
-                    myLastScreenOnMillis = now
-                    presencePrefs.edit().putLong(KEY_LAST_SCREEN_ON, now).apply()
-                }
-                if (Firebase.auth.currentUser == null) return
-                if (!isSharingActive) return
-                val isImmediateTrigger = powerOrChargingChanged ||
-                    action == Intent.ACTION_SCREEN_ON ||
-                    action == Intent.ACTION_SCREEN_OFF ||
-                    action == Intent.ACTION_USER_PRESENT
-                serviceScope.launch {
-                    pushPresenceIfNeeded(force = isImmediateTrigger)
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -315,13 +354,16 @@ class PartnerSyncService : Service() {
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
         }
-        ContextCompat.registerReceiver(
-            this,
-            receiver,
-            filter,
-            ContextCompat.RECEIVER_NOT_EXPORTED
-        )
-        screenReceiver = receiver
+        try {
+            ContextCompat.registerReceiver(
+                this,
+                receiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            screenReceiver = receiver
+        } catch (_: Exception) {
+        }
     }
 
     private fun registerNetworkCallback() {
@@ -605,7 +647,11 @@ class PartnerSyncService : Service() {
     }
 
     private suspend fun fulfillTelemetryRequest(uid: String, packet: RelayPacket) {
-        val conn = activeConnectionsById[packet.connectionId] ?: return
+        val conn = activeConnectionsById[packet.connectionId]
+            ?: repository.getConnectionById(packet.connectionId)?.also { fetched ->
+                if (fetched.isActive()) activeConnectionsById[fetched.id] = fetched
+            }
+            ?: return
         if (!conn.isActive()) return
         val category = packet.category
         if (category == "presence") {
@@ -659,7 +705,9 @@ class PartnerSyncService : Service() {
 
     private fun startRealtimePartnerListeners(uid: String) {
         val primaryConnFlow = repository.observeConnections(uid)
+            .catch { emit(emptyList()) }
         val myProfileFlow = repository.observeUserProfile(uid)
+            .catch { emit(null) }
 
         // Track own minimal profile name & connection code
         serviceScope.launch {
@@ -676,7 +724,12 @@ class PartnerSyncService : Service() {
         serviceScope.launch {
             rewardsStore?.state?.collect { state ->
                 if (isSharingActive && state.lovePoints != lastSyncedLovePoints) {
-                    pushPresenceIfNeeded(force = true)
+                    try {
+                        pushPresenceIfNeeded(force = true)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -685,65 +738,81 @@ class PartnerSyncService : Service() {
         serviceScope.launch {
             combine(myProfileFlow, primaryConnFlow) { mine, list ->
                 (mine?.connectionCode ?: latestMyCode) to list
-            }.collect { (code, list) ->
-                val activeList = list.filter { it.isActive() }
-                activeConnectionsById.clear()
-                activeList.forEach { activeConnectionsById[it.id] = it }
+            }
+                .catch { }
+                .collect { (code, list) ->
+                    try {
+                        val activeList = list.filter { it.isActive() }
+                        activeConnectionsById.clear()
+                        activeList.forEach { activeConnectionsById[it.id] = it }
 
-                val hasActiveSharerLink = activeList.any { it.ownerUid == uid && it.initiatorUid != uid }
-                updateSharingSyncState(uid, shouldSync = hasActiveSharerLink)
+                        val hasActiveSharerLink = activeList.any { it.ownerUid == uid && it.initiatorUid != uid }
+                        updateSharingSyncState(uid, shouldSync = hasActiveSharerLink)
 
-                if (code.isNotBlank()) {
-                    val activeOwned = activeList.filter { it.ownerUid == uid }
-                    val count = activeOwned.size
-                    val firstInitiator = activeOwned.firstOrNull()?.initiatorUid
-                    val syncKey = "$code|$count|$firstInitiator"
-                    if (syncKey != lastOwnerCodeSyncKey) {
-                        lastOwnerCodeSyncKey = syncKey
-                        repository.updateConnectionCodeOwnerStatus(code, count, firstInitiator)
+                        if (code.isNotBlank()) {
+                            val activeOwned = activeList.filter { it.ownerUid == uid }
+                            val count = activeOwned.size
+                            val firstInitiator = activeOwned.firstOrNull()?.initiatorUid
+                            val syncKey = "$code|$count|$firstInitiator"
+                            if (syncKey != lastOwnerCodeSyncKey) {
+                                val synced = repository.updateConnectionCodeOwnerStatus(code, count, firstInitiator)
+                                if (synced) {
+                                    lastOwnerCodeSyncKey = syncKey
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
                     }
                 }
-            }
         }
 
         // 1) Observe active partner live profile from LivePartnerStateHub and request initial presence
         serviceScope.launch {
             combine(primaryConnFlow, LivePartnerStateHub.partnerProfiles) { list, profileMap ->
                 list to profileMap
-            }.collect { (list, profileMap) ->
-                val activeList = list.filter { it.isActive() }
-                val activeIds = activeList.map { it.id }.toSet()
-                requestedPresenceForConn.retainAll(activeIds)
-
-                val isConnector = activeList.any { it.initiatorUid == uid }
-                val isSharer = activeList.any { it.ownerUid == uid && it.initiatorUid != uid }
-                latestIsCodeSharerMode = !isConnector && isSharer
-
-                val preferredId = AppForegroundTracker.selectedConnectionId
-                val active = activeList.firstOrNull { it.id == preferredId }
-                    ?: activeList.firstOrNull { it.initiatorUid == uid }
-                    ?: activeList.firstOrNull()
-
-                if (active == null) {
-                    latestPartnerName = null
-                    latestPartnerProfile = null
-                    refreshPartnerNotificationDisplay(force = true)
-                    ensureLiveNotificationTicker()
-                } else {
-                    val partnerUid = active.partnerUidFor(uid)
-                    val partnerProf = profileMap[partnerUid]
-                    latestPartnerName = active.partnerDisplayNameFor(uid)
-                    latestPartnerProfile = partnerProf
-                    if (partnerProf == null && requestedPresenceForConn.add(active.id)) {
-                        launch {
-                            repository.sendTelemetryRequestRelay(active, "presence")
-                            repository.sendTelemetryRequestRelay(active, "usage")
-                        }
-                    }
-                    refreshPartnerNotificationDisplay(force = true)
-                    ensureLiveNotificationTicker()
-                }
             }
+                .catch { }
+                .collect { (list, profileMap) ->
+                    try {
+                        val activeList = list.filter { it.isActive() }
+                        val activeIds = activeList.map { it.id }.toSet()
+                        requestedPresenceForConn.retainAll(activeIds)
+
+                        val isConnector = activeList.any { it.initiatorUid == uid }
+                        val isSharer = activeList.any { it.ownerUid == uid && it.initiatorUid != uid }
+                        latestIsCodeSharerMode = !isConnector && isSharer
+
+                        val preferredId = AppForegroundTracker.selectedConnectionId
+                        val active = activeList.firstOrNull { it.id == preferredId }
+                            ?: activeList.firstOrNull { it.initiatorUid == uid }
+                            ?: activeList.firstOrNull()
+
+                        if (active == null) {
+                            latestPartnerName = null
+                            latestPartnerProfile = null
+                            refreshPartnerNotificationDisplay(force = true)
+                            ensureLiveNotificationTicker()
+                        } else {
+                            val partnerUid = active.partnerUidFor(uid)
+                            val partnerProf = profileMap[partnerUid]
+                            latestPartnerName = active.partnerDisplayNameFor(uid)
+                            latestPartnerProfile = partnerProf
+                            if (partnerProf == null && requestedPresenceForConn.add(active.id)) {
+                                launch {
+                                    repository.sendTelemetryRequestRelay(active, "presence")
+                                    repository.sendTelemetryRequestRelay(active, "usage")
+                                }
+                            }
+                            refreshPartnerNotificationDisplay(force = true)
+                            ensureLiveNotificationTicker()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                }
         }
 
         // 2) Ephemeral Relay Listener: ingest PRESENCE & RESP_TELEMETRY and fulfill REQ_TELEMETRY, deleting docs immediately
@@ -752,68 +821,78 @@ class PartnerSyncService : Service() {
                 .flatMapLatest { list ->
                     val activeList = list.filter { it.isActive() }
                     if (activeList.isEmpty()) flowOf(emptyList())
-                    else merge(*activeList.map { repository.observeRelayPackets(it.id, uid) }.toTypedArray())
+                    else merge(*activeList.map { repository.observeRelayPackets(it.id, uid).catch { emit(emptyList()) } }.toTypedArray())
                 }
+                .catch { emit(emptyList()) }
                 .collect { packets ->
-                    for (pkt in packets) {
-                        if (pkt.targetUid != uid) continue
-                        val updatedMs = pkt.updatedAt?.toDate()?.time ?: 0L
-                        val dedupKey = "${pkt.connectionId}|${pkt.id}|${pkt.batchId}|${pkt.chunkIndex}|$updatedMs|${pkt.payloadJson.length}"
-                        if (!handledRelayKeys.add(dedupKey)) continue
-                        if (handledRelayKeys.size > 600) {
-                            handledRelayKeys.clear()
-                        }
+                    try {
+                        for (pkt in packets) {
+                            if (pkt.targetUid != uid) continue
+                            val updatedMs = pkt.updatedAt?.toDate()?.time ?: 0L
+                            val dedupKey = "${pkt.connectionId}|${pkt.id}|${pkt.batchId}|${pkt.chunkIndex}|$updatedMs|${pkt.payloadJson.length}"
+                            if (!handledRelayKeys.add(dedupKey)) continue
+                            if (handledRelayKeys.size > 600) {
+                                handledRelayKeys.clear()
+                            }
 
-                        when (pkt.packetType) {
-                            "PRESENCE" -> {
-                                val displayName = activeConnectionsById[pkt.connectionId]?.partnerDisplayNameFor(uid)
-                                    ?.ifBlank { "Partner" }
-                                    ?: "Partner"
-                                val decoded = RelayJsonCodec.decodePresence(
-                                    partnerUid = pkt.senderId,
-                                    displayName = displayName,
-                                    json = pkt.payloadJson,
-                                    serverUpdatedAt = pkt.updatedAt
-                                )
-                                if (decoded != null) {
-                                    LivePartnerStateHub.updatePresence(pkt.senderId, decoded)
-                                }
-                                launch { repository.deleteRelayPacket(pkt.connectionId, pkt.id) }
-                            }
-                            "REQ_TELEMETRY" -> {
-                                launch {
-                                    repository.deleteRelayPacket(pkt.connectionId, pkt.id)
-                                    fulfillTelemetryRequest(uid, pkt)
-                                }
-                            }
-                            "RESP_TELEMETRY" -> {
-                                if (pkt.totalChunks <= 1) {
-                                    val bundle = RelayJsonCodec.decodeTelemetry(pkt.category, pkt.payloadJson)
-                                    LivePartnerStateHub.updateTelemetryCategory(pkt.senderId, pkt.category, bundle)
-                                    applyUsageSummaryToPresence(pkt.senderId, pkt.category, bundle)
-                                    launch { repository.deleteRelayPacket(pkt.connectionId, pkt.id) }
-                                } else {
-                                    val bufKey = "${pkt.connectionId}|${pkt.senderId}|${pkt.batchId}"
-                                    val map = chunkBuffers.getOrPut(bufKey) { ConcurrentHashMap() }
-                                    map[pkt.chunkIndex] = pkt
-                                    if (map.size >= pkt.totalChunks) {
-                                        val completed = chunkBuffers.remove(bufKey) ?: map
-                                        val ordered = (0 until pkt.totalChunks).mapNotNull { idx -> completed[idx] }
-                                        if (ordered.size == pkt.totalChunks) {
-                                            val fullJson = ordered.joinToString("") { it.payloadJson }
-                                            val bundle = RelayJsonCodec.decodeTelemetry(pkt.category, fullJson)
-                                            LivePartnerStateHub.updateTelemetryCategory(pkt.senderId, pkt.category, bundle)
-                                            applyUsageSummaryToPresence(pkt.senderId, pkt.category, bundle)
+                            when (pkt.packetType) {
+                                "PRESENCE" -> {
+                                    val resolvedConn = activeConnectionsById[pkt.connectionId]
+                                        ?: repository.getConnectionById(pkt.connectionId)?.also { fetched ->
+                                            if (fetched.isActive()) activeConnectionsById[fetched.id] = fetched
                                         }
-                                        launch {
-                                            completed.values.forEach { chunk ->
-                                                repository.deleteRelayPacket(chunk.connectionId, chunk.id)
+                                    val displayName = resolvedConn?.partnerDisplayNameFor(uid)
+                                        ?.ifBlank { "Partner" }
+                                        ?: "Partner"
+                                    val decoded = RelayJsonCodec.decodePresence(
+                                        partnerUid = pkt.senderId,
+                                        displayName = displayName,
+                                        json = pkt.payloadJson,
+                                        serverUpdatedAt = pkt.updatedAt
+                                    )
+                                    if (decoded != null) {
+                                        LivePartnerStateHub.updatePresence(pkt.senderId, decoded)
+                                    }
+                                    launch { repository.deleteRelayPacket(pkt.connectionId, pkt.id) }
+                                }
+                                "REQ_TELEMETRY" -> {
+                                    launch {
+                                        repository.deleteRelayPacket(pkt.connectionId, pkt.id)
+                                        fulfillTelemetryRequest(uid, pkt)
+                                    }
+                                }
+                                "RESP_TELEMETRY" -> {
+                                    if (pkt.totalChunks <= 1) {
+                                        val bundle = RelayJsonCodec.decodeTelemetry(pkt.category, pkt.payloadJson)
+                                        LivePartnerStateHub.updateTelemetryCategory(pkt.senderId, pkt.category, bundle)
+                                        applyUsageSummaryToPresence(pkt.senderId, pkt.category, bundle)
+                                        launch { repository.deleteRelayPacket(pkt.connectionId, pkt.id) }
+                                    } else {
+                                        val bufKey = "${pkt.connectionId}|${pkt.senderId}|${pkt.batchId}"
+                                        val map = chunkBuffers.getOrPut(bufKey) { ConcurrentHashMap() }
+                                        map[pkt.chunkIndex] = pkt
+                                        if (map.size >= pkt.totalChunks) {
+                                            val completed = chunkBuffers.remove(bufKey) ?: map
+                                            val ordered = (0 until pkt.totalChunks).mapNotNull { idx -> completed[idx] }
+                                            if (ordered.size == pkt.totalChunks) {
+                                                val fullJson = ordered.joinToString("") { it.payloadJson }
+                                                val bundle = RelayJsonCodec.decodeTelemetry(pkt.category, fullJson)
+                                                LivePartnerStateHub.updateTelemetryCategory(pkt.senderId, pkt.category, bundle)
+                                                applyUsageSummaryToPresence(pkt.senderId, pkt.category, bundle)
+                                            }
+                                            launch {
+                                                completed.values.forEach { chunk ->
+                                                    repository.deleteRelayPacket(chunk.connectionId, chunk.id)
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
                     }
                 }
         }
@@ -824,14 +903,16 @@ class PartnerSyncService : Service() {
                 .flatMapLatest { list ->
                     val activeList = list.filter { it.isActive() }
                     if (activeList.isEmpty()) flowOf(emptyList())
-                    else merge(*activeList.map { repository.observeEvents(it.id, uid) }.toTypedArray())
+                    else merge(*activeList.map { repository.observeEvents(it.id, uid).catch { emit(emptyList()) } }.toTypedArray())
                 }
+                .catch { emit(emptyList()) }
                 .collect { events ->
-                    if (events.isNotEmpty()) {
-                        events.groupBy { it.connectionId }.forEach { (connId, list) ->
-                            chatStore?.upsertEvents(connId, list)
+                    try {
+                        if (events.isNotEmpty()) {
+                            events.groupBy { it.connectionId }.forEach { (connId, list) ->
+                                chatStore?.upsertEvents(connId, list)
+                            }
                         }
-                    }
 
                     val currentRingId = activeRingEventId
                     if (currentRingId != null && events.none { it.id == currentRingId && !it.acknowledged }) {
@@ -939,6 +1020,10 @@ class PartnerSyncService : Service() {
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                         }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
                     }
                 }
         }
@@ -954,48 +1039,56 @@ class PartnerSyncService : Service() {
                         flowOf(Pair<PartnerConnection?, List<PartnerMessage>>(null, emptyList()))
                     } else {
                         merge(*activeList.map { conn ->
-                            repository.observeMessages(conn.id, uid).map { msgs -> Pair<PartnerConnection?, List<PartnerMessage>>(conn, msgs) }
+                            repository.observeMessages(conn.id, uid)
+                                .catch { emit(emptyList()) }
+                                .map { msgs -> Pair<PartnerConnection?, List<PartnerMessage>>(conn, msgs) }
                         }.toTypedArray())
                     }
                 }
+                .catch { emit(Pair<PartnerConnection?, List<PartnerMessage>>(null, emptyList())) }
                 .collect { (conn, messages) ->
                     if (conn == null) return@collect
-                    if (messages.isNotEmpty()) {
-                        chatStore?.upsertMessages(conn.id, messages)
-                    }
-                    val incoming = messages.filter { it.senderId != uid }
-                    val undeliveredIds = incoming.filter { it.deliveredAtMillis == 0L }.map { it.id }
-                    if (undeliveredIds.isNotEmpty()) {
-                        repository.markMessagesDelivered(conn.id, undeliveredIds)
-                    }
-
-                    val now = System.currentTimeMillis()
-                    // Delete messages we sent once the partner has read them (or 2 minutes after delivery) so Firestore stays clean
-                    val toDelete = messages.filter { msg ->
-                        (msg.senderId == uid && msg.readAtMillis > 0L) ||
-                            (msg.senderId == uid && msg.deliveredAtMillis > 0L && (now - msg.deliveredAtMillis) > 120_000L)
-                    }
-                    if (toDelete.isNotEmpty()) {
-                        launch {
-                            toDelete.forEach { msg -> repository.deleteMessage(conn.id, msg.id) }
+                    try {
+                        if (messages.isNotEmpty()) {
+                            chatStore?.upsertMessages(conn.id, messages)
                         }
-                    }
-
-                    val firstLoadForConn = initializedConnIds.add(conn.id)
-                    if (firstLoadForConn) {
-                        incoming.forEach { notifiedMessageIds.add(it.id) }
-                    } else {
-                        val unreadNew = incoming.filter { it.readAtMillis == 0L && notifiedMessageIds.add(it.id) }
-                        val latestNew = unreadNew.lastOrNull()
-                        if (latestNew != null && !AppForegroundTracker.isMessagesOpen) {
-                            val partnerDisplay = conn.partnerDisplayNameFor(uid)
-                            notificationHelper.showMessageNotification(
-                                connectionId = conn.id,
-                                partnerUid = conn.partnerUidFor(uid),
-                                partnerName = partnerDisplay,
-                                messageText = latestNew.text
-                            )
+                        val incoming = messages.filter { it.senderId != uid }
+                        val undeliveredIds = incoming.filter { it.deliveredAtMillis == 0L }.map { it.id }
+                        if (undeliveredIds.isNotEmpty()) {
+                            repository.markMessagesDelivered(conn.id, undeliveredIds)
                         }
+
+                        val now = System.currentTimeMillis()
+                        // Delete messages we sent once the partner has read them (or 2 minutes after delivery) so Firestore stays clean
+                        val toDelete = messages.filter { msg ->
+                            (msg.senderId == uid && msg.readAtMillis > 0L) ||
+                                (msg.senderId == uid && msg.deliveredAtMillis > 0L && (now - msg.deliveredAtMillis) > 120_000L)
+                        }
+                        if (toDelete.isNotEmpty()) {
+                            launch {
+                                toDelete.forEach { msg -> repository.deleteMessage(conn.id, msg.id) }
+                            }
+                        }
+
+                        val firstLoadForConn = initializedConnIds.add(conn.id)
+                        if (firstLoadForConn) {
+                            incoming.forEach { notifiedMessageIds.add(it.id) }
+                        } else {
+                            val unreadNew = incoming.filter { it.readAtMillis == 0L && notifiedMessageIds.add(it.id) }
+                            val latestNew = unreadNew.lastOrNull()
+                            if (latestNew != null && !AppForegroundTracker.isMessagesOpen) {
+                                val partnerDisplay = conn.partnerDisplayNameFor(uid)
+                                notificationHelper.showMessageNotification(
+                                    connectionId = conn.id,
+                                    partnerUid = conn.partnerUidFor(uid),
+                                    partnerName = partnerDisplay,
+                                    messageText = latestNew.text
+                                )
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
                     }
                 }
         }
@@ -1006,8 +1099,9 @@ class PartnerSyncService : Service() {
                 .flatMapLatest { list ->
                     val activeList = list.filter { it.isActive() }
                     if (activeList.isEmpty()) flowOf(emptyList())
-                    else merge(*activeList.map { repository.observePendingIncomingFileTransfers(it.id, uid) }.toTypedArray())
+                    else merge(*activeList.map { repository.observePendingIncomingFileTransfers(it.id, uid).catch { emit(emptyList()) } }.toTypedArray())
                 }
+                .catch { emit(emptyList()) }
                 .collect { requests ->
                     for (req in requests) {
                         if (!activeTransfersInFlight.add(req.id)) continue
@@ -1105,8 +1199,12 @@ class PartnerSyncService : Service() {
             )
         }
         try {
+            if (!foregroundStarted) {
+                refreshPartnerNotificationDisplay(force = true)
+                return
+            }
             startForeground(PartnerNotificationHelper.FOREGROUND_SYNC_NOTIFICATION_ID, notif)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             refreshPartnerNotificationDisplay(force = true)
         }
     }
@@ -1165,15 +1263,18 @@ class PartnerSyncService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
-        if (!explicitStopRequested && Firebase.auth.currentUser != null) {
-            SyncWatchdogJobService.schedule(applicationContext)
-            scheduleKeepAliveWatchdog(delayMs = 1500L)
+        try {
+            if (!explicitStopRequested && Firebase.auth.currentUser != null) {
+                SyncWatchdogJobService.schedule(applicationContext)
+                scheduleKeepAliveWatchdog(delayMs = 1500L)
+            }
+        } catch (_: Throwable) {
         }
     }
 
     private fun scheduleKeepAliveWatchdog(delayMs: Long = 60_000L) {
-        if (explicitStopRequested || Firebase.auth.currentUser == null) return
         try {
+            if (explicitStopRequested || Firebase.auth.currentUser == null) return
             val restartIntent = Intent(applicationContext, BootAndRestartReceiver::class.java).apply {
                 action = BootAndRestartReceiver.ACTION_RESTART_SYNC_SERVICE
             }
@@ -1189,7 +1290,7 @@ class PartnerSyncService : Service() {
                 SystemClock.elapsedRealtime() + delayMs,
                 pi
             )
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -1221,7 +1322,11 @@ class PartnerSyncService : Service() {
         if (activeInstance === this) {
             activeInstance = null
         }
-        val uid = Firebase.auth.currentUser?.uid
+        val uid = try {
+            Firebase.auth.currentUser?.uid
+        } catch (_: Throwable) {
+            null
+        }
         val conns = activeConnectionsById.values.toList()
         if (!uid.isNullOrBlank() && conns.isNotEmpty() && explicitStopRequested) {
             try {
@@ -1251,9 +1356,12 @@ class PartnerSyncService : Service() {
             }
         }
         serviceScope.cancel()
-        if (!explicitStopRequested && Firebase.auth.currentUser != null) {
-            SyncWatchdogJobService.schedule(applicationContext)
-            scheduleKeepAliveWatchdog(delayMs = 1500L)
+        try {
+            if (!explicitStopRequested && Firebase.auth.currentUser != null) {
+                SyncWatchdogJobService.schedule(applicationContext)
+                scheduleKeepAliveWatchdog(delayMs = 1500L)
+            }
+        } catch (_: Throwable) {
         }
         super.onDestroy()
     }

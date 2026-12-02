@@ -290,46 +290,49 @@ class PartnerNotificationHelper(private val context: Context) {
 
     fun ensureChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val msgChannel = NotificationChannel(
-                CHANNEL_MESSAGES,
-                "Partner Messages",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Live messages from connected CopuleConnect partners"
-                enableVibration(true)
-            }
-            val alertChannel = NotificationChannel(
-                CHANNEL_ALERTS,
-                "Ring Partner Alerts",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Force Ring alerts and urgent companion updates"
-                enableVibration(true)
-                if (nm.isNotificationPolicyAccessGranted) {
-                    setBypassDnd(true)
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                val msgChannel = NotificationChannel(
+                    CHANNEL_MESSAGES,
+                    "Partner Messages",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Live messages from connected CopuleConnect partners"
+                    enableVibration(true)
                 }
+                val alertChannel = NotificationChannel(
+                    CHANNEL_ALERTS,
+                    "Ring Partner Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Force Ring alerts and urgent companion updates"
+                    enableVibration(true)
+                    if (try { nm.isNotificationPolicyAccessGranted } catch (_: Throwable) { false }) {
+                        setBypassDnd(true)
+                    }
+                }
+                val respectChannel = NotificationChannel(
+                    CHANNEL_RING_RESPECT,
+                    "Ring Partner (Sound Mode)",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Ring alerts that respect device Silent, Vibrate, and DND settings"
+                    enableVibration(true)
+                }
+                val syncChannel = NotificationChannel(
+                    CHANNEL_SYNC,
+                    "CopuleConnect Live Status",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Real-time partner screen, active app, network, and battery indicator"
+                    setShowBadge(false)
+                }
+                nm.createNotificationChannel(msgChannel)
+                nm.createNotificationChannel(alertChannel)
+                nm.createNotificationChannel(respectChannel)
+                nm.createNotificationChannel(syncChannel)
+            } catch (_: Throwable) {
             }
-            val respectChannel = NotificationChannel(
-                CHANNEL_RING_RESPECT,
-                "Ring Partner (Sound Mode)",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "Ring alerts that respect device Silent, Vibrate, and DND settings"
-                enableVibration(true)
-            }
-            val syncChannel = NotificationChannel(
-                CHANNEL_SYNC,
-                "CopuleConnect Live Status",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Real-time partner screen, active app, network, and battery indicator"
-                setShowBadge(false)
-            }
-            nm.createNotificationChannel(msgChannel)
-            nm.createNotificationChannel(alertChannel)
-            nm.createNotificationChannel(respectChannel)
-            nm.createNotificationChannel(syncChannel)
         }
     }
 
@@ -616,8 +619,17 @@ class PartnerNotificationHelper(private val context: Context) {
         targetUrl: String? = null
     ) {
         ensureChannels()
-        val intent = if (!targetUrl.isNullOrBlank()) {
-            Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+        val parsedUri = if (!targetUrl.isNullOrBlank()) {
+            try {
+                Uri.parse(targetUrl)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        val intent = if (parsedUri != null) {
+            Intent(Intent.ACTION_VIEW, parsedUri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
         } else {

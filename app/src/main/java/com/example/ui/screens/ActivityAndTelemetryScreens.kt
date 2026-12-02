@@ -102,17 +102,17 @@ private fun rememberAppIconBitmap(packageName: String, iconBase64: String): Imag
             try {
                 val bytes = Base64.decode(iconBase64, Base64.DEFAULT)
                 BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 null
             }
         } else {
             try {
                 val drawable = context.packageManager.getApplicationIcon(packageName)
-                val bmp = if (drawable is BitmapDrawable && drawable.bitmap != null) {
+                val bmp = if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
                     drawable.bitmap
                 } else {
-                    val w = drawable.intrinsicWidth.coerceAtLeast(48)
-                    val h = drawable.intrinsicHeight.coerceAtLeast(48)
+                    val w = drawable.intrinsicWidth.coerceIn(48, 128)
+                    val h = drawable.intrinsicHeight.coerceIn(48, 128)
                     Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { canvasBmp ->
                         val c = Canvas(canvasBmp)
                         drawable.setBounds(0, 0, w, h)
@@ -120,7 +120,7 @@ private fun rememberAppIconBitmap(packageName: String, iconBase64: String): Imag
                     }
                 }
                 bmp.asImageBitmap()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 null
             }
         }

@@ -3,6 +3,7 @@ package com.example.ui.viewmodel
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ConnectionLog
 import com.example.data.CopuleConnectRepository
 import com.example.data.DailyTaskReward
 import com.example.data.FirestoreQuotaGuard
@@ -27,9 +28,12 @@ import com.example.device.PartnerNotificationHelper
 import com.example.device.PartnerOverlayManager
 import com.example.device.PartnerSyncService
 import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,6 +53,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal data class AuthUserSession(
+    val uid: String,
+    val displayName: String? = null,
+    val email: String? = null,
+    val providerIds: List<String> = listOf("google.com")
+)
 
 sealed interface FileViewerState {
     data object Idle : FileViewerState
@@ -58,16 +70,41 @@ sealed interface FileViewerState {
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class CopuleConnectViewModel(
+class CopuleConnectViewModel internal constructor(
     private val repository: CopuleConnectRepository,
-    private val currentUser: FirebaseUser,
-    private val appContext: Context
+    private val authSession: AuthUserSession,
+    private val appContext: Context,
+    private val startBackgroundService: Boolean = false,
+    private val profileEnsureJoinTimeoutMs: Long = 350L,
+    private val profileEnsureRetryTimeoutMs: Long = 500L,
+    injectedProfileEnsureJob: Job? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
+
+    constructor(
+        repository: CopuleConnectRepository,
+        currentUser: FirebaseUser,
+        appContext: Context
+    ) : this(
+        repository = repository,
+        authSession = AuthUserSession(
+            uid = currentUser.uid,
+            displayName = currentUser.displayName,
+            email = currentUser.email,
+            providerIds = currentUser.providerData.map { it.providerId }
+        ),
+        appContext = appContext,
+        startBackgroundService = true,
+        profileEnsureJoinTimeoutMs = 4_500L,
+        profileEnsureRetryTimeoutMs = 6_500L,
+        injectedProfileEnsureJob = null,
+        ioDispatcher = Dispatchers.IO
+    )
 
     private val collector = DeviceTelemetryCollector(appContext)
     private val notificationHelper = PartnerNotificationHelper(appContext)
-    private val rewardsStore = LocalRewardsStore.get(appContext, currentUser.uid)
-    private val chatStore = LocalChatStore.get(appContext, currentUser.uid)
+    private val rewardsStore = LocalRewardsStore.get(appContext, authSession.uid)
+    private val chatStore = LocalChatStore.get(appContext, authSession.uid)
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val events = _events.asSharedFlow()
@@ -77,7 +114,27 @@ class CopuleConnectViewModel(
 
     private val _selectedConnectionId = MutableStateFlow<String?>(null)
 
-    private val _localHeartbeat = MutableStateFlow(collector.collectFastPermissionsHeartbeat())
+    private val _localHeartbeat = MutableStateFlow(
+        try {
+            collector.collectFastPermissionsHeartbeat()
+        } catch (_: Throwable) {
+            com.example.device.HeartbeatSnapshot(
+                deviceName = "Android Device",
+                deviceModel = "Android",
+                androidVersion = "Android",
+                batteryPercent = 100,
+                batteryCharging = false,
+                screenOn = true,
+                networkStatus = "Connected",
+                foregroundAppName = "CopuleConnect",
+                totalScreenTimeMinutes = 0,
+                usedAppsCount = 0,
+                permissionsGrantedMap = emptyMap(),
+                usageDateLabel = "",
+                usageApps = emptyList()
+            )
+        }
+    )
     val localHeartbeat: StateFlow<HeartbeatSnapshot> = _localHeartbeat.asStateFlow()
 
     private val _localSharedFiles = MutableStateFlow<List<SharedFileEntry>>(emptyList())
@@ -119,8 +176,10 @@ class CopuleConnectViewModel(
     val pendingUsageBuffer: StateFlow<PendingUsageBuffer> =
         MutableStateFlow(PendingUsageBuffer()).asStateFlow()
 
-    private val handledEventIds = HashSet<String>()
+    private val handledEventIds = ConcurrentHashMap.newKeySet<String>()
     private val lastTelemetryRequestAt = ConcurrentHashMap<String, Long>()
+    private val connectionInFlight = AtomicBoolean(false)
+    private var lastAutoRequestedConnId: String? = null
     private var profileEnsureJob: Job? = null
     private var outgoingRingTimeoutJob: Job? = null
     private var incomingRingTimeoutJob: Job? = null
@@ -128,7 +187,7 @@ class CopuleConnectViewModel(
     private var cooldownJob: Job? = null
 
     private fun resolveSignInMethod(): String {
-        val providers = currentUser.providerData.map { it.providerId }
+        val providers = authSession.providerIds
         return when {
             "password" in providers -> "password"
             "google.com" in providers -> "google.com"
@@ -137,7 +196,7 @@ class CopuleConnectViewModel(
     }
 
     val userProfileState: StateFlow<UiState<UserProfile?>> = combine(
-        repository.observeUserProfile(currentUser.uid),
+        repository.observeUserProfile(authSession.uid),
         rewardsStore.state,
         _localHeartbeat,
         _lastEnsureLocalSyncMs
@@ -146,7 +205,7 @@ class CopuleConnectViewModel(
             null
         } else {
             baseProfile.copy(
-                email = baseProfile.email?.takeIf { it.isNotBlank() } ?: currentUser.email,
+                email = baseProfile.email?.takeIf { it.isNotBlank() } ?: authSession.email,
                 signInMethod = resolveSignInMethod(),
                 lovePoints = rewards.lovePoints,
                 lovePointsExpiresAtMillis = rewards.lovePointsExpiresAtMillis,
@@ -185,7 +244,7 @@ class CopuleConnectViewModel(
         .catch { emit(UiState.Error(it.localizedMessage ?: "Failed to load profile")) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState.Loading)
 
-    val connectionsState: StateFlow<UiState<List<PartnerConnection>>> = repository.observeConnections(currentUser.uid)
+    val connectionsState: StateFlow<UiState<List<PartnerConnection>>> = repository.observeConnections(authSession.uid)
         .map<List<PartnerConnection>, UiState<List<PartnerConnection>>> { UiState.Success(it) }
         .catch { emit(UiState.Error(it.localizedMessage ?: "Failed to load connections")) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UiState.Loading)
@@ -201,8 +260,8 @@ class CopuleConnectViewModel(
             false
         } else {
             val active = (state as? UiState.Success)?.data.orEmpty().filter { it.isActive() }
-            val isConnector = active.any { it.initiatorUid == currentUser.uid }
-            val isSharer = active.any { it.ownerUid == currentUser.uid && it.initiatorUid != currentUser.uid }
+            val isConnector = active.any { it.initiatorUid == authSession.uid }
+            val isSharer = active.any { it.ownerUid == authSession.uid && it.initiatorUid != authSession.uid }
             !isConnector && isSharer
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
@@ -210,7 +269,7 @@ class CopuleConnectViewModel(
     val isSharingToPartner: StateFlow<Boolean> = connectionsState
         .map { state ->
             val active = (state as? UiState.Success)?.data.orEmpty().filter { it.isActive() }
-            active.any { it.ownerUid == currentUser.uid && it.initiatorUid != currentUser.uid }
+            active.any { it.ownerUid == authSession.uid && it.initiatorUid != authSession.uid }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
@@ -224,7 +283,7 @@ class CopuleConnectViewModel(
         activeConnection,
         LivePartnerStateHub.partnerProfiles
     ) { conn, map ->
-        val partnerUid = conn?.partnerUidFor(currentUser.uid)
+        val partnerUid = conn?.partnerUidFor(authSession.uid)
         if (partnerUid.isNullOrBlank()) null else map[partnerUid]
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
@@ -232,7 +291,7 @@ class CopuleConnectViewModel(
         activeConnection,
         LivePartnerStateHub.partnerTelemetries
     ) { conn, map ->
-        val partnerUid = conn?.partnerUidFor(currentUser.uid)
+        val partnerUid = conn?.partnerUidFor(authSession.uid)
         if (partnerUid.isNullOrBlank()) TelemetryBundle() else map[partnerUid] ?: TelemetryBundle()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TelemetryBundle())
 
@@ -242,7 +301,7 @@ class CopuleConnectViewModel(
                 flowOf(UiState.Success(emptyList()))
             } else {
                 val localFlow = chatStore.messagesByConn.map { it[conn.id] ?: chatStore.loadMessages(conn.id) }
-                val remoteFlow = repository.observeMessages(conn.id, currentUser.uid)
+                val remoteFlow = repository.observeMessages(conn.id, authSession.uid)
                     .map { msgs ->
                         if (msgs.isNotEmpty()) {
                             chatStore.upsertMessages(conn.id, msgs)
@@ -282,7 +341,7 @@ class CopuleConnectViewModel(
                 flowOf(emptyList())
             } else {
                 val localFlow = chatStore.eventsByConn.map { it[conn.id] ?: chatStore.loadEvents(conn.id) }
-                val remoteFlow = repository.observeEvents(conn.id, currentUser.uid)
+                val remoteFlow = repository.observeEvents(conn.id, authSession.uid)
                     .map { evts ->
                         if (evts.isNotEmpty()) {
                             chatStore.upsertEvents(conn.id, evts)
@@ -298,143 +357,199 @@ class CopuleConnectViewModel(
                 }
             }
         }
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
-        notificationHelper.ensureChannels()
-        PartnerSyncService.start(appContext)
-        profileEnsureJob = viewModelScope.launch {
-            rewardsStore.ensureDailyFresh()
-            ensureProfileWithRetry()
-            val conns = withTimeoutOrNull(4000L) {
-                connectionsState.firstOrNull { it is UiState.Success }
-            } as? UiState.Success
-            val activeViewer = conns?.data.orEmpty().firstOrNull { it.isActive() && it.initiatorUid == currentUser.uid }
-            if (activeViewer != null) {
-                requestPartnerTelemetry("presence", force = true)
-                requestPartnerTelemetry("usage", force = false)
+        if (startBackgroundService) {
+            notificationHelper.ensureChannels()
+            PartnerSyncService.start(appContext)
+        }
+        profileEnsureJob = injectedProfileEnsureJob ?: viewModelScope.launch {
+            try {
+                rewardsStore.ensureDailyFresh()
+                ensureProfileWithRetry()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _profileSyncError.value = e.localizedMessage ?: "Failed to initialize profile."
+            }
+        }
+        if (injectedProfileEnsureJob == null) {
+            viewModelScope.launch {
+                try {
+                    val conns = withTimeoutOrNull(4000L) {
+                        connectionsState.firstOrNull { it is UiState.Success }
+                    } as? UiState.Success
+                    val activeViewer = conns?.data.orEmpty().firstOrNull { it.isActive() && it.initiatorUid == authSession.uid }
+                    if (activeViewer != null) {
+                        requestPartnerTelemetry("presence", force = true)
+                        requestPartnerTelemetry("usage", force = false)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
             }
         }
 
         viewModelScope.launch {
-            AppForegroundTracker.inAppNudgeEvents.collect { evt ->
-                showInAppNudgePopup(evt)
+            try {
+                activeConnection.collect { conn ->
+                    if (conn == null || !conn.isActive()) {
+                        lastAutoRequestedConnId = null
+                        return@collect
+                    }
+                    if (conn.id != lastAutoRequestedConnId) {
+                        lastAutoRequestedConnId = conn.id
+                        requestPartnerTelemetry("presence", force = true)
+                        if (conn.initiatorUid == authSession.uid || _adminUnlocked.value) {
+                            requestPartnerTelemetry("usage", force = false)
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+
+        viewModelScope.launch {
+            try {
+                AppForegroundTracker.inAppNudgeEvents.collect { evt ->
+                    showInAppNudgePopup(evt)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
         }
 
         // React to incoming real-time events targeted at the current user
         viewModelScope.launch {
-            partnerEvents.collect { eventsList ->
-                val activeRing = _incomingRingEvent.value
-                if (activeRing != null && eventsList.none { it.id == activeRing.id && !it.acknowledged }) {
-                    incomingRingTimeoutJob?.cancel()
-                    notificationHelper.stopRingtoneAndVibrate()
-                    notificationHelper.cancelRingNotification()
-                    PartnerOverlayManager.dismissRingOverlay(appContext)
-                    _incomingRingEvent.value = null
-                }
+            try {
+                partnerEvents.collect { eventsList ->
+                    val activeRing = _incomingRingEvent.value
+                    if (activeRing != null && eventsList.none { it.id == activeRing.id && !it.acknowledged }) {
+                        incomingRingTimeoutJob?.cancel()
+                        notificationHelper.stopRingtoneAndVibrate()
+                        notificationHelper.cancelRingNotification()
+                        PartnerOverlayManager.dismissRingOverlay(appContext)
+                        _incomingRingEvent.value = null
+                    }
 
-                val newestForMe = eventsList
-                    .filter { it.targetUid == currentUser.uid && !it.acknowledged && !handledEventIds.contains(it.id) }
-                for (evt in newestForMe) {
-                    handledEventIds.add(evt.id)
-                    val isFreshNotification = HandledEventsTracker.markIfNew(evt.id)
-                    when (evt.eventType) {
-                        "NUDGE" -> {
-                            if (isFreshNotification) {
-                                notificationHelper.pulseNudgeVibration()
-                                showInAppNudgePopup(evt)
+                    val newestForMe = eventsList
+                        .filter { it.targetUid == authSession.uid && !it.acknowledged && !handledEventIds.contains(it.id) }
+                    for (evt in newestForMe) {
+                        handledEventIds.add(evt.id)
+                        val isFreshNotification = HandledEventsTracker.markIfNew(evt.id)
+                        when (evt.eventType) {
+                            "NUDGE" -> {
+                                if (isFreshNotification) {
+                                    notificationHelper.pulseNudgeVibration()
+                                    showInAppNudgePopup(evt)
+                                }
+                                chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
-                            chatStore.markEventAcknowledged(evt.connectionId, evt.id)
-                            repository.acknowledgeEvent(evt.connectionId, evt.id)
-                        }
-                        "RING_START" -> {
-                            _incomingRingEvent.value = evt
-                            if (isFreshNotification) {
-                                val senderDisplayName = ((connectionsState.value as? UiState.Success)?.data
-                                    ?.firstOrNull { it.id == evt.connectionId }
-                                    ?.partnerDisplayNameFor(currentUser.uid))
-                                    ?: evt.senderName
-                                notificationHelper.startRingtoneAndVibrate(respectDeviceMode = evt.respectDeviceMode)
-                                notificationHelper.showRingNotification(
-                                    connectionId = evt.connectionId,
-                                    eventId = evt.id,
-                                    senderUid = evt.senderId,
-                                    senderName = senderDisplayName,
-                                    respectDeviceMode = evt.respectDeviceMode
-                                )
-                            }
-                            incomingRingTimeoutJob?.cancel()
-                            incomingRingTimeoutJob = launch {
-                                delay(120_000L)
-                                if (_incomingRingEvent.value?.id == evt.id) {
-                                    stopIncomingRing(autoStopped = true)
+                            "RING_START" -> {
+                                _incomingRingEvent.value = evt
+                                if (isFreshNotification) {
+                                    val senderDisplayName = ((connectionsState.value as? UiState.Success)?.data
+                                        ?.firstOrNull { it.id == evt.connectionId }
+                                        ?.partnerDisplayNameFor(authSession.uid))
+                                        ?: evt.senderName
+                                    notificationHelper.startRingtoneAndVibrate(respectDeviceMode = evt.respectDeviceMode)
+                                    notificationHelper.showRingNotification(
+                                        connectionId = evt.connectionId,
+                                        eventId = evt.id,
+                                        senderUid = evt.senderId,
+                                        senderName = senderDisplayName,
+                                        respectDeviceMode = evt.respectDeviceMode
+                                    )
+                                }
+                                incomingRingTimeoutJob?.cancel()
+                                incomingRingTimeoutJob = launch {
+                                    delay(120_000L)
+                                    if (_incomingRingEvent.value?.id == evt.id) {
+                                        stopIncomingRing(autoStopped = true)
+                                    }
                                 }
                             }
-                        }
-                        "RING_STOP" -> {
-                            outgoingRingTimeoutJob?.cancel()
-                            incomingRingTimeoutJob?.cancel()
-                            if (_isOutgoingRinging.value) {
-                                _isOutgoingRinging.value = false
-                                val partnerDisplayName = ((connectionsState.value as? UiState.Success)?.data
-                                    ?.firstOrNull { it.id == evt.connectionId }
-                                    ?.partnerDisplayNameFor(currentUser.uid))
-                                    ?: evt.senderName
-                                _ringStatusMessage.value = if (evt.payloadText.contains("2 min", ignoreCase = true)) {
-                                    evt.payloadText
-                                } else {
-                                    "Stopped by $partnerDisplayName"
+                            "RING_STOP" -> {
+                                outgoingRingTimeoutJob?.cancel()
+                                incomingRingTimeoutJob?.cancel()
+                                if (_isOutgoingRinging.value) {
+                                    _isOutgoingRinging.value = false
+                                    val partnerDisplayName = ((connectionsState.value as? UiState.Success)?.data
+                                        ?.firstOrNull { it.id == evt.connectionId }
+                                        ?.partnerDisplayNameFor(authSession.uid))
+                                        ?: evt.senderName
+                                    _ringStatusMessage.value = if (evt.payloadText.contains("2 min", ignoreCase = true)) {
+                                        evt.payloadText
+                                    } else {
+                                        "Stopped by $partnerDisplayName"
+                                    }
+                                    startCooldownTimer()
                                 }
-                                startCooldownTimer()
+                                notificationHelper.stopRingtoneAndVibrate()
+                                notificationHelper.cancelRingNotification()
+                                PartnerOverlayManager.dismissRingOverlay(appContext)
+                                _incomingRingEvent.value = null
+                                chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
-                            notificationHelper.stopRingtoneAndVibrate()
-                            notificationHelper.cancelRingNotification()
-                            PartnerOverlayManager.dismissRingOverlay(appContext)
-                            _incomingRingEvent.value = null
-                            chatStore.markEventAcknowledged(evt.connectionId, evt.id)
-                            repository.acknowledgeEvent(evt.connectionId, evt.id)
-                        }
-                        "OPEN_LINK" -> {
-                            if (isFreshNotification) {
-                                val targetUrl = evt.url ?: evt.payloadText
-                                notificationHelper.openSafeUrl(targetUrl)
+                            "OPEN_LINK" -> {
+                                if (isFreshNotification) {
+                                    val targetUrl = evt.url ?: evt.payloadText
+                                    notificationHelper.openSafeUrl(targetUrl)
+                                }
+                                chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
-                            chatStore.markEventAcknowledged(evt.connectionId, evt.id)
-                            repository.acknowledgeEvent(evt.connectionId, evt.id)
-                        }
-                        "DISCONNECT_REQUEST" -> {
-                            if (isFreshNotification) {
-                                val senderDisplay = ((connectionsState.value as? UiState.Success)?.data
-                                    ?.firstOrNull { it.id == evt.connectionId }
-                                    ?.partnerDisplayNameFor(currentUser.uid))
-                                    ?: evt.senderName
-                                _events.tryEmit("Disconnect request received from $senderDisplay. Open Connected Partners to Approve or Reject.")
+                            "DISCONNECT_REQUEST" -> {
+                                if (isFreshNotification) {
+                                    val senderDisplay = ((connectionsState.value as? UiState.Success)?.data
+                                        ?.firstOrNull { it.id == evt.connectionId }
+                                        ?.partnerDisplayNameFor(authSession.uid))
+                                        ?: evt.senderName
+                                    _events.tryEmit("Disconnect request received from $senderDisplay. Open Connected Partners to Approve or Reject.")
+                                }
+                                chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
-                            chatStore.markEventAcknowledged(evt.connectionId, evt.id)
-                            repository.acknowledgeEvent(evt.connectionId, evt.id)
-                        }
-                        "DISCONNECT_RESPONSE" -> {
-                            if (isFreshNotification) {
-                                _events.tryEmit(evt.payloadText)
+                            "DISCONNECT_RESPONSE" -> {
+                                if (isFreshNotification) {
+                                    _events.tryEmit(evt.payloadText)
+                                }
+                                chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
-                            chatStore.markEventAcknowledged(evt.connectionId, evt.id)
-                            repository.acknowledgeEvent(evt.connectionId, evt.id)
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
         }
     }
 
     private suspend fun ensureProfileWithRetry(maxAttempts: Int = 3): UserProfile? {
-        val hb = withContext(Dispatchers.IO) {
+        val hb = withContext(ioDispatcher) {
             collector.collectFastPermissionsHeartbeat(_localSharedFiles.value.size)
         }
         _localHeartbeat.value = hb
         var lastError: Throwable? = null
         repeat(maxAttempts) { attempt ->
-            val res = repository.ensureUserProfile(currentUser, hb, rewardsStore)
+            val res = repository.ensureUserProfile(
+                targetUid = authSession.uid,
+                rawDisplayName = authSession.displayName,
+                rawEmail = authSession.email,
+                signInMethodRaw = resolveSignInMethod(),
+                heartbeat = hb,
+                rewardsStore = rewardsStore
+            )
             if (res.isSuccess) {
                 _lastEnsureLocalSyncMs.value = System.currentTimeMillis()
                 _profileSyncError.value = null
@@ -451,14 +566,17 @@ class CopuleConnectViewModel(
 
     fun retryProfileSetup() {
         profileEnsureJob?.cancel()
+        _isBusy.value = true
         profileEnsureJob = viewModelScope.launch {
-            _isBusy.value = true
-            val prof = ensureProfileWithRetry(maxAttempts = 2)
-            _isBusy.value = false
-            if (prof != null) {
-                _events.tryEmit("Account info synced.")
-            } else {
-                _events.tryEmit(_profileSyncError.value ?: "Unable to sync account info. Please try again.")
+            try {
+                val prof = ensureProfileWithRetry(maxAttempts = 2)
+                if (prof != null) {
+                    _events.tryEmit("Account info synced.")
+                } else {
+                    _events.tryEmit(_profileSyncError.value ?: "Unable to sync account info. Please try again.")
+                }
+            } finally {
+                _isBusy.value = false
             }
         }
     }
@@ -466,16 +584,23 @@ class CopuleConnectViewModel(
     fun selectConnection(connectionId: String) {
         _selectedConnectionId.value = connectionId
         AppForegroundTracker.selectedConnectionId = connectionId
-        PartnerSyncService.restoreLiveNotification(appContext)
+        if (startBackgroundService) {
+            PartnerSyncService.restoreLiveNotification(appContext)
+        }
         requestPartnerTelemetry("presence", force = true)
     }
 
     fun refreshPermissionsAndHeartbeat(syncToCloud: Boolean = false) {
         viewModelScope.launch {
-            val hb = withContext(Dispatchers.IO) { collector.collectFastPermissionsHeartbeat(_localSharedFiles.value.size) }
-            _localHeartbeat.value = hb
-            if (syncToCloud || isSharingToPartner.value) {
-                syncAllAuthorizedTelemetry(silent = true)
+            try {
+                val hb = withContext(ioDispatcher) { collector.collectFastPermissionsHeartbeat(_localSharedFiles.value.size) }
+                _localHeartbeat.value = hb
+                if (syncToCloud || isSharingToPartner.value) {
+                    syncAllAuthorizedTelemetry(silent = true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
         }
     }
@@ -490,43 +615,61 @@ class CopuleConnectViewModel(
         if (!force && (now - last) < 4_000L) return
         lastTelemetryRequestAt[key] = now
         viewModelScope.launch {
-            repository.sendTelemetryRequestRelay(conn, category)
+            try {
+                repository.sendTelemetryRequestRelay(conn, category)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
         }
     }
 
     fun syncAllAuthorizedTelemetry(silent: Boolean = false) {
         viewModelScope.launch {
             if (!silent) _isBusy.value = true
-            profileEnsureJob?.join()
-            val hb = withContext(Dispatchers.IO) {
-                collector.collectHeartbeat(_localSharedFiles.value.size)
-            }
-            _localHeartbeat.value = hb
+            try {
+                withTimeoutOrNull(profileEnsureJoinTimeoutMs) {
+                    profileEnsureJob?.join()
+                }
+                val hb = withContext(ioDispatcher) {
+                    collector.collectHeartbeat(_localSharedFiles.value.size)
+                }
+                _localHeartbeat.value = hb
 
-            val conn = activeConnection.value
-            val isViewer = conn != null && (conn.initiatorUid == currentUser.uid || _adminUnlocked.value)
-            if (conn != null && conn.isActive()) {
-                if (isViewer) {
-                    repository.sendTelemetryRequestRelay(conn, "all")
+                val conn = activeConnection.value
+                val isViewer = conn != null && (conn.initiatorUid == authSession.uid || _adminUnlocked.value)
+                if (conn != null && conn.isActive()) {
+                    if (isViewer) {
+                        repository.sendTelemetryRequestRelay(conn, "all")
+                    }
+                    if (conn.ownerUid == authSession.uid && conn.initiatorUid != authSession.uid) {
+                        val presence = withContext(ioDispatcher) { collector.collectLivePresence() }
+                        repository.sendPresenceRelay(
+                            connection = conn,
+                            presence = presence,
+                            deviceName = hb.deviceName,
+                            deviceModel = hb.deviceModel,
+                            androidVersion = hb.androidVersion,
+                            totalScreenTimeMinutes = hb.totalScreenTimeMinutes,
+                            usedAppsCount = hb.usedAppsCount,
+                            permissionsMap = hb.permissionsGrantedMap,
+                            rewards = rewardsStore.state.value
+                        )
+                    }
                 }
-                if (conn.ownerUid == currentUser.uid && conn.initiatorUid != currentUser.uid) {
-                    val presence = withContext(Dispatchers.IO) { collector.collectLivePresence() }
-                    repository.sendPresenceRelay(
-                        connection = conn,
-                        presence = presence,
-                        deviceName = hb.deviceName,
-                        deviceModel = hb.deviceModel,
-                        androidVersion = hb.androidVersion,
-                        totalScreenTimeMinutes = hb.totalScreenTimeMinutes,
-                        usedAppsCount = hb.usedAppsCount,
-                        permissionsMap = hb.permissionsGrantedMap,
-                        rewards = rewardsStore.state.value
-                    )
+                if (!silent) {
+                    _events.tryEmit("Requested live partner & device telemetry refresh.")
                 }
-            }
-            if (!silent) {
-                _isBusy.value = false
-                _events.tryEmit("Requested live partner & device telemetry refresh.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!silent) {
+                    _events.tryEmit(e.localizedMessage ?: "Failed to refresh telemetry.")
+                }
+            } finally {
+                if (!silent) {
+                    _isBusy.value = false
+                }
             }
         }
     }
@@ -534,85 +677,99 @@ class CopuleConnectViewModel(
     fun markVisibleMessagesRead() {
         val conn = activeConnection.value ?: return
         val messages = (messagesState.value as? UiState.Success)?.data.orEmpty()
-        val unread = messages.filter { it.senderId != currentUser.uid && (it.readAtMillis == 0L || it.deliveredAtMillis == 0L) }
+        val unread = messages.filter { it.senderId != authSession.uid && (it.readAtMillis == 0L || it.deliveredAtMillis == 0L) }
         if (unread.isEmpty()) return
         val now = System.currentTimeMillis()
         unread.forEach { chatStore.markMessageReadLocally(conn.id, it.id, now) }
         viewModelScope.launch {
-            repository.markMessagesRead(conn.id, unread, now)
+            try {
+                repository.markMessagesRead(conn.id, unread, now)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
         }
     }
 
     fun openPartnerFile(file: SharedFileEntry) {
         val conn = activeConnection.value ?: return
         viewModelScope.launch {
-            val cached = withContext(Dispatchers.IO) {
-                collector.findCachedPartnerFile(file.id, file.name)
-            }
-            if (cached != null) {
-                _fileViewerState.value = FileViewerState.Ready(file.name, file.mimeType, cached)
-                return@launch
-            }
+            try {
+                val cached = withContext(ioDispatcher) {
+                    collector.findCachedPartnerFile(file.id, file.name)
+                }
+                if (cached != null) {
+                    _fileViewerState.value = FileViewerState.Ready(file.name, file.mimeType, cached)
+                    return@launch
+                }
 
-            if (file.sizeBytes > 5_200_000L) {
-                _fileViewerState.value = FileViewerState.Error(
-                    file.name,
-                    "This file is larger than 5.2 MB, which exceeds direct cloud transfer size."
-                )
-                return@launch
-            }
+                if (file.sizeBytes > 5_200_000L) {
+                    _fileViewerState.value = FileViewerState.Error(
+                        file.name,
+                        "This file is larger than 5.2 MB, which exceeds direct cloud transfer size."
+                    )
+                    return@launch
+                }
 
-            _fileViewerState.value = FileViewerState.Loading(file.name, "Requesting file from partner device...")
-            val reqResult = repository.requestPartnerFileTransfer(conn, file)
-            val transferId = reqResult.getOrElse { err ->
-                _fileViewerState.value = FileViewerState.Error(
-                    file.name,
-                    err.localizedMessage ?: "Failed to request file."
-                )
-                return@launch
-            }
+                _fileViewerState.value = FileViewerState.Loading(file.name, "Requesting file from partner device...")
+                val reqResult = repository.requestPartnerFileTransfer(conn, file)
+                val transferId = reqResult.getOrElse { err ->
+                    _fileViewerState.value = FileViewerState.Error(
+                        file.name,
+                        err.localizedMessage ?: "Failed to request file."
+                    )
+                    return@launch
+                }
 
-            val completed = withTimeoutOrNull(35_000L) {
-                repository.observeFileTransfer(conn.id, transferId).firstOrNull { req ->
-                    if (req != null && req.status == "UPLOADING") {
-                        _fileViewerState.value = FileViewerState.Loading(file.name, "Downloading from partner device...")
+                val completed = withTimeoutOrNull(35_000L) {
+                    repository.observeFileTransfer(conn.id, transferId).firstOrNull { req ->
+                        if (req != null && req.status == "UPLOADING") {
+                            _fileViewerState.value = FileViewerState.Loading(file.name, "Downloading from partner device...")
+                        }
+                        req != null && (req.status == "READY" || req.status == "ERROR")
                     }
-                    req != null && (req.status == "READY" || req.status == "ERROR")
                 }
-            }
 
-            if (completed == null) {
-                _fileViewerState.value = FileViewerState.Error(
-                    file.name,
-                    "Partner device did not respond in time. Ensure CopuleConnect is active on partner's phone with Storage permission granted."
-                )
-                launch { repository.cleanupFileTransfer(conn.id, transferId, 0) }
-                return@launch
-            }
-
-            if (completed.status == "ERROR") {
-                _fileViewerState.value = FileViewerState.Error(
-                    file.name,
-                    completed.errorMessage ?: "Partner device could not read this file."
-                )
-                launch { repository.cleanupFileTransfer(conn.id, transferId, completed.chunkCount) }
-                return@launch
-            }
-
-            _fileViewerState.value = FileViewerState.Loading(file.name, "Assembling file in File Manager...")
-            val chunksRes = repository.downloadFileTransferChunks(conn.id, transferId, completed.chunkCount)
-            chunksRes.onSuccess { chunks ->
-                val localFile = withContext(Dispatchers.IO) {
-                    collector.writePartnerCacheFile(file.id, file.name, chunks)
+                if (completed == null) {
+                    _fileViewerState.value = FileViewerState.Error(
+                        file.name,
+                        "Partner device did not respond in time. Ensure CopuleConnect is active on partner's phone with Storage permission granted."
+                    )
+                    launch { repository.cleanupFileTransfer(conn.id, transferId, 0) }
+                    return@launch
                 }
-                _fileViewerState.value = FileViewerState.Ready(file.name, completed.mimeType, localFile)
-                launch { repository.cleanupFileTransfer(conn.id, transferId, completed.chunkCount) }
-            }.onFailure { err ->
+
+                if (completed.status == "ERROR") {
+                    _fileViewerState.value = FileViewerState.Error(
+                        file.name,
+                        completed.errorMessage ?: "Partner device could not read this file."
+                    )
+                    launch { repository.cleanupFileTransfer(conn.id, transferId, completed.chunkCount) }
+                    return@launch
+                }
+
+                _fileViewerState.value = FileViewerState.Loading(file.name, "Assembling file in File Manager...")
+                val chunksRes = repository.downloadFileTransferChunks(conn.id, transferId, completed.chunkCount)
+                chunksRes.onSuccess { chunks ->
+                    val localFile = withContext(ioDispatcher) {
+                        collector.writePartnerCacheFile(file.id, file.name, chunks)
+                    }
+                    _fileViewerState.value = FileViewerState.Ready(file.name, completed.mimeType, localFile)
+                    launch { repository.cleanupFileTransfer(conn.id, transferId, completed.chunkCount) }
+                }.onFailure { err ->
+                    _fileViewerState.value = FileViewerState.Error(
+                        file.name,
+                        err.localizedMessage ?: "Failed to download file chunks."
+                    )
+                    launch { repository.cleanupFileTransfer(conn.id, transferId, completed.chunkCount) }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
                 _fileViewerState.value = FileViewerState.Error(
                     file.name,
-                    err.localizedMessage ?: "Failed to download file chunks."
+                    t.localizedMessage ?: "Could not open partner file."
                 )
-                launch { repository.cleanupFileTransfer(conn.id, transferId, completed.chunkCount) }
             }
         }
     }
@@ -635,36 +792,88 @@ class CopuleConnectViewModel(
         return ok
     }
 
+    private fun fallbackMinimalProfile(): UserProfile {
+        val cleanName = authSession.displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: authSession.email?.substringBefore("@")?.takeIf { it.isNotEmpty() }
+            ?: "Partner"
+        return UserProfile(
+            id = authSession.uid,
+            userId = authSession.uid,
+            displayName = cleanName.take(80),
+            email = authSession.email?.trim()?.take(140)
+        )
+    }
+
     fun connectByCode(code: String, nickname: String, onSuccess: () -> Unit) {
+        ConnectionLog.d("CONNECT_BUTTON_CLICKED")
+        if (_isBusy.value || !connectionInFlight.compareAndSet(false, true)) {
+            ConnectionLog.w("CONNECT_BUTTON_CLICKED ignored=duplicate_request")
+            return
+        }
         val activeSharingCount = ((connectionsState.value as? UiState.Success)?.data.orEmpty())
-            .count { it.initiatorUid == currentUser.uid && it.isActive() }
+            .count { it.initiatorUid == authSession.uid && it.isActive() }
+        _isBusy.value = true
         viewModelScope.launch {
-            _isBusy.value = true
-            profileEnsureJob?.join()
-            val profile = (userProfileState.value as? UiState.Success)?.data
-                ?: ensureProfileWithRetry(maxAttempts = 2)
-            if (profile == null) {
+            try {
+                ConnectionLog.d("PROFILE_SYNC_STARTED")
+                var profile = (userProfileState.value as? UiState.Success)?.data
+                if (profile == null) {
+                    withTimeoutOrNull(profileEnsureJoinTimeoutMs) {
+                        profileEnsureJob?.join()
+                    }
+                    profile = (userProfileState.value as? UiState.Success)?.data
+                        ?: withTimeoutOrNull(profileEnsureRetryTimeoutMs) {
+                            ensureProfileWithRetry(maxAttempts = 1)
+                        }
+                }
+                val usedFallback = profile == null
+                val resolvedProfile = profile ?: fallbackMinimalProfile()
+                ConnectionLog.d("PROFILE_SYNC_COMPLETED usedFallback=$usedFallback")
+
+                val res = repository.connectByCode(
+                    rawCode = code,
+                    nicknameInput = nickname,
+                    myProfile = resolvedProfile,
+                    currentActiveSharingCount = activeSharingCount,
+                    isAdmin = _adminUnlocked.value
+                )
+                res.onSuccess { connId ->
+                    _selectedConnectionId.value = connId
+                    AppForegroundTracker.selectedConnectionId = connId
+                    if (startBackgroundService) {
+                        PartnerSyncService.restoreLiveNotification(appContext)
+                    }
+                    launch {
+                        val settled = withTimeoutOrNull(5_000L) {
+                            activeConnection.firstOrNull { it?.id == connId && it.isActive() }
+                        }
+                        if (settled != null) {
+                            requestPartnerTelemetry("presence", force = true)
+                            requestPartnerTelemetry("usage", force = false)
+                        }
+                    }
+                    ConnectionLog.d("CONNECTION_COMPLETED")
+                    _events.tryEmit("Connected with partner successfully!")
+                    onSuccess()
+                }.onFailure { err ->
+                    _events.tryEmit(err.localizedMessage ?: "Connection failed.")
+                }
+            } catch (e: CancellationException) {
+                if (e is TimeoutCancellationException) {
+                    ConnectionLog.e("CONNECTION_FAILED stage=CONNECT_FLOW firebaseCode=TIMEOUT", e)
+                    _events.tryEmit("Connection timeout. Please check your internet connection and try again.")
+                } else {
+                    throw e
+                }
+            } catch (e: Exception) {
+                ConnectionLog.e(
+                    "CONNECTION_FAILED stage=VIEWMODEL_CONNECT firebaseCode=UNEXPECTED_${e::class.java.simpleName}",
+                    e
+                )
+                _events.tryEmit(e.localizedMessage ?: "Unexpected error during connection.")
+            } finally {
                 _isBusy.value = false
-                _events.tryEmit(_profileSyncError.value ?: "Account profile is still syncing. Please retry.")
-                return@launch
-            }
-            val res = repository.connectByCode(
-                rawCode = code,
-                nicknameInput = nickname,
-                myProfile = profile,
-                currentActiveSharingCount = activeSharingCount,
-                isAdmin = _adminUnlocked.value
-            )
-            _isBusy.value = false
-            res.onSuccess { connId ->
-                _selectedConnectionId.value = connId
-                AppForegroundTracker.selectedConnectionId = connId
-                PartnerSyncService.restoreLiveNotification(appContext)
-                requestPartnerTelemetry("presence", force = true)
-                _events.tryEmit("Connected with partner successfully!")
-                onSuccess()
-            }.onFailure { err ->
-                _events.tryEmit(err.localizedMessage ?: "Connection failed.")
+                connectionInFlight.set(false)
             }
         }
     }
@@ -672,93 +881,124 @@ class CopuleConnectViewModel(
     fun disconnectPartner(connection: PartnerConnection) {
         viewModelScope.launch {
             _isBusy.value = true
-            repository.setConnectionStatus(connection, active = false)
-                .onSuccess {
-                    LivePartnerStateHub.clearPartner(connection.partnerUidFor(currentUser.uid))
-                    PartnerSyncService.refreshStatus(appContext)
-                    _events.tryEmit("Partner disconnected.")
-                }
-                .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to disconnect.") }
-            _isBusy.value = false
+            try {
+                repository.setConnectionStatus(connection, active = false)
+                    .onSuccess {
+                        LivePartnerStateHub.clearPartner(connection.partnerUidFor(authSession.uid))
+                        if (startBackgroundService) {
+                            PartnerSyncService.refreshStatus(appContext)
+                        }
+                        _events.tryEmit("Partner disconnected.")
+                    }
+                    .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to disconnect.") }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun reconnectPartner(connection: PartnerConnection) {
         viewModelScope.launch {
             _isBusy.value = true
-            repository.setConnectionStatus(connection, active = true)
-                .onSuccess {
-                    _selectedConnectionId.value = connection.id
-                    AppForegroundTracker.selectedConnectionId = connection.id
-                    PartnerSyncService.restoreLiveNotification(appContext)
-                    requestPartnerTelemetry("presence", force = true)
-                    _events.tryEmit("Connection reactivated.")
-                }
-                .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to reconnect.") }
-            _isBusy.value = false
+            try {
+                repository.setConnectionStatus(connection, active = true)
+                    .onSuccess {
+                        _selectedConnectionId.value = connection.id
+                        AppForegroundTracker.selectedConnectionId = connection.id
+                        if (startBackgroundService) {
+                            PartnerSyncService.restoreLiveNotification(appContext)
+                        }
+                        launch {
+                            val settled = withTimeoutOrNull(5_000L) {
+                                activeConnection.firstOrNull { it?.id == connection.id && it.isActive() }
+                            }
+                            if (settled != null) {
+                                requestPartnerTelemetry("presence", force = true)
+                                requestPartnerTelemetry("usage", force = false)
+                            }
+                        }
+                        _events.tryEmit("Connection reactivated.")
+                    }
+                    .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to reconnect.") }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun updatePartnerNickname(connection: PartnerConnection, nickname: String) {
         viewModelScope.launch {
             _isBusy.value = true
-            repository.updatePartnerNickname(connection, nickname)
-                .onSuccess {
-                    PartnerSyncService.refreshStatus(appContext)
-                    _events.tryEmit("Partner nickname updated.")
-                }
-                .onFailure {
-                    _events.tryEmit(it.localizedMessage ?: "Failed to update nickname.")
-                }
-            _isBusy.value = false
+            try {
+                repository.updatePartnerNickname(connection, nickname)
+                    .onSuccess {
+                        if (startBackgroundService) {
+                            PartnerSyncService.refreshStatus(appContext)
+                        }
+                        _events.tryEmit("Partner nickname updated.")
+                    }
+                    .onFailure {
+                        _events.tryEmit(it.localizedMessage ?: "Failed to update nickname.")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun requestDisconnect(connection: PartnerConnection) {
         val myName = (userProfileState.value as? UiState.Success)?.data?.displayName
-            ?.ifBlank { currentUser.displayName ?: "Partner" }
-            ?: (currentUser.displayName?.ifBlank { "Partner" } ?: "Partner")
+            ?.ifBlank { authSession.displayName ?: "Partner" }
+            ?: (authSession.displayName?.ifBlank { "Partner" } ?: "Partner")
         viewModelScope.launch {
             _isBusy.value = true
-            repository.requestDisconnect(connection, myName)
-                .onSuccess {
-                    _events.tryEmit("Disconnect request sent. Waiting for partner approval.")
-                }
-                .onFailure {
-                    _events.tryEmit(it.localizedMessage ?: "Failed to send disconnect request.")
-                }
-            _isBusy.value = false
+            try {
+                repository.requestDisconnect(connection, myName)
+                    .onSuccess {
+                        _events.tryEmit("Disconnect request sent. Waiting for partner approval.")
+                    }
+                    .onFailure {
+                        _events.tryEmit(it.localizedMessage ?: "Failed to send disconnect request.")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun respondDisconnectRequest(connection: PartnerConnection, approve: Boolean) {
         val myName = (userProfileState.value as? UiState.Success)?.data?.displayName
-            ?.ifBlank { currentUser.displayName ?: "Partner" }
-            ?: (currentUser.displayName?.ifBlank { "Partner" } ?: "Partner")
+            ?.ifBlank { authSession.displayName ?: "Partner" }
+            ?: (authSession.displayName?.ifBlank { "Partner" } ?: "Partner")
         viewModelScope.launch {
             _isBusy.value = true
-            repository.respondDisconnectRequest(connection, myName, approve)
-                .onSuccess {
-                    if (approve) {
-                        LivePartnerStateHub.clearPartner(connection.partnerUidFor(currentUser.uid))
+            try {
+                repository.respondDisconnectRequest(connection, myName, approve)
+                    .onSuccess {
+                        if (approve) {
+                            LivePartnerStateHub.clearPartner(connection.partnerUidFor(authSession.uid))
+                        }
+                        if (startBackgroundService) {
+                            PartnerSyncService.refreshStatus(appContext)
+                        }
+                        _events.tryEmit(
+                            if (approve) "Disconnect request approved. Partner disconnected."
+                            else "Disconnect request rejected."
+                        )
                     }
-                    PartnerSyncService.refreshStatus(appContext)
-                    _events.tryEmit(
-                        if (approve) "Disconnect request approved. Partner disconnected."
-                        else "Disconnect request rejected."
-                    )
-                }
-                .onFailure {
-                    _events.tryEmit(it.localizedMessage ?: "Failed to respond to disconnect request.")
-                }
-            _isBusy.value = false
+                    .onFailure {
+                        _events.tryEmit(it.localizedMessage ?: "Failed to respond to disconnect request.")
+                    }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun sendMessage(text: String) {
         val conn = activeConnection.value ?: return
         val profile = (userProfileState.value as? UiState.Success)?.data ?: return
-        val myName = profile.displayName.ifBlank { currentUser.displayName ?: "Partner" }
+        val myName = profile.displayName.ifBlank { authSession.displayName ?: "Partner" }
         viewModelScope.launch {
             repository.sendMessage(conn, myName, text)
                 .onSuccess { sentMsg ->
@@ -771,15 +1011,18 @@ class CopuleConnectViewModel(
     fun sendNudge(text: String) {
         val conn = activeConnection.value ?: return
         val profile = (userProfileState.value as? UiState.Success)?.data ?: return
-        val myName = profile.displayName.ifBlank { currentUser.displayName ?: "Partner" }
-        val targetUid = conn.partnerUidFor(currentUser.uid)
+        val myName = profile.displayName.ifBlank { authSession.displayName ?: "Partner" }
+        val targetUid = conn.partnerUidFor(authSession.uid)
         val cleanText = text.trim().ifBlank { "Sending you a warm CopuleConnect nudge!" }
         viewModelScope.launch {
             _isBusy.value = true
-            repository.sendEvent(conn, myName, targetUid, "NUDGE", cleanText)
-                .onSuccess { _events.tryEmit("Nudge popup sent to ${conn.partnerDisplayNameFor(currentUser.uid)}!") }
-                .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to send nudge.") }
-            _isBusy.value = false
+            try {
+                repository.sendEvent(conn, myName, targetUid, "NUDGE", cleanText)
+                    .onSuccess { _events.tryEmit("Nudge popup sent to ${conn.partnerDisplayNameFor(authSession.uid)}!") }
+                    .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to send nudge.") }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
@@ -787,9 +1030,9 @@ class CopuleConnectViewModel(
         if (_ringCooldownSeconds.value > 0 || _isOutgoingRinging.value) return
         val conn = activeConnection.value ?: return
         val profile = (userProfileState.value as? UiState.Success)?.data ?: return
-        val myName = profile.displayName.ifBlank { currentUser.displayName ?: "Partner" }
-        val targetUid = conn.partnerUidFor(currentUser.uid)
-        val partnerDisplay = conn.partnerDisplayNameFor(currentUser.uid)
+        val myName = profile.displayName.ifBlank { authSession.displayName ?: "Partner" }
+        val targetUid = conn.partnerUidFor(authSession.uid)
+        val partnerDisplay = conn.partnerDisplayNameFor(authSession.uid)
         viewModelScope.launch {
             _isOutgoingRinging.value = true
             _ringStatusMessage.value = if (respectPartnerMode) {
@@ -828,8 +1071,8 @@ class CopuleConnectViewModel(
         outgoingRingTimeoutJob?.cancel()
         val conn = activeConnection.value ?: return
         val profile = (userProfileState.value as? UiState.Success)?.data
-        val myName = profile?.displayName?.ifBlank { currentUser.displayName ?: "Partner" } ?: "Partner"
-        val targetUid = conn.partnerUidFor(currentUser.uid)
+        val myName = profile?.displayName?.ifBlank { authSession.displayName ?: "Partner" } ?: "Partner"
+        val targetUid = conn.partnerUidFor(authSession.uid)
         _isOutgoingRinging.value = false
         _ringStatusMessage.value = statusMessage
         viewModelScope.launch {
@@ -858,7 +1101,7 @@ class CopuleConnectViewModel(
         _incomingRingEvent.value = null
         if (evt != null) {
             val profile = (userProfileState.value as? UiState.Success)?.data
-            val myName = profile?.displayName?.ifBlank { currentUser.displayName ?: "Partner" } ?: "Partner"
+            val myName = profile?.displayName?.ifBlank { authSession.displayName ?: "Partner" } ?: "Partner"
             val reason = if (autoStopped) {
                 "Ring stopped automatically (2 min limit)"
             } else {
@@ -902,24 +1145,31 @@ class CopuleConnectViewModel(
         }
         val conn = activeConnection.value ?: return
         val profile = (userProfileState.value as? UiState.Success)?.data ?: return
-        val myName = profile.displayName.ifBlank { currentUser.displayName ?: "Partner" }
-        val targetUid = conn.partnerUidFor(currentUser.uid)
+        val myName = profile.displayName.ifBlank { authSession.displayName ?: "Partner" }
+        val targetUid = conn.partnerUidFor(authSession.uid)
         viewModelScope.launch {
             _isBusy.value = true
-            repository.sendEvent(conn, myName, targetUid, "OPEN_LINK", "Opening $normalized", url = normalized)
-                .onSuccess {
-                    _events.tryEmit("Link sent to open on ${conn.partnerDisplayNameFor(currentUser.uid)}'s device!")
-                }
-                .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to send link.") }
-            _isBusy.value = false
+            try {
+                repository.sendEvent(conn, myName, targetUid, "OPEN_LINK", "Opening $normalized", url = normalized)
+                    .onSuccess {
+                        _events.tryEmit("Link sent to open on ${conn.partnerDisplayNameFor(authSession.uid)}'s device!")
+                    }
+                    .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to send link.") }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     private suspend fun ensureProfileReadyForClaim(): UserProfile? {
-        profileEnsureJob?.join()
+        withTimeoutOrNull(profileEnsureJoinTimeoutMs) {
+            profileEnsureJob?.join()
+        }
         val existing = (userProfileState.value as? UiState.Success)?.data
         if (existing != null) return existing
-        return ensureProfileWithRetry(2)
+        return withTimeoutOrNull(profileEnsureRetryTimeoutMs) {
+            ensureProfileWithRetry(1)
+        }
     }
 
     fun claimStarterPack() {
@@ -1058,11 +1308,16 @@ class CopuleConnectViewModel(
     fun recordUsageDelta(appDeltaSec: Int, fileDeltaSec: Int, msgDeltaSec: Int, forceSync: Boolean = false) {
         if (appDeltaSec <= 0 && fileDeltaSec <= 0 && msgDeltaSec <= 0) return
         viewModelScope.launch {
-            rewardsStore.incrementCounters(
-                appDeltaSec = appDeltaSec.coerceAtLeast(0),
-                fileDeltaSec = fileDeltaSec.coerceAtLeast(0),
-                msgDeltaSec = msgDeltaSec.coerceAtLeast(0)
-            )
+            try {
+                rewardsStore.incrementCounters(
+                    appDeltaSec = appDeltaSec.coerceAtLeast(0),
+                    fileDeltaSec = fileDeltaSec.coerceAtLeast(0),
+                    msgDeltaSec = msgDeltaSec.coerceAtLeast(0)
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -1077,21 +1332,26 @@ class CopuleConnectViewModel(
     fun setupOrLoginAdmin(username: String, password: String, onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
             _isBusy.value = true
-            val result = withContext(Dispatchers.IO) {
-                KeyAuthClient.login(appContext, username, password)
+            try {
+                val result = withContext(ioDispatcher) {
+                    KeyAuthClient.login(appContext, username, password)
+                }
+                result.onSuccess { authRes ->
+                    _adminUnlocked.value = true
+                    AppForegroundTracker.isAdminUnlocked = true
+                    _adminKeyAuthUsername.value = authRes.username
+                    if (startBackgroundService) {
+                        PartnerSyncService.restoreLiveNotification(appContext)
+                    }
+                    rewardsStore.incrementCounters(adminDelta = 1)
+                    _events.tryEmit("KeyAuth Admin verified (${authRes.username}). All features & unlimited connections unlocked.")
+                    onSuccess()
+                }.onFailure { err ->
+                    _events.tryEmit(err.localizedMessage ?: "Admin login failed.")
+                }
+            } finally {
+                _isBusy.value = false
             }
-            result.onSuccess { authRes ->
-                _adminUnlocked.value = true
-                AppForegroundTracker.isAdminUnlocked = true
-                _adminKeyAuthUsername.value = authRes.username
-                PartnerSyncService.restoreLiveNotification(appContext)
-                rewardsStore.incrementCounters(adminDelta = 1)
-                _events.tryEmit("KeyAuth Admin verified (${authRes.username}). All features & unlimited connections unlocked.")
-                onSuccess()
-            }.onFailure { err ->
-                _events.tryEmit(err.localizedMessage ?: "Admin login failed.")
-            }
-            _isBusy.value = false
         }
     }
 
@@ -1099,7 +1359,9 @@ class CopuleConnectViewModel(
         _adminUnlocked.value = false
         AppForegroundTracker.isAdminUnlocked = false
         _adminKeyAuthUsername.value = null
-        PartnerSyncService.refreshStatus(appContext)
+        if (startBackgroundService) {
+            PartnerSyncService.refreshStatus(appContext)
+        }
     }
 
     fun notifyMessage(msg: String) {

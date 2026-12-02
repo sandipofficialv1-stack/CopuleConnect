@@ -359,7 +359,12 @@ fun HomeDashboardScreen(
                                 type = "text/plain"
                                 putExtra(Intent.EXTRA_TEXT, "Connect with me on CopuleConnect using my code: $code")
                             }
-                            context.startActivity(Intent.createChooser(sendIntent, "Share Connection Code"))
+                            try {
+                                context.startActivity(Intent.createChooser(sendIntent, "Share Connection Code"))
+                            } catch (_: Exception) {
+                                clipboard.setText(AnnotatedString(code))
+                                onFeedback("No share app found. Connection code copied to clipboard.")
+                            }
                         },
                         modifier = Modifier.weight(1f),
                         testTag = "share_code_btn"

@@ -129,31 +129,45 @@ class DeviceTelemetryCollector(private val context: Context) {
     fun collectAndroidVersion(): String = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
 
     fun collectBatteryPercent(): Int {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
-        if (level >= 0 && scale > 0) {
-            return ((level * 100f) / scale).toInt().coerceIn(0, 100)
+        return try {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+            if (level >= 0 && scale > 0) {
+                ((level * 100f) / scale).toInt().coerceIn(0, 100)
+            } else {
+                val cap = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+                cap.coerceIn(0, 100)
+            }
+        } catch (_: Throwable) {
+            100
         }
-        val cap = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
-        return cap.coerceIn(0, 100)
     }
 
     fun collectBatteryCharging(): Boolean {
-        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
-        if (plugged > 0 ||
-            status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL
-        ) {
-            return true
+        return try {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            if (plugged > 0 ||
+                status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            ) {
+                true
+            } else {
+                batteryManager?.isCharging == true
+            }
+        } catch (_: Throwable) {
+            false
         }
-        return batteryManager?.isCharging == true
     }
 
     fun isScreenInteractive(): Boolean {
-        val on = powerManager?.isInteractive ?: true
+        val on = try {
+            powerManager?.isInteractive ?: true
+        } catch (_: Throwable) {
+            true
+        }
         if (on) {
             cachedLastScreenOnMillis = System.currentTimeMillis()
         }
@@ -173,28 +187,37 @@ class DeviceTelemetryCollector(private val context: Context) {
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_LOWPAN))
         }
-        val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-        if (hasWorkingTransport(activeCaps)) return "Connected"
+        val activeConnected = try {
+            val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            hasWorkingTransport(activeCaps)
+        } catch (_: Throwable) {
+            false
+        }
+        if (activeConnected) return "Connected"
         val fallbackConnected = try {
             cm.allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net)) }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
         return if (fallbackConnected) "Connected" else "Disconnected"
     }
 
     fun hasUsageAccess(): Boolean {
-        val appOps = appOpsManager ?: return false
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
-        } else {
-            @Suppress("DEPRECATION")
-            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+        return try {
+            val appOps = appOpsManager ?: return false
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName)
+            }
+            val granted = mode == AppOpsManager.MODE_ALLOWED
+            cachedUsageAccessGranted = granted
+            cachedUsageAccessCheckedAtMs = System.currentTimeMillis()
+            granted
+        } catch (_: Throwable) {
+            false
         }
-        val granted = mode == AppOpsManager.MODE_ALLOWED
-        cachedUsageAccessGranted = granted
-        cachedUsageAccessCheckedAtMs = System.currentTimeMillis()
-        return granted
     }
 
     private fun hasUsageAccessFast(now: Long): Boolean {
@@ -206,48 +229,79 @@ class DeviceTelemetryCollector(private val context: Context) {
     }
 
     fun hasNotificationsPermission(): Boolean {
-        val enabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            enabled && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-        } else {
-            enabled
+        return try {
+            val enabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                enabled && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            } else {
+                enabled
+            }
+        } catch (_: Throwable) {
+            false
         }
     }
 
-    fun hasContactsPermission(): Boolean =
+    fun hasContactsPermission(): Boolean = try {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+    } catch (_: Throwable) {
+        false
+    }
 
-    fun hasCallLogPermission(): Boolean =
+    fun hasCallLogPermission(): Boolean = try {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
+    } catch (_: Throwable) {
+        false
+    }
 
     fun hasAllFilesAccess(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
+            try {
+                Environment.isExternalStorageManager()
+            } catch (_: Throwable) {
+                false
+            }
         } else {
-            context.contentResolver.persistedUriPermissions.isNotEmpty()
+            try {
+                context.contentResolver.persistedUriPermissions.isNotEmpty()
+            } catch (_: Throwable) {
+                false
+            }
         }
     }
 
-    fun hasFilesAuthorization(additionalPickedCount: Int = 0): Boolean =
+    fun hasFilesAuthorization(additionalPickedCount: Int = 0): Boolean = try {
         hasAllFilesAccess() ||
             context.contentResolver.persistedUriPermissions.isNotEmpty() ||
             additionalPickedCount > 0
-
-    fun isIgnoringBatteryOptimizations(): Boolean {
-        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
-        return pm.isIgnoringBatteryOptimizations(context.packageName)
+    } catch (_: Throwable) {
+        additionalPickedCount > 0
     }
 
-    fun hasDndAccess(): Boolean {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
-        return nm.isNotificationPolicyAccessGranted
+    fun isIgnoringBatteryOptimizations(): Boolean = try {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+    } catch (_: Throwable) {
+        false
     }
 
-    fun hasOverlayPermission(): Boolean = Settings.canDrawOverlays(context)
+    fun hasDndAccess(): Boolean = try {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        nm?.isNotificationPolicyAccessGranted == true
+    } catch (_: Throwable) {
+        false
+    }
 
-    fun canOpenExternalLinks(): Boolean {
+    fun hasOverlayPermission(): Boolean = try {
+        Settings.canDrawOverlays(context)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun canOpenExternalLinks(): Boolean = try {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))
-        return intent.resolveActivity(context.packageManager) != null
+        intent.resolveActivity(context.packageManager) != null
+    } catch (_: Throwable) {
+        false
     }
 
     fun collectPermissionsMap(additionalPickedFiles: Int = 0): Map<String, Boolean> {
@@ -272,22 +326,26 @@ class DeviceTelemetryCollector(private val context: Context) {
         if (existing != null && (now - cachedHomePackagesUpdatedMs) < 300_000L) {
             return existing
         }
-        val pm = context.packageManager
-        val homeIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_HOME) }
-        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(homeIntent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentActivities(homeIntent, 0)
+        val pkgs = mutableSetOf<String>()
+        try {
+            val pm = context.packageManager
+            val homeIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_HOME) }
+            val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(homeIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(homeIntent, 0)
+            }
+            resolved.mapNotNullTo(pkgs) { it.activityInfo?.packageName }
+            val def = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveActivity(homeIntent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+            def?.activityInfo?.packageName?.let { pkgs.add(it) }
+        } catch (_: Throwable) {
         }
-        val pkgs = resolved.mapNotNull { it.activityInfo?.packageName }.toMutableSet()
-        val def = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.resolveActivity(homeIntent, PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-        }
-        def?.activityInfo?.packageName?.let { pkgs.add(it) }
         pkgs.add("com.android.launcher")
         pkgs.add("com.android.launcher3")
         pkgs.add("com.google.android.apps.nexuslauncher")
@@ -454,7 +512,7 @@ class DeviceTelemetryCollector(private val context: Context) {
         val encoded = try {
             val drawable = context.packageManager.getApplicationIcon(packageName)
             val size = 36
-            val bitmap = if (drawable is BitmapDrawable && drawable.bitmap != null) {
+            val bitmap = if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
                 Bitmap.createScaledBitmap(drawable.bitmap, size, size, true)
             } else {
                 Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { bmp ->
@@ -473,7 +531,7 @@ class DeviceTelemetryCollector(private val context: Context) {
             bitmap.compress(format, 65, baos)
             val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
             if (b64.length <= 3200) b64 else ""
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             ""
         }
         if (appIconCache.size < 200) {
@@ -499,7 +557,11 @@ class DeviceTelemetryCollector(private val context: Context) {
         }
         val start = cal.timeInMillis
         val end = System.currentTimeMillis()
-        val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end).orEmpty()
+        val stats = try {
+            usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, start, end).orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
+        }
         val pm = context.packageManager
 
         val eventLastUsed = mutableMapOf<String, Long>()
@@ -600,41 +662,55 @@ class DeviceTelemetryCollector(private val context: Context) {
     }
 
     fun collectInstalledApps(): List<InstalledAppEntry> {
-        val pm = context.packageManager
-        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
-            addCategory(Intent.CATEGORY_LAUNCHER)
-        }
-        val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentActivities(mainIntent, 0)
-        }
-        return resolveInfos
-            .distinctBy { it.activityInfo.packageName }
-            .map { info ->
-                val pkg = info.activityInfo.packageName
-                val appName = info.loadLabel(pm).toString().ifBlank { pkg }
-                val pkgInfo = try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
-                    } else {
-                        @Suppress("DEPRECATION")
-                        pm.getPackageInfo(pkg, 0)
-                    }
-                } catch (_: Exception) {
-                    null
-                }
-                val isSys = ((info.activityInfo.applicationInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0)
-                InstalledAppEntry(
-                    name = appName.take(60),
-                    packageName = pkg,
-                    versionName = pkgInfo?.versionName ?: "1.0",
-                    systemApp = isSys
-                )
+        return try {
+            val pm = context.packageManager
+            val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
             }
-            .sortedBy { it.name.lowercase(Locale.US) }
-            .take(150)
+            val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(mainIntent, 0)
+            }
+            resolveInfos
+                .mapNotNull { info ->
+                    val activityInfo = info.activityInfo ?: return@mapNotNull null
+                    val pkg = activityInfo.packageName?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    pkg to Pair(info, activityInfo)
+                }
+                .distinctBy { it.first }
+                .map { (pkg, pair) ->
+                    val (info, activityInfo) = pair
+                    val appName = try {
+                        info.loadLabel(pm).toString().ifBlank { pkg }
+                    } catch (_: Throwable) {
+                        pkg
+                    }
+                    val pkgInfo = try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            pm.getPackageInfo(pkg, 0)
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val flags = activityInfo.applicationInfo?.flags ?: 0
+                    val isSys = (flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    InstalledAppEntry(
+                        name = appName.take(60),
+                        packageName = pkg,
+                        versionName = pkgInfo?.versionName ?: "1.0",
+                        systemApp = isSys
+                    )
+                }
+                .sortedBy { it.name.lowercase(Locale.US) }
+                .take(150)
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     /**
@@ -708,11 +784,19 @@ class DeviceTelemetryCollector(private val context: Context) {
             val bytes: ByteArray = if (pathOrUri.startsWith("content://")) {
                 val uri = Uri.parse(pathOrUri)
                 context.contentResolver.openInputStream(uri)?.use { input ->
-                    val data = input.readBytes()
-                    if (data.size > maxBytes) {
-                        return Result.failure(IllegalArgumentException("File exceeds 5.2 MB remote preview limit."))
+                    val baos = ByteArrayOutputStream()
+                    val buffer = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        total += read
+                        if (total > maxBytes) {
+                            return Result.failure(IllegalArgumentException("File exceeds 5.2 MB remote preview limit."))
+                        }
+                        baos.write(buffer, 0, read)
                     }
-                    data
+                    baos.toByteArray()
                 } ?: return Result.failure(IllegalStateException("Unable to open shared content URI."))
             } else {
                 val file = File(pathOrUri)
@@ -740,15 +824,16 @@ class DeviceTelemetryCollector(private val context: Context) {
                 offset = end
             }
             Result.success(chunks)
-        } catch (e: Exception) {
-            Result.failure(e)
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
     fun writePartnerCacheFile(fileId: String, fileName: String, chunksBase64: List<String>): File {
         val dir = File(context.cacheDir, "partner_files").apply { mkdirs() }
+        val safeId = fileId.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "id" }
         val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file" }
-        val target = File(dir, "${fileId}_$safeName")
+        val target = File(dir, "${safeId}_$safeName")
         target.outputStream().use { out ->
             for (b64 in chunksBase64) {
                 val decoded = Base64.decode(b64, Base64.DEFAULT)
@@ -761,8 +846,9 @@ class DeviceTelemetryCollector(private val context: Context) {
     fun findCachedPartnerFile(fileId: String, fileName: String): File? {
         val dir = File(context.cacheDir, "partner_files")
         if (!dir.exists()) return null
+        val safeId = fileId.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "id" }
         val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "file" }
-        val f = File(dir, "${fileId}_$safeName")
+        val f = File(dir, "${safeId}_$safeName")
         return f.takeIf { it.exists() && it.length() > 0L }
     }
 
@@ -1285,31 +1371,42 @@ class DeviceTelemetryCollector(private val context: Context) {
     }
 
     fun inspectPickedUri(uri: Uri): SharedFileEntry? {
-        var name = uri.lastPathSegment?.substringAfterLast('/') ?: "Shared File"
-        var size = 0L
-        val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-        context.contentResolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-            null,
-            null,
-            null
-        )?.use { c ->
-            if (c.moveToFirst()) {
-                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
-                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+        return try {
+            var name = uri.lastPathSegment?.substringAfterLast('/') ?: "Shared File"
+            var size = 0L
+            val mime = try {
+                context.contentResolver.getType(uri)
+            } catch (_: Throwable) {
+                null
+            } ?: "application/octet-stream"
+            try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
+                        if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+                    }
+                }
+            } catch (_: Throwable) {
             }
+            SharedFileEntry(
+                id = uri.toString().hashCode().toUInt().toString(16),
+                name = name.take(100),
+                pathOrUri = uri.toString(),
+                relativeFolder = "Shared Media",
+                mimeType = mime,
+                sizeBytes = size,
+                modifiedMillis = System.currentTimeMillis()
+            )
+        } catch (_: Throwable) {
+            null
         }
-        return SharedFileEntry(
-            id = uri.toString().hashCode().toUInt().toString(16),
-            name = name.take(100),
-            pathOrUri = uri.toString(),
-            relativeFolder = "Shared Media",
-            mimeType = mime,
-            sizeBytes = size,
-            modifiedMillis = System.currentTimeMillis()
-        )
     }
 }

@@ -10,6 +10,8 @@ import com.example.data.PartnerConnection
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -26,7 +28,10 @@ class RingActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == PartnerNotificationHelper.ACTION_RESTORE_LIVE_NOTIFICATION) {
-            PartnerSyncService.restoreLiveNotification(context.applicationContext)
+            try {
+                PartnerSyncService.restoreLiveNotification(context.applicationContext)
+            } catch (_: Throwable) {
+            }
             return
         }
         if (intent.action != ACTION_STOP_RING) return
@@ -43,10 +48,19 @@ class RingActionReceiver : BroadcastReceiver() {
         val connectionId = intent.getStringExtra(EXTRA_CONNECTION_ID)?.takeIf { it.isNotBlank() } ?: return
         val eventId = intent.getStringExtra(EXTRA_EVENT_ID)?.takeIf { it.isNotBlank() } ?: return
         val senderUid = intent.getStringExtra(EXTRA_SENDER_UID)?.takeIf { it.isNotBlank() } ?: return
-        val currentUser = Firebase.auth.currentUser ?: return
+        val currentUser = try {
+            Firebase.auth.currentUser
+        } catch (_: Throwable) {
+            null
+        } ?: return
         val pendingResult = goAsync()
+        val handler = CoroutineExceptionHandler { _, t ->
+            if (t !is CancellationException) {
+                try { pendingResult.finish() } catch (_: Exception) {}
+            }
+        }
 
-        CoroutineScope(Dispatchers.IO).launch {
+        CoroutineScope(Dispatchers.IO + handler).launch {
             try {
                 val dbId = appCtx.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(dbId)

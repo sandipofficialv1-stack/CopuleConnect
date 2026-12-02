@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.content.Context
+import android.util.Log
 import com.example.R
 import com.example.device.AppForegroundTracker
 import com.example.device.HeartbeatSnapshot
@@ -14,21 +15,327 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.security.SecureRandom
 import java.util.Locale
 
-class CopuleConnectRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+object ConnectionLog {
+    const val TAG = "CoupleConnectConnection"
+
+    fun d(message: String) {
+        try {
+            Log.d(TAG, message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun w(message: String, error: Throwable? = null) {
+        try {
+            if (error != null) Log.w(TAG, message, error) else Log.w(TAG, message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun e(message: String, error: Throwable? = null) {
+        try {
+            if (error != null) Log.e(TAG, message, error) else Log.e(TAG, message)
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+data class FirestoreTimeouts(
+    val readTimeoutMs: Long = 10_000L,
+    val writeTimeoutMs: Long = 12_000L,
+    val profileSyncTimeoutMs: Long = 10_000L
+)
+
+internal class ConnectionOperationTimeoutException(
+    val stage: String,
+    message: String,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
+
+internal data class RemoteSnapshotData(
+    val id: String,
+    val exists: Boolean,
+    val data: Map<String, Any?> = emptyMap()
 ) {
+    fun getString(key: String): String? = data[key] as? String
+    fun getLong(key: String): Long? = (data[key] as? Number)?.toLong()
+    fun getTimestamp(key: String): Timestamp? = data[key] as? Timestamp
+    fun contains(key: String): Boolean = data.containsKey(key)
+}
+
+internal interface ConnectionFirestoreGateway {
+    suspend fun getUserDoc(uid: String): RemoteSnapshotData
+    suspend fun commitEnsureProfileBatch(
+        uid: String,
+        userPayload: Map<String, Any?>?,
+        code: String,
+        codePayload: Map<String, Any?>?
+    )
+    suspend fun queryOwnedActiveConnections(uid: String): List<RemoteSnapshotData>
+    suspend fun deleteLegacyTelemetryDoc(uid: String, category: String)
+    suspend fun getConnectionCodeDoc(code: String, fromServer: Boolean): RemoteSnapshotData
+    suspend fun getConnectionDoc(connId: String, fromServer: Boolean): RemoteSnapshotData
+    suspend fun commitConnectBatch(
+        connId: String,
+        connPayload: Map<String, Any?>,
+        code: String,
+        codeUpdates: Map<String, Any?>
+    )
+    suspend fun commitSetConnectionStatusBatch(
+        connId: String,
+        connUpdates: Map<String, Any?>,
+        code: String?,
+        codeUpdates: Map<String, Any?>?
+    )
+    suspend fun updateConnectionCodeOwnerStatus(
+        code: String,
+        uid: String,
+        activeOwnerCount: Int,
+        activeInitiatorUid: String?
+    ): Boolean
+    suspend fun hasConnectionOnServer(uid: String, requireActive: Boolean): Boolean
+    fun observeUserProfile(uid: String): Flow<UserProfile?>
+    fun observeConnections(uid: String): Flow<List<PartnerConnection>>
+}
+
+private fun DocumentSnapshot.toRemoteSnapshotData(): RemoteSnapshotData = RemoteSnapshotData(
+    id = id,
+    exists = exists(),
+    data = data.orEmpty()
+)
+
+private class FirebaseConnectionFirestoreGateway(
+    private val db: FirebaseFirestore,
+    private val auth: FirebaseAuth,
+    private val errorHandler: (Throwable, OperationType, String) -> Unit
+) : ConnectionFirestoreGateway {
+
+    override suspend fun getUserDoc(uid: String): RemoteSnapshotData {
+        return db.collection("users").document(uid).get().await().toRemoteSnapshotData()
+    }
+
+    override suspend fun commitEnsureProfileBatch(
+        uid: String,
+        userPayload: Map<String, Any?>?,
+        code: String,
+        codePayload: Map<String, Any?>?
+    ) {
+        if (userPayload == null && codePayload == null) return
+        val batch = db.batch()
+        if (userPayload != null) {
+            batch.set(db.collection("users").document(uid), userPayload)
+        }
+        if (codePayload != null) {
+            batch.set(db.collection("connectionCodes").document(code), codePayload)
+        }
+        batch.commit().await()
+    }
+
+    override suspend fun queryOwnedActiveConnections(uid: String): List<RemoteSnapshotData> {
+        return db.collection("connections")
+            .whereArrayContains("memberUids", uid)
+            .get()
+            .await()
+            .documents
+            .filter { it.getString("ownerUid") == uid && it.getString("status") == "ACTIVE" }
+            .map { it.toRemoteSnapshotData() }
+    }
+
+    override suspend fun deleteLegacyTelemetryDoc(uid: String, category: String) {
+        db.collection("users").document(uid)
+            .collection("telemetry").document(category)
+            .delete().await()
+    }
+
+    override suspend fun getConnectionCodeDoc(code: String, fromServer: Boolean): RemoteSnapshotData {
+        val ref = db.collection("connectionCodes").document(code)
+        val snap = if (fromServer) {
+            try {
+                ref.get(Source.SERVER).await()
+            } catch (e: FirebaseFirestoreException) {
+                if (e.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                    e.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+                ) {
+                    throw e
+                }
+                ref.get().await()
+            }
+        } else {
+            ref.get().await()
+        }
+        return snap.toRemoteSnapshotData()
+    }
+
+    override suspend fun getConnectionDoc(connId: String, fromServer: Boolean): RemoteSnapshotData {
+        val ref = db.collection("connections").document(connId)
+        val snap = if (fromServer) {
+            try {
+                ref.get(Source.SERVER).await()
+            } catch (e: FirebaseFirestoreException) {
+                if (e.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
+                    e.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+                ) {
+                    throw e
+                }
+                ref.get().await()
+            }
+        } else {
+            ref.get().await()
+        }
+        return snap.toRemoteSnapshotData()
+    }
+
+    override suspend fun commitConnectBatch(
+        connId: String,
+        connPayload: Map<String, Any?>,
+        code: String,
+        codeUpdates: Map<String, Any?>
+    ) {
+        val batch = db.batch()
+        batch.set(db.collection("connections").document(connId), connPayload)
+        batch.update(db.collection("connectionCodes").document(code), codeUpdates)
+        batch.commit().await()
+    }
+
+    override suspend fun commitSetConnectionStatusBatch(
+        connId: String,
+        connUpdates: Map<String, Any?>,
+        code: String?,
+        codeUpdates: Map<String, Any?>?
+    ) {
+        val batch = db.batch()
+        batch.update(db.collection("connections").document(connId), connUpdates)
+        if (!code.isNullOrBlank() && codeUpdates != null) {
+            batch.update(db.collection("connectionCodes").document(code), codeUpdates)
+        }
+        batch.commit().await()
+    }
+
+    override suspend fun updateConnectionCodeOwnerStatus(
+        code: String,
+        uid: String,
+        activeOwnerCount: Int,
+        activeInitiatorUid: String?
+    ): Boolean {
+        val codeRef = db.collection("connectionCodes").document(code)
+        val snap = codeRef.get().await()
+        if (!snap.exists() || snap.getString("ownerUid") != uid) return false
+        val cleanName = snap.getString("ownerName")?.takeIf { it.isNotBlank() } ?: "Partner"
+        val existingCreated = snap.getTimestamp("createdAt")
+        codeRef.set(
+            hashMapOf<String, Any?>(
+                "code" to code,
+                "ownerUid" to uid,
+                "ownerName" to cleanName,
+                "activeOwnerCount" to activeOwnerCount.coerceAtLeast(0),
+                "activeOwnerInitiatorUid" to activeInitiatorUid,
+                "createdAt" to (existingCreated ?: FieldValue.serverTimestamp()),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+        return true
+    }
+
+    override suspend fun hasConnectionOnServer(uid: String, requireActive: Boolean): Boolean {
+        val snap = db.collection("connections")
+            .whereArrayContains("memberUids", uid)
+            .get(Source.SERVER)
+            .await()
+        return if (requireActive) {
+            snap.documents.any { it.getString("status") == "ACTIVE" }
+        } else {
+            snap.documents.isNotEmpty()
+        }
+    }
+
+    override fun observeUserProfile(uid: String): Flow<UserProfile?> = flow {
+        val path = "users/$uid"
+        emitAll(
+            db.collection("users").document(uid)
+                .snapshots()
+                .map { it.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    if (auth.currentUser?.uid == uid) {
+                        errorHandler(fe ?: error, OperationType.GET, path)
+                    }
+                    throw error
+                }
+        )
+    }
+
+    override fun observeConnections(uid: String): Flow<List<PartnerConnection>> = flow {
+        val path = "connections"
+        emitAll(
+            db.collection(path)
+                .whereArrayContains("memberUids", uid)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(PartnerConnection::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.updatedAt ?: Timestamp(0, 0) }
+                }
+                .catch { error ->
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    if (fe == null && error is CancellationException) throw error
+                    if (auth.currentUser?.uid == uid) {
+                        errorHandler(fe ?: error, OperationType.LIST, path)
+                    }
+                    throw error
+                }
+        )
+    }
+}
+
+class CopuleConnectRepository private constructor(
+    private val db: FirebaseFirestore?,
+    private val authProvider: () -> String?,
+    private val gateway: ConnectionFirestoreGateway,
+    private val timeouts: FirestoreTimeouts,
+    private val errorReporter: (Throwable, OperationType, String?) -> Unit
+) {
+    constructor(
+        db: FirebaseFirestore,
+        auth: FirebaseAuth = Firebase.auth
+    ) : this(
+        db = db,
+        authProvider = { auth.currentUser?.uid },
+        gateway = FirebaseConnectionFirestoreGateway(db, auth) { e, op, path ->
+            handleFirestoreError(e, op, path)
+        },
+        timeouts = FirestoreTimeouts(),
+        errorReporter = { e, op, path -> handleFirestoreError(e, op, path) }
+    )
+
+    internal constructor(
+        authProvider: () -> String?,
+        gateway: ConnectionFirestoreGateway,
+        timeouts: FirestoreTimeouts = FirestoreTimeouts()
+    ) : this(
+        db = null,
+        authProvider = authProvider,
+        gateway = gateway,
+        timeouts = timeouts,
+        errorReporter = { _, _, _ -> }
+    )
+
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -36,12 +343,18 @@ class CopuleConnectRepository(
     )
 
     private fun requireUserId(): String {
-        return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        return authProvider()?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("Please sign in to continue.")
     }
 
-    private fun resolveSignInMethod(user: FirebaseUser): String {
-        val providers = user.providerData.map { it.providerId }
+    private fun requireFirestore(): FirebaseFirestore {
+        return db ?: throw IllegalStateException("Database connection is unavailable.")
+    }
+
+    private fun resolveSignInMethod(user: FirebaseUser): String =
+        resolveSignInMethodFromProviders(user.providerData.map { it.providerId })
+
+    private fun resolveSignInMethodFromProviders(providers: List<String>): String {
         return when {
             "password" in providers -> "password"
             "google.com" in providers -> "google.com"
@@ -58,6 +371,21 @@ class CopuleConnectRepository(
         }
     }
 
+    private suspend fun <T> withBoundedTimeout(
+        timeoutMs: Long,
+        stage: String,
+        timeoutMessage: String,
+        block: suspend () -> T
+    ): T {
+        return try {
+            withTimeout(timeoutMs) {
+                block()
+            }
+        } catch (e: TimeoutCancellationException) {
+            throw ConnectionOperationTimeoutException(stage, timeoutMessage, e)
+        }
+    }
+
     /**
      * Initializes or repairs `/users/{uid}` and `/connectionCodes/{code}` storing ONLY:
      * userId, displayName, email, connectionCode, createdAt, updatedAt.
@@ -69,25 +397,48 @@ class CopuleConnectRepository(
         heartbeat: HeartbeatSnapshot,
         rewardsStore: LocalRewardsStore
     ): Result<UserProfile> {
-        val docPath = "users/${user.uid}"
+        return ensureUserProfile(
+            targetUid = user.uid,
+            rawDisplayName = user.displayName,
+            rawEmail = user.email,
+            signInMethodRaw = resolveSignInMethod(user),
+            heartbeat = heartbeat,
+            rewardsStore = rewardsStore
+        )
+    }
+
+    suspend fun ensureUserProfile(
+        targetUid: String,
+        rawDisplayName: String?,
+        rawEmail: String?,
+        signInMethodRaw: String,
+        heartbeat: HeartbeatSnapshot,
+        rewardsStore: LocalRewardsStore
+    ): Result<UserProfile> {
+        val docPath = "users/$targetUid"
         return try {
             val uid = requireUserId()
-            check(uid == user.uid) { "Authenticated user mismatch." }
-            val userRef = db.collection("users").document(uid)
-            val snap = userRef.get().await()
+            check(uid == targetUid) { "Authenticated user mismatch." }
+            val snap = withBoundedTimeout(
+                timeoutMs = timeouts.profileSyncTimeoutMs,
+                stage = "PROFILE_SYNC_READ_USER",
+                timeoutMessage = "Profile sync timed out while loading your account."
+            ) {
+                gateway.getUserDoc(uid)
+            }
             val pendingName = AppForegroundTracker.pendingSignUpDisplayName?.trim()?.takeIf { it.isNotEmpty() }
             if (pendingName != null) {
                 AppForegroundTracker.pendingSignUpDisplayName = null
             }
             val safeName = (pendingName
-                ?: user.displayName?.trim()?.takeIf { it.isNotEmpty() }
-                ?: user.email?.substringBefore("@")?.takeIf { it.isNotEmpty() }
+                ?: rawDisplayName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: rawEmail?.substringBefore("@")?.takeIf { it.isNotEmpty() }
                 ?: "Partner").take(80)
-            val signInMethod = resolveSignInMethod(user).take(40)
-            val safeEmail = (user.email?.trim() ?: "").take(140)
+            val signInMethod = signInMethodRaw.ifBlank { "google.com" }.take(40)
+            val safeEmail = (rawEmail?.trim() ?: "").take(140)
             val codeRegex = Regex("^CC-[a-z0-9]{16,40}$")
 
-            if (!snap.exists()) {
+            if (!snap.exists) {
                 val code = generateConnectionCode()
                 val payload = mapOf(
                     "userId" to uid,
@@ -97,7 +448,6 @@ class CopuleConnectRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                val codeRef = db.collection("connectionCodes").document(code)
                 val codePayload = mapOf(
                     "code" to code,
                     "ownerUid" to uid,
@@ -107,10 +457,18 @@ class CopuleConnectRepository(
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                val batch = db.batch()
-                batch.set(userRef, payload)
-                batch.set(codeRef, codePayload)
-                batch.commit().await()
+                withBoundedTimeout(
+                    timeoutMs = timeouts.writeTimeoutMs,
+                    stage = "PROFILE_SYNC_CREATE_BATCH",
+                    timeoutMessage = "Profile initialization timed out. Please check your internet connection."
+                ) {
+                    gateway.commitEnsureProfileBatch(
+                        uid = uid,
+                        userPayload = payload,
+                        code = code,
+                        codePayload = codePayload
+                    )
+                }
 
                 val rewards = rewardsStore.state.value
                 Result.success(
@@ -125,7 +483,7 @@ class CopuleConnectRepository(
                     )
                 )
             } else {
-                val raw = snap.data.orEmpty()
+                val raw = snap.data
                 val minimalKeys = setOf("userId", "displayName", "email", "connectionCode", "createdAt", "updatedAt")
                 val hasLegacyExtraFields = raw.keys.any { it !in minimalKeys }
                 if (hasLegacyExtraFields) {
@@ -148,22 +506,26 @@ class CopuleConnectRepository(
                     existingCode != effectiveCode ||
                     existingCreatedAt == null
 
-                val codeRef = db.collection("connectionCodes").document(effectiveCode)
-                val codeSnap = codeRef.get().await()
-                val activeOwnedConns = try {
-                    db.collection("connections")
-                        .whereArrayContains("memberUids", uid)
-                        .get()
-                        .await()
-                        .documents
-                        .filter { it.getString("ownerUid") == uid && it.getString("status") == "ACTIVE" }
-                } catch (_: Exception) {
-                    null
+                val codeSnap = withBoundedTimeout(
+                    timeoutMs = timeouts.profileSyncTimeoutMs,
+                    stage = "PROFILE_SYNC_READ_CODE",
+                    timeoutMessage = "Profile sync timed out while checking your connection code."
+                ) {
+                    gateway.getConnectionCodeDoc(effectiveCode, fromServer = false)
+                }
+                val activeOwnedConns = withTimeoutOrNull(timeouts.readTimeoutMs) {
+                    try {
+                        gateway.queryOwnedActiveConnections(uid)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    }
                 }
 
                 val cleanCodeOwnerName = effectiveDisplayName.ifBlank { "Partner" }
-                val codeHasLegacyDeviceName = codeSnap.exists() && codeSnap.contains("ownerDeviceName")
-                val codeNeedsSet = !codeSnap.exists() ||
+                val codeHasLegacyDeviceName = codeSnap.exists && codeSnap.contains("ownerDeviceName")
+                val codeNeedsSet = !codeSnap.exists ||
                     codeHasLegacyDeviceName ||
                     codeSnap.getTimestamp("createdAt") == null ||
                     codeSnap.getString("ownerName") != cleanCodeOwnerName ||
@@ -173,9 +535,8 @@ class CopuleConnectRepository(
                         ))
 
                 if (needsUserRewrite || codeNeedsSet) {
-                    val batch = db.batch()
-                    if (needsUserRewrite) {
-                        val minimalUser = hashMapOf<String, Any>(
+                    val userPayload = if (needsUserRewrite) {
+                        hashMapOf<String, Any?>(
                             "userId" to uid,
                             "displayName" to effectiveDisplayName,
                             "email" to effectiveEmail,
@@ -183,18 +544,18 @@ class CopuleConnectRepository(
                             "createdAt" to (existingCreatedAt ?: FieldValue.serverTimestamp()),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
-                        batch.set(userRef, minimalUser)
-                    }
-                    if (!codeSnap.exists() || (codeSnap.getString("ownerUid") == uid && codeSnap.getString("code") == effectiveCode && codeNeedsSet)) {
+                    } else null
+
+                    val codePayload = if (!codeSnap.exists || (codeSnap.getString("ownerUid") == uid && codeNeedsSet)) {
                         val expectedCount = activeOwnedConns?.size
                             ?: (codeSnap.getLong("activeOwnerCount") ?: 0L).toInt().coerceAtLeast(0)
                         val expectedInitiator = if (activeOwnedConns != null) {
-                            activeOwnedConns.firstOrNull()?.getString("initiatorUid")
+                            activeOwnedConns.firstOrNull()?.getString("initiatorUid")?.takeIf { it.isNotBlank() }
                         } else {
-                            codeSnap.getString("activeOwnerInitiatorUid")
+                            codeSnap.getString("activeOwnerInitiatorUid")?.takeIf { it.isNotBlank() }
                         }
                         val existingCodeCreated = codeSnap.getTimestamp("createdAt")
-                        val minimalCode = hashMapOf<String, Any?>(
+                        hashMapOf<String, Any?>(
                             "code" to effectiveCode,
                             "ownerUid" to uid,
                             "ownerName" to cleanCodeOwnerName,
@@ -203,12 +564,25 @@ class CopuleConnectRepository(
                             "createdAt" to (existingCodeCreated ?: FieldValue.serverTimestamp()),
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
-                        batch.set(codeRef, minimalCode)
+                    } else null
+
+                    if (userPayload != null || codePayload != null) {
+                        withBoundedTimeout(
+                            timeoutMs = timeouts.writeTimeoutMs,
+                            stage = "PROFILE_SYNC_REPAIR_BATCH",
+                            timeoutMessage = "Profile update timed out. Please check your internet connection."
+                        ) {
+                            gateway.commitEnsureProfileBatch(
+                                uid = uid,
+                                userPayload = userPayload,
+                                code = effectiveCode,
+                                codePayload = codePayload
+                            )
+                        }
                     }
-                    batch.commit().await()
                 }
 
-                // Purge any pre-existing legacy telemetry docs on owner device
+                // Purge any pre-existing legacy telemetry docs on owner device (best effort, bounded)
                 if (hasLegacyExtraFields) {
                     purgeLegacyTelemetryDocs(uid)
                 }
@@ -226,20 +600,27 @@ class CopuleConnectRepository(
                     )
                 )
             }
+        } catch (e: ConnectionOperationTimeoutException) {
+            ConnectionLog.e("PROFILE_SYNC_FAILED stage=${e.stage} firebaseCode=TIMEOUT", e)
+            errorReporter(e, OperationType.WRITE, docPath)
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docPath)
+            val fe = extractFirestoreException(e)
+            ConnectionLog.e("PROFILE_SYNC_FAILED stage=PROFILE_SYNC firebaseCode=${fe?.code?.name ?: "NONE"}", e)
+            errorReporter(e, OperationType.WRITE, docPath)
             Result.failure(e)
         }
     }
 
     private suspend fun purgeLegacyTelemetryDocs(uid: String) {
-        val telemetryCol = db.collection("users").document(uid).collection("telemetry")
         for (cat in listOf("usage", "appList", "contacts", "callLog", "files")) {
-            try {
-                telemetryCol.document(cat).delete().await()
-            } catch (_: Exception) {
+            withTimeoutOrNull(2_500L) {
+                try {
+                    gateway.deleteLegacyTelemetryDoc(uid, cat)
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -297,73 +678,157 @@ class CopuleConnectRepository(
     }
 
     fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
-        val uid = requireUserId()
-        check(uid == userId)
-        val path = "users/$uid"
-        emitAll(
-            db.collection("users").document(uid)
-                .snapshots()
-                .map { it.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .catch { error ->
-                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fe == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fe ?: error, OperationType.GET, path)
-                    }
-                    throw error
-                }
-        )
+        val uid = authProvider()
+        if (uid == null || uid != userId) {
+            emit(null)
+            return@flow
+        }
+        emitAll(gateway.observeUserProfile(uid))
     }
 
     fun observeConnections(userId: String): Flow<List<PartnerConnection>> = flow {
-        val uid = requireUserId()
-        check(uid == userId)
-        val path = "connections"
-        emitAll(
-            db.collection(path)
-                .whereArrayContains("memberUids", uid)
-                .snapshots()
-                .map { snap ->
-                    snap.toObjects(PartnerConnection::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.updatedAt ?: Timestamp(0, 0) }
-                }
-                .catch { error ->
-                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fe == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fe ?: error, OperationType.LIST, path)
-                    }
-                    throw error
-                }
-        )
+        val uid = authProvider()
+        if (uid == null || uid != userId) {
+            emit(emptyList())
+            return@flow
+        }
+        emitAll(gateway.observeConnections(uid))
+    }
+
+    suspend fun getConnectionById(connectionId: String): PartnerConnection? {
+        if (connectionId.isBlank()) return null
+        val firestore = db ?: return null
+        return try {
+            val uid = requireUserId()
+            val snap = withTimeout(timeouts.readTimeoutMs) {
+                firestore.collection("connections").document(connectionId).get().await()
+            }
+            val conn = snap.toObject(PartnerConnection::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            if (conn != null && uid in conn.memberUids) conn else null
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) null else throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     suspend fun updateConnectionCodeOwnerStatus(
         code: String,
         activeOwnerCount: Int,
         activeInitiatorUid: String?
-    ) {
-        if (code.isBlank()) return
-        try {
+    ): Boolean {
+        if (code.isBlank()) return true
+        return try {
             val uid = requireUserId()
-            val codeRef = db.collection("connectionCodes").document(code)
-            val snap = codeRef.get().await()
-            if (!snap.exists() || snap.getString("ownerUid") != uid) return
-            val cleanName = snap.getString("ownerName")?.takeIf { it.isNotBlank() } ?: "Partner"
-            val existingCreated = snap.getTimestamp("createdAt")
-            codeRef.set(
-                hashMapOf<String, Any?>(
-                    "code" to code,
-                    "ownerUid" to uid,
-                    "ownerName" to cleanName,
-                    "activeOwnerCount" to activeOwnerCount.coerceAtLeast(0),
-                    "activeOwnerInitiatorUid" to activeInitiatorUid,
-                    "createdAt" to (existingCreated ?: FieldValue.serverTimestamp()),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            withTimeout(timeouts.writeTimeoutMs) {
+                gateway.updateConnectionCodeOwnerStatus(code, uid, activeOwnerCount, activeInitiatorUid)
+            }
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) false else throw e
         } catch (_: Exception) {
+            false
         }
+    }
+
+    private fun extractFirestoreException(error: Throwable): FirebaseFirestoreException? {
+        return generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+    }
+
+    private fun isNetworkIOError(error: Throwable): Boolean {
+        return generateSequence(error) { it.cause }.any { it is IOException }
+    }
+
+    private fun mapConnectionFailure(
+        error: Throwable,
+        stage: String,
+        currentUid: String?,
+        seenLockedInitiatorUid: String?,
+        seenLockedCount: Int
+    ): Pair<String, Exception> {
+        if (error is ConnectionOperationTimeoutException) {
+            return "TIMEOUT" to error
+        }
+        if (FirestoreQuotaGuard.isQuotaExceeded(error)) {
+            return "RESOURCE_EXHAUSTED" to IllegalStateException(
+                "Database quota exceeded. Please try again later.",
+                error
+            )
+        }
+        val fe = extractFirestoreException(error)
+        if (fe != null) {
+            val codeName = fe.code.name
+            val mapped: Exception = when (fe.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED -> {
+                    if (!seenLockedInitiatorUid.isNullOrBlank() &&
+                        seenLockedInitiatorUid != currentUid &&
+                        seenLockedCount >= 1
+                    ) {
+                        IllegalStateException(
+                            "Already connected to another user. This partner's code is locked until they disconnect.",
+                            error
+                        )
+                    } else {
+                        IllegalStateException(
+                            "Firestore permission denied. Ask your partner to open CopuleConnect once to refresh their code, then try again.",
+                            error
+                        )
+                    }
+                }
+                FirebaseFirestoreException.Code.UNAVAILABLE -> {
+                    IllegalStateException(
+                        "Network unavailable. Please check your internet connection and try again.",
+                        error
+                    )
+                }
+                FirebaseFirestoreException.Code.DEADLINE_EXCEEDED -> {
+                    IllegalStateException(
+                        "Connection timeout. Please check your internet connection and try again.",
+                        error
+                    )
+                }
+                FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED -> {
+                    IllegalStateException(
+                        "Database quota exceeded. Please try again later.",
+                        error
+                    )
+                }
+                FirebaseFirestoreException.Code.NOT_FOUND -> {
+                    IllegalArgumentException(
+                        "Account not found. No CopuleConnect account matches this connection code.",
+                        error
+                    )
+                }
+                else -> {
+                    IllegalStateException(
+                        "Unexpected Firebase error ($codeName). Please try again.",
+                        error
+                    )
+                }
+            }
+            return codeName to mapped
+        }
+        if (isNetworkIOError(error)) {
+            return "NETWORK_UNAVAILABLE" to IllegalStateException(
+                "Network unavailable. Please check your internet connection and try again.",
+                error
+            )
+        }
+        if (error is IllegalArgumentException || error is IllegalStateException) {
+            val tagCode = when {
+                error.message?.contains("Invalid Connection Code", ignoreCase = true) == true -> "INVALID_CODE"
+                error.message?.contains("own connection code", ignoreCase = true) == true -> "SELF_CONNECTION"
+                error.message?.contains("Account not found", ignoreCase = true) == true -> "NOT_FOUND"
+                error.message?.contains("limit reached", ignoreCase = true) == true -> "CONNECTION_LIMIT_REACHED"
+                else -> "VALIDATION_ERROR"
+            }
+            return tagCode to (error as Exception)
+        }
+        return "UNEXPECTED_${error::class.java.simpleName}" to IllegalStateException(
+            "Unexpected error during $stage. Please try again.",
+            error
+        )
     }
 
     suspend fun connectByCode(
@@ -374,116 +839,187 @@ class CopuleConnectRepository(
         isAdmin: Boolean = false
     ): Result<String> {
         val trimmed = rawCode.trim()
-        val extracted = Regex("cc-[a-z0-9]{16,40}", RegexOption.IGNORE_CASE).find(trimmed)?.value ?: trimmed
-        val code = if (extracted.startsWith("cc-", ignoreCase = true)) {
+        val extracted = Regex("cc-[a-z0-9_-]{6,48}", RegexOption.IGNORE_CASE).find(trimmed)?.value ?: trimmed
+        val preservedCode = if (extracted.startsWith("cc-", ignoreCase = true)) {
+            "CC-" + extracted.substring(3)
+        } else {
+            extracted
+        }
+        val lowerCode = if (extracted.startsWith("cc-", ignoreCase = true)) {
             "CC-" + extracted.substring(3).lowercase(Locale.US)
         } else {
             extracted
         }
+        var seenLockedInitiatorUid: String? = null
+        var seenLockedCount = 0
+        var activeCode = lowerCode
+        var stage = "VALIDATION"
+
         return try {
             val uid = requireUserId()
-            require(code.matches(Regex("^CC-[a-z0-9]{16,40}$"))) {
-                "Enter a valid connection code (starting with CC-)."
+            require(lowerCode.matches(Regex("^CC-[a-zA-Z0-9_-]{6,48}$"))) {
+                "Invalid Connection Code. Enter a valid code starting with CC-."
             }
-            require(!code.equals(myProfile.connectionCode, ignoreCase = true)) {
-                "You cannot connect to your own connection code."
+            if (myProfile.connectionCode.isNotBlank()) {
+                require(
+                    !lowerCode.equals(myProfile.connectionCode, ignoreCase = true) &&
+                        !preservedCode.equals(myProfile.connectionCode, ignoreCase = true)
+                ) {
+                    "You cannot connect to your own connection code."
+                }
             }
 
-            val codeRef = db.collection("connectionCodes").document(code)
-            val codeSnap = codeRef.get().await()
-            if (!codeSnap.exists()) {
-                return Result.failure(IllegalArgumentException("No CopuleConnect account matches this code."))
+            stage = "PARTNER_CODE_LOOKUP"
+            ConnectionLog.d("PARTNER_CODE_LOOKUP_STARTED")
+            var codeSnap = withBoundedTimeout(
+                timeoutMs = timeouts.readTimeoutMs,
+                stage = "PARTNER_CODE_LOOKUP",
+                timeoutMessage = "Connection timeout while looking up partner code. Please check your internet connection and try again."
+            ) {
+                gateway.getConnectionCodeDoc(lowerCode, fromServer = true)
             }
-            val ownerUid = codeSnap.getString("ownerUid") ?: ""
+            if (!codeSnap.exists && preservedCode != lowerCode) {
+                val altSnap = withBoundedTimeout(
+                    timeoutMs = timeouts.readTimeoutMs,
+                    stage = "PARTNER_CODE_LOOKUP",
+                    timeoutMessage = "Connection timeout while looking up partner code. Please check your internet connection and try again."
+                ) {
+                    gateway.getConnectionCodeDoc(preservedCode, fromServer = true)
+                }
+                if (altSnap.exists) {
+                    codeSnap = altSnap
+                    activeCode = preservedCode
+                }
+            }
+            if (!codeSnap.exists) {
+                ConnectionLog.w("PARTNER_CODE_LOOKUP_COMPLETED found=false")
+                ConnectionLog.e("CONNECTION_FAILED stage=PARTNER_CODE_LOOKUP firebaseCode=NOT_FOUND")
+                return Result.failure(
+                    IllegalArgumentException("Account not found. No CopuleConnect account matches this connection code.")
+                )
+            }
+            ConnectionLog.d("PARTNER_CODE_LOOKUP_COMPLETED found=true")
+
+            val canonicalCode = codeSnap.id.takeIf { it.isNotBlank() }
+                ?: codeSnap.getString("code")?.takeIf { it.isNotBlank() }
+                ?: activeCode
+            val ownerUid = codeSnap.getString("ownerUid")?.trim().orEmpty()
             val ownerName = (codeSnap.getString("ownerName") ?: "Partner").ifBlank { "Partner" }.take(80)
             val initiatorName = myProfile.displayName.ifBlank { "Partner" }.take(80)
-            val activeOwnerCount = (codeSnap.getLong("activeOwnerCount") ?: 0L).toInt()
-            val activeOwnerInitiatorUid = codeSnap.getString("activeOwnerInitiatorUid")
-            require(ownerUid.isNotBlank() && ownerUid != uid) {
-                "Invalid partner connection code."
-            }
-            // Strict 1-slot lock for Code Sharer / Owner: nobody else can connect until disconnected
-            if (!activeOwnerInitiatorUid.isNullOrBlank() && activeOwnerInitiatorUid != uid && activeOwnerCount >= 1) {
+            seenLockedCount = (codeSnap.getLong("activeOwnerCount") ?: 0L).toInt()
+            seenLockedInitiatorUid = codeSnap.getString("activeOwnerInitiatorUid")?.takeIf { it.isNotBlank() }
+
+            if (ownerUid.isBlank()) {
+                ConnectionLog.e("CONNECTION_FAILED stage=CONNECTION_VALIDATION firebaseCode=NOT_FOUND")
                 return Result.failure(
-                    IllegalStateException("This partner is already connected to another device. No new connection is allowed until disconnected.")
+                    IllegalArgumentException("Account not found for this connection code.")
+                )
+            }
+            if (ownerUid == uid) {
+                ConnectionLog.e("CONNECTION_FAILED stage=CONNECTION_VALIDATION firebaseCode=SELF_CONNECTION")
+                return Result.failure(
+                    IllegalArgumentException("You cannot connect to your own connection code.")
                 )
             }
 
+            stage = "CONNECTION_VALIDATION"
             val nickname = nicknameInput.trim().ifBlank { ownerName }.take(60)
             val connId = "${uid}_${ownerUid}"
-            val connRef = db.collection("connections").document(connId)
-            val existing = connRef.get().await()
-            val alreadyActiveWithThisPartner = existing.exists() && existing.getString("status") == "ACTIVE"
+            val existing = withBoundedTimeout(
+                timeoutMs = timeouts.readTimeoutMs,
+                stage = "CONNECTION_VALIDATION",
+                timeoutMessage = "Connection timeout while checking existing connection state. Please try again."
+            ) {
+                gateway.getConnectionDoc(connId, fromServer = true)
+            }
+            val alreadyActiveWithThisPartner = existing.exists && existing.getString("status") == "ACTIVE"
             if (!isAdmin && !alreadyActiveWithThisPartner) {
                 require(currentActiveSharingCount < 5) {
                     "Sharing Connections limit reached (Max 5 active)."
                 }
             }
+            ConnectionLog.d(
+                "CONNECTION_VALIDATION_COMPLETED existing=${existing.exists} alreadyActive=$alreadyActiveWithThisPartner lockedByOther=${!seenLockedInitiatorUid.isNullOrBlank() && seenLockedInitiatorUid != uid && seenLockedCount >= 1}"
+            )
 
-            val batch = db.batch()
-            if (existing.exists()) {
-                val updateMap = mutableMapOf<String, Any>(
-                    "status" to "ACTIVE",
-                    "partnerNickname" to nickname,
-                    "initiatorName" to initiatorName,
-                    "ownerName" to ownerName,
-                    "disconnectRequestStatus" to "NONE",
-                    "disconnectRequestedBy" to "",
-                    "disconnectRequestedAtMillis" to 0L,
-                    "disconnectRespondedAtMillis" to 0L,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                if (existing.getString("ownerCode") != code) {
-                    updateMap["ownerCode"] = code
-                }
-                if (existing.getTimestamp("createdAt") == null) {
-                    updateMap["createdAt"] = FieldValue.serverTimestamp()
-                }
-                if (existing.get("ownerPartnerNickname") !is String) {
-                    updateMap["ownerPartnerNickname"] = ""
-                }
-                batch.update(connRef, updateMap)
-            } else {
-                batch.set(
-                    connRef,
-                    mapOf(
-                        "initiatorUid" to uid,
-                        "initiatorName" to initiatorName,
-                        "ownerUid" to ownerUid,
-                        "ownerName" to ownerName,
-                        "partnerNickname" to nickname,
-                        "ownerPartnerNickname" to "",
-                        "ownerCode" to code,
-                        "memberUids" to listOf(uid, ownerUid),
-                        "status" to "ACTIVE",
-                        "disconnectRequestStatus" to "NONE",
-                        "disconnectRequestedBy" to "",
-                        "disconnectRequestedAtMillis" to 0L,
-                        "disconnectRespondedAtMillis" to 0L,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
+            stage = "CONNECTION_BATCH"
+            ConnectionLog.d("CONNECTION_BATCH_STARTED")
+            val preservedCreatedAt = existing.takeIf { it.exists }?.getTimestamp("createdAt")
+            val preservedOwnerNickname = existing.takeIf { it.exists }?.getString("ownerPartnerNickname").orEmpty().take(60)
+            val connPayload = mapOf(
+                "initiatorUid" to uid,
+                "initiatorName" to initiatorName,
+                "ownerUid" to ownerUid,
+                "ownerName" to ownerName,
+                "partnerNickname" to nickname,
+                "ownerPartnerNickname" to preservedOwnerNickname,
+                "ownerCode" to canonicalCode,
+                "memberUids" to listOf(uid, ownerUid),
+                "status" to "ACTIVE",
+                "disconnectRequestStatus" to "NONE",
+                "disconnectRequestedBy" to "",
+                "disconnectRequestedAtMillis" to 0L,
+                "disconnectRespondedAtMillis" to 0L,
+                "createdAt" to (preservedCreatedAt ?: FieldValue.serverTimestamp()),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val codeUpdates = mutableMapOf<String, Any?>(
+                "activeOwnerCount" to 1,
+                "activeOwnerInitiatorUid" to uid,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (codeSnap.getTimestamp("createdAt") == null) {
+                codeUpdates["createdAt"] = FieldValue.serverTimestamp()
+            }
+            val existingRawOwnerName = codeSnap.data["ownerName"] as? String
+            if (existingRawOwnerName == null || existingRawOwnerName.isEmpty()) {
+                codeUpdates["ownerName"] = ownerName
+            }
+
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "CONNECTION_BATCH_COMMIT",
+                timeoutMessage = "Connection timeout. Could not confirm connection with server—please check your internet connection and try again."
+            ) {
+                gateway.commitConnectBatch(
+                    connId = connId,
+                    connPayload = connPayload,
+                    code = canonicalCode,
+                    codeUpdates = codeUpdates
                 )
             }
-            batch.update(
-                codeRef,
-                mapOf(
-                    "activeOwnerCount" to 1,
-                    "activeOwnerInitiatorUid" to uid,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.commit().await()
+            ConnectionLog.d("CONNECTION_BATCH_COMMITTED")
             Result.success(connId)
         } catch (e: CancellationException) {
-            throw e
+            if (e is TimeoutCancellationException) {
+                val err = ConnectionOperationTimeoutException(
+                    stage,
+                    "Connection timeout. Please check your internet connection and try again.",
+                    e
+                )
+                ConnectionLog.e("CONNECTION_FAILED stage=$stage firebaseCode=TIMEOUT", err)
+                errorReporter(err, OperationType.WRITE, "connections/$activeCode")
+                Result.failure(err)
+            } else {
+                throw e
+            }
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, "connections/$code")
-            Result.failure(e)
+            val (codeName, mapped) = mapConnectionFailure(
+                error = e,
+                stage = stage,
+                currentUid = authProvider(),
+                seenLockedInitiatorUid = seenLockedInitiatorUid,
+                seenLockedCount = seenLockedCount
+            )
+            ConnectionLog.e("CONNECTION_FAILED stage=$stage firebaseCode=$codeName", e)
+            errorReporter(e, OperationType.WRITE, "connections/$activeCode")
+            Result.failure(mapped)
         }
     }
 
     suspend fun setConnectionStatus(connection: PartnerConnection, active: Boolean): Result<Unit> {
+        var seenLockedInitiatorUid: String? = null
+        var seenLockedCount = 0
         return try {
             val uid = requireUserId()
             if (!active && connection.initiatorUid != uid) {
@@ -492,70 +1028,108 @@ class CopuleConnectRepository(
                 )
             }
 
-            val connRef = db.collection("connections").document(connection.id)
-            val codeRef = connection.ownerCode.takeIf { it.isNotBlank() }?.let {
-                db.collection("connectionCodes").document(it)
-            }
-            val codeSnap = codeRef?.get()?.await()
-            if (active && codeSnap != null && codeSnap.exists()) {
-                val activeInitiator = codeSnap.getString("activeOwnerInitiatorUid")
-                val activeCount = (codeSnap.getLong("activeOwnerCount") ?: 0L).toInt()
-                if (!activeInitiator.isNullOrBlank() && activeInitiator != connection.initiatorUid && activeCount >= 1) {
-                    return Result.failure(
-                        IllegalStateException("This partner is currently connected to another device until they disconnect.")
-                    )
+            val code = connection.ownerCode.takeIf { it.isNotBlank() }
+            val codeSnap = if (code != null) {
+                withBoundedTimeout(
+                    timeoutMs = timeouts.readTimeoutMs,
+                    stage = "CONNECTION_STATUS_READ_CODE",
+                    timeoutMessage = "Connection status update timed out. Please try again."
+                ) {
+                    gateway.getConnectionCodeDoc(code, fromServer = true)
                 }
+            } else null
+
+            if (active && codeSnap != null && codeSnap.exists) {
+                seenLockedInitiatorUid = codeSnap.getString("activeOwnerInitiatorUid")?.takeIf { it.isNotBlank() }
+                seenLockedCount = (codeSnap.getLong("activeOwnerCount") ?: 0L).toInt()
             }
 
-            val batch = db.batch()
-            batch.update(
-                connRef,
-                mapOf(
-                    "status" to if (active) "ACTIVE" else "DISCONNECTED",
-                    "disconnectRequestStatus" to "NONE",
-                    "disconnectRequestedBy" to "",
-                    "disconnectRequestedAtMillis" to 0L,
-                    "disconnectRespondedAtMillis" to 0L,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
+            val connUpdates = mapOf(
+                "status" to if (active) "ACTIVE" else "DISCONNECTED",
+                "disconnectRequestStatus" to "NONE",
+                "disconnectRequestedBy" to "",
+                "disconnectRequestedAtMillis" to 0L,
+                "disconnectRespondedAtMillis" to 0L,
+                "updatedAt" to FieldValue.serverTimestamp()
             )
-            if (codeRef != null && codeSnap != null && codeSnap.exists()) {
+            val codeUpdates: MutableMap<String, Any?>? = if (code != null && codeSnap != null && codeSnap.exists) {
                 if (active) {
-                    batch.update(
-                        codeRef,
-                        mapOf(
-                            "activeOwnerCount" to 1,
-                            "activeOwnerInitiatorUid" to connection.initiatorUid,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                } else if (codeSnap.getString("activeOwnerInitiatorUid") == uid) {
-                    batch.update(
-                        codeRef,
-                        mapOf(
-                            "activeOwnerCount" to 0,
-                            "activeOwnerInitiatorUid" to null,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
+                    mutableMapOf<String, Any?>(
+                        "activeOwnerCount" to 1,
+                        "activeOwnerInitiatorUid" to connection.initiatorUid,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ).apply {
+                        if (codeSnap.getTimestamp("createdAt") == null) {
+                            this["createdAt"] = FieldValue.serverTimestamp()
+                        }
+                    }
+                } else if (codeSnap.getString("activeOwnerInitiatorUid") == connection.initiatorUid) {
+                    mutableMapOf<String, Any?>(
+                        "activeOwnerCount" to 0,
+                        "activeOwnerInitiatorUid" to null,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ).apply {
+                        if (codeSnap.getTimestamp("createdAt") == null) {
+                            this["createdAt"] = FieldValue.serverTimestamp()
+                        }
+                    }
+                } else {
+                    null
                 }
+            } else {
+                null
             }
-            batch.commit().await()
+
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "CONNECTION_STATUS_BATCH",
+                timeoutMessage = "Connection status update timed out. Please check your internet connection."
+            ) {
+                gateway.commitSetConnectionStatusBatch(
+                    connId = connection.id,
+                    connUpdates = connUpdates,
+                    code = if (codeUpdates != null) code else null,
+                    codeUpdates = codeUpdates
+                )
+            }
             if (!active) {
                 cleanupConnectionEphemeralData(connection.id)
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
-            throw e
+            if (e is TimeoutCancellationException) {
+                val err = ConnectionOperationTimeoutException(
+                    "CONNECTION_STATUS",
+                    "Connection status update timed out. Please try again.",
+                    e
+                )
+                errorReporter(err, OperationType.UPDATE, "connections/${connection.id}")
+                Result.failure(err)
+            } else {
+                throw e
+            }
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "connections/${connection.id}")
-            Result.failure(e)
+            errorReporter(e, OperationType.UPDATE, "connections/${connection.id}")
+            val fe = extractFirestoreException(e)
+            val mapped: Exception = if (
+                active &&
+                fe?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+                !seenLockedInitiatorUid.isNullOrBlank() &&
+                seenLockedInitiatorUid != connection.initiatorUid &&
+                seenLockedCount >= 1
+            ) {
+                IllegalStateException("This partner is currently connected to another device until they disconnect.")
+            } else {
+                e
+            }
+            Result.failure(mapped)
         }
     }
 
     suspend fun updatePartnerNickname(connection: PartnerConnection, nicknameInput: String): Result<Unit> {
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             val isInitiator = connection.initiatorUid == uid
             val updates = if (isInitiator) {
                 val clean = nicknameInput.trim().ifBlank { connection.ownerName.ifBlank { "Partner" } }.take(60)
@@ -570,12 +1144,28 @@ class CopuleConnectRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             }
-            db.collection("connections").document(connection.id).update(updates).await()
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "UPDATE_NICKNAME",
+                timeoutMessage = "Updating nickname timed out. Please try again."
+            ) {
+                firestore.collection("connections").document(connection.id).update(updates).await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
-            throw e
+            if (e is TimeoutCancellationException) {
+                val err = ConnectionOperationTimeoutException(
+                    "UPDATE_NICKNAME",
+                    "Updating nickname timed out. Please try again.",
+                    e
+                )
+                errorReporter(err, OperationType.UPDATE, "connections/${connection.id}")
+                Result.failure(err)
+            } else {
+                throw e
+            }
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "connections/${connection.id}")
+            errorReporter(e, OperationType.UPDATE, "connections/${connection.id}")
             Result.failure(e)
         }
     }
@@ -583,13 +1173,14 @@ class CopuleConnectRepository(
     suspend fun requestDisconnect(connection: PartnerConnection, senderName: String): Result<Unit> {
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             val nowMs = System.currentTimeMillis()
-            val connRef = db.collection("connections").document(connection.id)
+            val connRef = firestore.collection("connections").document(connection.id)
             val eventRef = connRef.collection("events").document()
             val targetUid = connection.partnerUidFor(uid)
             val cleanSender = senderName.ifBlank { "Partner" }.take(80)
 
-            val batch = db.batch()
+            val batch = firestore.batch()
             batch.update(
                 connRef,
                 mapOf(
@@ -616,12 +1207,28 @@ class CopuleConnectRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            batch.commit().await()
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "REQUEST_DISCONNECT",
+                timeoutMessage = "Disconnect request timed out. Please try again."
+            ) {
+                batch.commit().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
-            throw e
+            if (e is TimeoutCancellationException) {
+                val err = ConnectionOperationTimeoutException(
+                    "REQUEST_DISCONNECT",
+                    "Disconnect request timed out. Please try again.",
+                    e
+                )
+                errorReporter(err, OperationType.UPDATE, "connections/${connection.id}")
+                Result.failure(err)
+            } else {
+                throw e
+            }
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "connections/${connection.id}")
+            errorReporter(e, OperationType.UPDATE, "connections/${connection.id}")
             Result.failure(e)
         }
     }
@@ -633,19 +1240,28 @@ class CopuleConnectRepository(
     ): Result<Unit> {
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             require(connection.initiatorUid == uid) {
                 "Only the connected initiator account can approve or reject this request."
             }
             val nowMs = System.currentTimeMillis()
-            val connRef = db.collection("connections").document(connection.id)
+            val connRef = firestore.collection("connections").document(connection.id)
             val eventRef = connRef.collection("events").document()
             val cleanResponder = responderName.ifBlank { "Partner" }.take(80)
             val codeRef = if (approve && connection.ownerCode.isNotBlank()) {
-                db.collection("connectionCodes").document(connection.ownerCode)
+                firestore.collection("connectionCodes").document(connection.ownerCode)
             } else null
-            val codeSnap = codeRef?.get()?.await()
+            val codeSnap = if (codeRef != null) {
+                withBoundedTimeout(
+                    timeoutMs = timeouts.readTimeoutMs,
+                    stage = "RESPOND_DISCONNECT_READ_CODE",
+                    timeoutMessage = "Disconnect response timed out. Please try again."
+                ) {
+                    codeRef.get(Source.SERVER).await()
+                }
+            } else null
 
-            val batch = db.batch()
+            val batch = firestore.batch()
             if (approve) {
                 batch.update(
                     connRef,
@@ -659,14 +1275,15 @@ class CopuleConnectRepository(
                 if (codeRef != null && codeSnap != null && codeSnap.exists() &&
                     codeSnap.getString("activeOwnerInitiatorUid") == uid
                 ) {
-                    batch.update(
-                        codeRef,
-                        mapOf(
-                            "activeOwnerCount" to 0,
-                            "activeOwnerInitiatorUid" to null,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+                    val codeUpdates = mutableMapOf<String, Any?>(
+                        "activeOwnerCount" to 0,
+                        "activeOwnerInitiatorUid" to null,
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
+                    if (codeSnap.getTimestamp("createdAt") == null) {
+                        codeUpdates["createdAt"] = FieldValue.serverTimestamp()
+                    }
+                    batch.update(codeRef, codeUpdates)
                 }
             } else {
                 batch.update(
@@ -698,15 +1315,31 @@ class CopuleConnectRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
-            batch.commit().await()
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "RESPOND_DISCONNECT_BATCH",
+                timeoutMessage = "Disconnect response timed out. Please try again."
+            ) {
+                batch.commit().await()
+            }
             if (approve) {
                 cleanupConnectionEphemeralData(connection.id)
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
-            throw e
+            if (e is TimeoutCancellationException) {
+                val err = ConnectionOperationTimeoutException(
+                    "RESPOND_DISCONNECT",
+                    "Disconnect response timed out. Please try again.",
+                    e
+                )
+                errorReporter(err, OperationType.UPDATE, "connections/${connection.id}")
+                Result.failure(err)
+            } else {
+                throw e
+            }
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, "connections/${connection.id}")
+            errorReporter(e, OperationType.UPDATE, "connections/${connection.id}")
             Result.failure(e)
         }
     }
@@ -714,14 +1347,18 @@ class CopuleConnectRepository(
     suspend fun hasConnectionOnServer(requireActive: Boolean): Boolean {
         return try {
             val uid = requireUserId()
-            val snap = db.collection("connections")
-                .whereArrayContains("memberUids", uid)
-                .get()
-                .await()
-            if (requireActive) {
-                snap.documents.any { it.getString("status") == "ACTIVE" }
+            withBoundedTimeout(
+                timeoutMs = timeouts.readTimeoutMs,
+                stage = "HAS_CONNECTION_ON_SERVER",
+                timeoutMessage = "Checking connection status timed out."
+            ) {
+                gateway.hasConnectionOnServer(uid, requireActive)
+            }
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) {
+                false
             } else {
-                snap.documents.isNotEmpty()
+                throw e
             }
         } catch (_: Exception) {
             false
@@ -731,11 +1368,15 @@ class CopuleConnectRepository(
     // --- Ephemeral Relay Channel (Live Presence & On-Demand Telemetry) ---
 
     fun observeRelayPackets(connectionId: String, userId: String): Flow<List<RelayPacket>> = flow {
-        val uid = requireUserId()
-        check(uid == userId)
+        val uid = authProvider()
+        val firestore = db
+        if (uid == null || uid != userId || firestore == null) {
+            emit(emptyList())
+            return@flow
+        }
         val path = "connections/$connectionId/relay"
         emitAll(
-            db.collection("connections").document(connectionId).collection("relay")
+            firestore.collection("connections").document(connectionId).collection("relay")
                 .whereArrayContains("memberUids", uid)
                 .snapshots()
                 .map { snap ->
@@ -744,8 +1385,8 @@ class CopuleConnectRepository(
                 .catch { error ->
                     val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
                     if (fe == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fe ?: error, OperationType.LIST, path)
+                    if (authProvider() == uid) {
+                        errorReporter(fe ?: error, OperationType.LIST, path)
                     }
                     emit(emptyList())
                 }
@@ -780,7 +1421,8 @@ class CopuleConnectRepository(
                 permissionsMap = permissionsMap,
                 rewards = rewards
             )
-            val ref = db.collection("connections").document(connection.id)
+            val firestore = requireFirestore()
+            val ref = firestore.collection("connections").document(connection.id)
                 .collection("relay").document("presence_$uid")
             ref.set(
                 mapOf(
@@ -815,9 +1457,10 @@ class CopuleConnectRepository(
     suspend fun sendTelemetryRequestRelay(connection: PartnerConnection, category: String): Result<Unit> {
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             val targetUid = connection.partnerUidFor(uid)
             if (targetUid.isBlank() || targetUid == uid) return Result.success(Unit)
-            val ref = db.collection("connections").document(connection.id)
+            val ref = firestore.collection("connections").document(connection.id)
                 .collection("relay").document("req_${uid}_$category")
             ref.set(
                 mapOf(
@@ -854,11 +1497,12 @@ class CopuleConnectRepository(
         }
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             val targetUid = connection.partnerUidFor(uid)
             if (targetUid.isBlank() || targetUid == uid) return Result.success(Unit)
             val chunks = RelayJsonCodec.chunkPayload(jsonPayload)
             val batchId = "${category}_${System.currentTimeMillis()}"
-            val relayCol = db.collection("connections").document(connection.id).collection("relay")
+            val relayCol = firestore.collection("connections").document(connection.id).collection("relay")
             for ((idx, chunk) in chunks.withIndex()) {
                 val docId = if (chunks.size == 1 && !deterministicSingleDocId.isNullOrBlank()) {
                     deterministicSingleDocId
@@ -894,8 +1538,9 @@ class CopuleConnectRepository(
 
     suspend fun deleteRelayPacket(connectionId: String, packetId: String) {
         if (connectionId.isBlank() || packetId.isBlank()) return
+        val firestore = db ?: return
         try {
-            db.collection("connections").document(connectionId)
+            firestore.collection("connections").document(connectionId)
                 .collection("relay").document(packetId)
                 .delete().await()
         } catch (_: Exception) {
@@ -903,8 +1548,9 @@ class CopuleConnectRepository(
     }
 
     suspend fun cleanupConnectionEphemeralData(connectionId: String) {
-        val uid = auth.currentUser?.uid ?: return
-        val connRef = db.collection("connections").document(connectionId)
+        val uid = authProvider() ?: return
+        val firestore = db ?: return
+        val connRef = firestore.collection("connections").document(connectionId)
         try {
             val relayDocs = connRef.collection("relay").whereArrayContains("memberUids", uid).get().await()
             relayDocs.documents.forEach { doc ->
@@ -931,11 +1577,15 @@ class CopuleConnectRepository(
     // --- Ephemeral Messages Channel (Stored locally on device; deleted from Firestore on delivery/read) ---
 
     fun observeMessages(connectionId: String, userId: String): Flow<List<PartnerMessage>> = flow {
-        val uid = requireUserId()
-        check(uid == userId)
+        val uid = authProvider()
+        val firestore = db
+        if (uid == null || uid != userId || firestore == null) {
+            emit(emptyList())
+            return@flow
+        }
         val path = "connections/$connectionId/messages"
         emitAll(
-            db.collection("connections").document(connectionId).collection("messages")
+            firestore.collection("connections").document(connectionId).collection("messages")
                 .whereArrayContains("memberUids", uid)
                 .snapshots()
                 .map { snap ->
@@ -945,8 +1595,8 @@ class CopuleConnectRepository(
                 .catch { error ->
                     val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
                     if (fe == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fe ?: error, OperationType.LIST, path)
+                    if (authProvider() == uid) {
+                        errorReporter(fe ?: error, OperationType.LIST, path)
                     }
                     emit(emptyList())
                 }
@@ -958,7 +1608,8 @@ class CopuleConnectRepository(
         if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Message cannot be empty."))
         return try {
             val uid = requireUserId()
-            val ref = db.collection("connections").document(connection.id).collection("messages").document()
+            val firestore = requireFirestore()
+            val ref = firestore.collection("connections").document(connection.id).collection("messages").document()
             val safeName = senderName.take(80)
             val safeText = clean.take(1500)
             ref.set(
@@ -992,7 +1643,7 @@ class CopuleConnectRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "connections/${connection.id}/messages")
+            errorReporter(e, OperationType.CREATE, "connections/${connection.id}/messages")
             Result.failure(e)
         }
     }
@@ -1003,9 +1654,10 @@ class CopuleConnectRepository(
         timestampMs: Long = System.currentTimeMillis()
     ) {
         if (messageIds.isEmpty()) return
+        val firestore = db ?: return
         try {
             requireUserId()
-            val col = db.collection("connections").document(connectionId).collection("messages")
+            val col = firestore.collection("connections").document(connectionId).collection("messages")
             for (msgId in messageIds) {
                 try {
                     col.document(msgId).update(
@@ -1027,9 +1679,10 @@ class CopuleConnectRepository(
         timestampMs: Long = System.currentTimeMillis()
     ) {
         if (messages.isEmpty()) return
+        val firestore = db ?: return
         try {
             val uid = requireUserId()
-            val col = db.collection("connections").document(connectionId).collection("messages")
+            val col = firestore.collection("connections").document(connectionId).collection("messages")
             for (msg in messages) {
                 if (msg.senderId == uid) continue
                 val updates = mutableMapOf<String, Any>(
@@ -1055,9 +1708,10 @@ class CopuleConnectRepository(
         timestampMs: Long = System.currentTimeMillis()
     ) {
         if (messageIds.isEmpty()) return
+        val firestore = db ?: return
         try {
             requireUserId()
-            val col = db.collection("connections").document(connectionId).collection("messages")
+            val col = firestore.collection("connections").document(connectionId).collection("messages")
             for (msgId in messageIds) {
                 try {
                     col.document(msgId).update(
@@ -1076,8 +1730,9 @@ class CopuleConnectRepository(
 
     suspend fun deleteMessage(connectionId: String, messageId: String) {
         if (connectionId.isBlank() || messageId.isBlank()) return
+        val firestore = db ?: return
         try {
-            db.collection("connections").document(connectionId)
+            firestore.collection("connections").document(connectionId)
                 .collection("messages").document(messageId)
                 .delete().await()
         } catch (_: Exception) {
@@ -1087,11 +1742,15 @@ class CopuleConnectRepository(
     // --- Ephemeral Events Channel (Deleted immediately once delivered & saved locally) ---
 
     fun observeEvents(connectionId: String, userId: String): Flow<List<PartnerEvent>> = flow {
-        val uid = requireUserId()
-        check(uid == userId)
+        val uid = authProvider()
+        val firestore = db
+        if (uid == null || uid != userId || firestore == null) {
+            emit(emptyList())
+            return@flow
+        }
         val path = "connections/$connectionId/events"
         emitAll(
-            db.collection("connections").document(connectionId).collection("events")
+            firestore.collection("connections").document(connectionId).collection("events")
                 .whereArrayContains("memberUids", uid)
                 .snapshots()
                 .map { snap ->
@@ -1101,8 +1760,8 @@ class CopuleConnectRepository(
                 .catch { error ->
                     val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
                     if (fe == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        handleFirestoreError(fe ?: error, OperationType.LIST, path)
+                    if (authProvider() == uid) {
+                        errorReporter(fe ?: error, OperationType.LIST, path)
                     }
                     emit(emptyList())
                 }
@@ -1120,7 +1779,8 @@ class CopuleConnectRepository(
     ): Result<Unit> {
         return try {
             val uid = requireUserId()
-            val ref = db.collection("connections").document(connection.id).collection("events").document()
+            val firestore = requireFirestore()
+            val ref = firestore.collection("connections").document(connection.id).collection("events").document()
             val payload = mutableMapOf<String, Any>(
                 "connectionId" to connection.id,
                 "senderId" to uid,
@@ -1142,7 +1802,7 @@ class CopuleConnectRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "connections/${connection.id}/events")
+            errorReporter(e, OperationType.CREATE, "connections/${connection.id}/events")
             Result.failure(e)
         }
     }
@@ -1150,7 +1810,8 @@ class CopuleConnectRepository(
     suspend fun acknowledgeEvent(connectionId: String, eventId: String): Result<Unit> {
         return try {
             requireUserId()
-            db.collection("connections").document(connectionId)
+            val firestore = db ?: return Result.success(Unit)
+            firestore.collection("connections").document(connectionId)
                 .collection("events").document(eventId)
                 .delete().await()
             Result.success(Unit)
@@ -1170,8 +1831,9 @@ class CopuleConnectRepository(
     ): Result<String> {
         return try {
             val uid = requireUserId()
+            val firestore = requireFirestore()
             val targetUid = connection.partnerUidFor(uid)
-            val ref = db.collection("connections").document(connection.id)
+            val ref = firestore.collection("connections").document(connection.id)
                 .collection("fileTransfers").document()
             ref.set(
                 mapOf(
@@ -1194,15 +1856,20 @@ class CopuleConnectRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, "connections/${connection.id}/fileTransfers")
+            errorReporter(e, OperationType.CREATE, "connections/${connection.id}/fileTransfers")
             Result.failure(e)
         }
     }
 
     fun observeFileTransfer(connectionId: String, transferId: String): Flow<FileTransferRequest?> = flow {
-        val uid = requireUserId()
+        val uid = authProvider()
+        val firestore = db
+        if (uid == null || firestore == null) {
+            emit(null)
+            return@flow
+        }
         emitAll(
-            db.collection("connections").document(connectionId)
+            firestore.collection("connections").document(connectionId)
                 .collection("fileTransfers").document(transferId)
                 .snapshots()
                 .map { snap ->
@@ -1217,10 +1884,14 @@ class CopuleConnectRepository(
     }
 
     fun observePendingIncomingFileTransfers(connectionId: String, myUid: String): Flow<List<FileTransferRequest>> = flow {
-        val uid = requireUserId()
-        check(uid == myUid)
+        val uid = authProvider()
+        val firestore = db
+        if (uid == null || uid != myUid || firestore == null) {
+            emit(emptyList())
+            return@flow
+        }
         emitAll(
-            db.collection("connections").document(connectionId)
+            firestore.collection("connections").document(connectionId)
                 .collection("fileTransfers")
                 .whereArrayContains("memberUids", uid)
                 .snapshots()
@@ -1245,7 +1916,8 @@ class CopuleConnectRepository(
     ): Result<Unit> {
         return try {
             requireUserId()
-            val transferRef = db.collection("connections").document(connectionId)
+            val firestore = requireFirestore()
+            val transferRef = firestore.collection("connections").document(connectionId)
                 .collection("fileTransfers").document(transferId)
             transferRef.update(
                 mapOf(
@@ -1286,7 +1958,8 @@ class CopuleConnectRepository(
     suspend fun failFileTransfer(connectionId: String, transferId: String, errorMsg: String): Result<Unit> {
         return try {
             requireUserId()
-            db.collection("connections").document(connectionId)
+            val firestore = requireFirestore()
+            firestore.collection("connections").document(connectionId)
                 .collection("fileTransfers").document(transferId)
                 .update(
                     mapOf(
@@ -1310,7 +1983,8 @@ class CopuleConnectRepository(
     ): Result<List<String>> {
         return try {
             requireUserId()
-            val transferRef = db.collection("connections").document(connectionId)
+            val firestore = requireFirestore()
+            val transferRef = firestore.collection("connections").document(connectionId)
                 .collection("fileTransfers").document(transferId)
             val result = ArrayList<String>(chunkCount)
             for (i in 0 until chunkCount) {
@@ -1328,8 +2002,9 @@ class CopuleConnectRepository(
     }
 
     suspend fun cleanupFileTransfer(connectionId: String, transferId: String, chunkCount: Int) {
+        val firestore = db ?: return
         try {
-            val transferRef = db.collection("connections").document(connectionId)
+            val transferRef = firestore.collection("connections").document(connectionId)
                 .collection("fileTransfers").document(transferId)
             for (i in 0 until chunkCount) {
                 try {

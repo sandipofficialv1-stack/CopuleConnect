@@ -2,6 +2,7 @@ package com.example.ui.auth
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.util.Log
 import android.util.Patterns
 import androidx.compose.animation.AnimatedVisibility
@@ -157,6 +158,12 @@ fun attemptAutoSignIn(
     }
 }
 
+private tailrec fun Context.findActivityOrNull(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivityOrNull()
+    else -> null
+}
+
 fun onGoogleSignInClicked(
     context: Context,
     credentialManager: CredentialManager,
@@ -177,7 +184,7 @@ fun onGoogleSignInClicked(
         .build()
     scope.launch {
         try {
-            val activity = context as? Activity
+            val activity = context.findActivityOrNull()
                 ?: run {
                     onAuthError("Unable to launch sign-in from current context.")
                     return@launch

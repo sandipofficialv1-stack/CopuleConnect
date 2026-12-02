@@ -31,7 +31,25 @@ service cloud.firestore {
     }
 
     function isValidConnectionCode(code) {
+      return code is string && code.matches('^CC-[a-zA-Z0-9_\\-]{6,48}$');
+    }
+
+    function isValidModernConnectionCode(code) {
       return code is string && code.matches('^CC-[a-z0-9]{16,40}$');
+    }
+
+    function isCodeSlotFreeOrStale(codeData, candidateUid) {
+      return !('activeOwnerInitiatorUid' in codeData) ||
+             codeData.activeOwnerInitiatorUid == null ||
+             !(codeData.activeOwnerInitiatorUid is string) ||
+             codeData.activeOwnerInitiatorUid == '' ||
+             codeData.activeOwnerInitiatorUid == candidateUid ||
+             (('activeOwnerCount' in codeData) && codeData.activeOwnerCount == 0) ||
+             !('ownerUid' in codeData) ||
+             !(codeData.ownerUid is string) ||
+             !exists(/databases/$(database)/documents/connections/$(codeData.activeOwnerInitiatorUid + '_' + codeData.ownerUid)) ||
+             !('status' in get(/databases/$(database)/documents/connections/$(codeData.activeOwnerInitiatorUid + '_' + codeData.ownerUid)).data) ||
+             get(/databases/$(database)/documents/connections/$(codeData.activeOwnerInitiatorUid + '_' + codeData.ownerUid)).data.status != 'ACTIVE';
     }
 
     function isValidTimestamp(ts) {
@@ -185,7 +203,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'createdAt', 'updatedAt']) &&
                        isValidMinimalUserProfile(incoming()) &&
                        (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
-                       (!('connectionCode' in existing()) || !isValidConnectionCode(existing().connectionCode) || incoming().connectionCode == existing().connectionCode);
+                       (!('connectionCode' in existing()) || !isValidModernConnectionCode(existing().connectionCode) || incoming().connectionCode == existing().connectionCode);
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
 
@@ -222,19 +240,22 @@ service cloud.firestore {
                            (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt)
                          ) ||
                          (
-                           ('createdAt' in existing()) && existing().createdAt != null &&
-                           incoming().createdAt == existing().createdAt &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['activeOwnerCount', 'activeOwnerInitiatorUid', 'updatedAt']) &&
+                           (
+                             (('createdAt' in existing()) && existing().createdAt != null && incoming().createdAt == existing().createdAt) ||
+                             (!('createdAt' in existing()) || existing().createdAt == null)
+                           ) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'ownerName', 'updatedAt']) &&
+                           (
+                             !('ownerName' in existing()) ||
+                             !(existing().ownerName is string) ||
+                             existing().ownerName.size() == 0 ||
+                             incoming().ownerName == existing().ownerName
+                           ) &&
                            (
                              (
                                incoming().activeOwnerCount == 1 &&
                                incoming().activeOwnerInitiatorUid == request.auth.uid &&
-                               (
-                                 !('activeOwnerInitiatorUid' in existing()) ||
-                                 existing().activeOwnerInitiatorUid == null ||
-                                 existing().activeOwnerInitiatorUid == request.auth.uid ||
-                                 (('activeOwnerCount' in existing()) && existing().activeOwnerCount == 0)
-                               ) &&
+                               isCodeSlotFreeOrStale(existing(), request.auth.uid) &&
                                getAfter(/databases/$(database)/documents/connections/$(request.auth.uid + '_' + existing().ownerUid)).data.status == 'ACTIVE'
                              ) ||
                              (
@@ -253,7 +274,12 @@ service cloud.firestore {
     match /connections/{connectionId} {
       allow get: if isSignedIn() && isValidId(connectionId) && (
         (resource == null && isConnectionMemberId(connectionId)) ||
-        (resource != null && request.auth.uid in existing().memberUids)
+        (resource != null && (
+          ('memberUids' in existing() && request.auth.uid in existing().memberUids) ||
+          (isConnectionMemberId(connectionId) &&
+           (('initiatorUid' in existing() && existing().initiatorUid == request.auth.uid) ||
+            ('ownerUid' in existing() && existing().ownerUid == request.auth.uid)))
+        ))
       );
       allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
 
@@ -275,19 +301,17 @@ service cloud.firestore {
                        ]) &&
                        exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) &&
                        get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.ownerUid == incoming().ownerUid &&
-                       (
-                         !('activeOwnerInitiatorUid' in get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data) ||
-                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == null ||
-                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == incoming().initiatorUid ||
-                         (
-                           ('activeOwnerCount' in get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data) &&
-                           get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerCount == 0
-                         )
+                       isCodeSlotFreeOrStale(
+                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data,
+                         incoming().initiatorUid
                        );
 
       allow update: if isSignedIn() &&
                        isValidId(connectionId) &&
-                       request.auth.uid in existing().memberUids &&
+                       (
+                         ('memberUids' in existing() && request.auth.uid in existing().memberUids) ||
+                         (isConnectionMemberId(connectionId) && existing().initiatorUid == request.auth.uid)
+                       ) &&
                        isValidPartnerConnection(incoming()) &&
                        incoming().initiatorUid == existing().initiatorUid &&
                        incoming().ownerUid == existing().ownerUid &&
@@ -299,7 +323,10 @@ service cloud.firestore {
                            get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.ownerUid == existing().ownerUid
                          )
                        ) &&
-                       incoming().memberUids == existing().memberUids &&
+                       (
+                         incoming().memberUids == [existing().initiatorUid, existing().ownerUid] ||
+                         ('memberUids' in existing() && incoming().memberUids == existing().memberUids)
+                       ) &&
                        (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
                        (
                          incoming().status == existing().status ||
@@ -308,19 +335,31 @@ service cloud.firestore {
                        (
                          !(existing().status != 'ACTIVE' && incoming().status == 'ACTIVE') ||
                          !exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) ||
-                         !('activeOwnerInitiatorUid' in get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data) ||
-                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == null ||
-                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerInitiatorUid == existing().initiatorUid ||
-                         (
-                           ('activeOwnerCount' in get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data) &&
-                           get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.activeOwnerCount == 0
+                         isCodeSlotFreeOrStale(
+                           get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data,
+                           existing().initiatorUid
                          )
                        ) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly([
-                         'status', 'ownerCode', 'partnerNickname', 'ownerPartnerNickname', 'initiatorName', 'ownerName',
-                         'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
-                         'createdAt', 'updatedAt'
-                       ]);
+                       (
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'status', 'ownerCode', 'partnerNickname', 'ownerPartnerNickname', 'initiatorName', 'ownerName',
+                           'memberUids', 'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
+                           'createdAt', 'updatedAt'
+                         ]) ||
+                         (
+                           request.auth.uid == existing().initiatorUid &&
+                           incoming().keys().hasAll([
+                             'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
+                             'ownerCode', 'memberUids', 'status', 'createdAt', 'updatedAt'
+                           ]) &&
+                           incoming().keys().hasOnly([
+                             'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
+                             'ownerPartnerNickname', 'ownerCode', 'memberUids', 'status',
+                             'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
+                             'createdAt', 'updatedAt'
+                           ])
+                         )
+                       );
 
       allow delete: if isSignedIn() && isValidId(connectionId) && request.auth.uid in existing().memberUids;
 
