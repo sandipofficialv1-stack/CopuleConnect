@@ -260,7 +260,7 @@ class LocalRewardsStore private constructor(
         msgDeltaSec: Int = 0,
         ringDelta: Int = 0,
         adminDelta: Int = 0
-    ) = mutex.withLock {
+    ): Unit = mutex.withLock {
         val cur = readStateLocked()
         val nextApp = (cur.dailyAppUseSeconds + appDeltaSec.coerceAtLeast(0)).coerceAtMost(86_400)
         val nextFile = (cur.dailyFileManagerSeconds + fileDeltaSec.coerceAtLeast(0)).coerceAtMost(86_400)
@@ -273,7 +273,7 @@ class LocalRewardsStore private constructor(
             nextRing == cur.dailyRingSessionsCount &&
             nextAdmin == cur.dailyAdminLoginsCount
         ) {
-            return
+            return@withLock
         }
         writeStateLocked(
             cur.copy(
@@ -291,6 +291,38 @@ class LocalRewardsStore private constructor(
         if (_state.value != cur) {
             _state.value = cur
         }
+    }
+
+    suspend fun syncFromRemoteWallet(wallet: WalletState) = mutex.withLock {
+        val cur = readStateLocked()
+        val today = cur.dailyResetDay
+        val sameDay = wallet.dailyResetDay == today
+        val next = cur.copy(
+            lovePoints = wallet.balance.coerceIn(0, 1_000_000),
+            lovePointsExpiresAtMillis = wallet.lovePointsExpiresAtMillis.coerceAtLeast(0L),
+            starterClaimed = cur.starterClaimed || wallet.starterClaimed,
+            welcomeBonusClaimed = cur.welcomeBonusClaimed || wallet.welcomeBonusClaimed,
+            newConnectionMilestoneClaimed = cur.newConnectionMilestoneClaimed || wallet.newConnectionMilestoneClaimed,
+            connectPartnerMilestoneClaimed = cur.connectPartnerMilestoneClaimed || wallet.connectPartnerMilestoneClaimed,
+            dailyFileManagerSeconds = maxOf(cur.dailyFileManagerSeconds, if (sameDay) wallet.dailyFileManagerSeconds else 0),
+            dailyFileManagerClaimed = cur.dailyFileManagerClaimed || (sameDay && wallet.dailyFileManagerClaimed),
+            dailyRingSessionsCount = maxOf(cur.dailyRingSessionsCount, if (sameDay) wallet.dailyRingSessionsCount else 0),
+            dailyRingSessionsClaimed = cur.dailyRingSessionsClaimed || (sameDay && wallet.dailyRingSessionsClaimed),
+            dailyAdminLoginsCount = maxOf(cur.dailyAdminLoginsCount, if (sameDay) wallet.dailyAdminLoginsCount else 0),
+            dailyAdminLoginsClaimed = cur.dailyAdminLoginsClaimed || (sameDay && wallet.dailyAdminLoginsClaimed),
+            dailyAppUseSeconds = maxOf(cur.dailyAppUseSeconds, if (sameDay) wallet.dailyAppUseSeconds else 0),
+            dailyAppUseClaimed = cur.dailyAppUseClaimed || (sameDay && wallet.dailyAppUseClaimed),
+            dailyMessageSeconds = maxOf(cur.dailyMessageSeconds, if (sameDay) wallet.dailyMessageSeconds else 0),
+            dailyMessageClaimed = cur.dailyMessageClaimed || (sameDay && wallet.dailyMessageClaimed)
+        )
+        writeStateLocked(next)
+        prefs.edit().putBoolean("server_wallet_migrated", true).apply()
+    }
+
+    fun isServerWalletMigrated(): Boolean = prefs.getBoolean("server_wallet_migrated", false)
+
+    fun markServerWalletMigrated() {
+        prefs.edit().putBoolean("server_wallet_migrated", true).apply()
     }
 }
 

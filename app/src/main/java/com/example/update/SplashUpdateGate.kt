@@ -70,6 +70,7 @@ import com.example.ui.components.PremiumHeroBannerCard
 import com.example.ui.components.PremiumIconBadge
 import com.example.ui.components.PremiumProgressBar
 import com.example.ui.components.StatusPill
+import com.example.ui.screens.tripleFingerDoubleTapGesture
 import com.example.ui.theme.BgDeep
 import com.example.ui.theme.BorderBright
 import com.example.ui.theme.GreenActive
@@ -137,6 +138,7 @@ private enum class UpdateGateStage {
 
 @Composable
 fun SplashUpdateGate(
+    onOpenSuperAdminLogin: () -> Unit = {},
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
@@ -208,8 +210,10 @@ fun SplashUpdateGate(
             gateState = UpdateGateState.NoNetwork
             return@LaunchedEffect
         }
-        val versionRes = AppUpdateManager.fetchRemoteVersionComparison()
-        versionRes.onFailure { err ->
+        val decisionRes = AppUpdateManager.fetchUpdateDecision(context) { targetLabel ->
+            gateState = UpdateGateState.CheckingForUpdate(targetLabel)
+        }
+        decisionRes.onFailure { err ->
             if (!AppUpdateManager.isNetworkConnected(context)) {
                 gateState = UpdateGateState.NoNetwork
             } else {
@@ -218,29 +222,17 @@ fun SplashUpdateGate(
                     message = err.localizedMessage ?: "Unable to verify app version right now."
                 )
             }
-        }.onSuccess { (cmp, remoteLabel) ->
-            when {
-                cmp == 0 -> {
+        }.onSuccess { decision ->
+            when (decision) {
+                UpdateDecision.UpToDate -> {
                     gateState = UpdateGateState.Passed
                 }
-                cmp < 0 -> {
-                    gateState = UpdateGateState.OutOfDate(
-                        remoteVersion = remoteLabel,
-                        installedVersion = "v${BuildConfig.VERSION_NAME}"
+                is UpdateDecision.UpdateReady -> {
+                    gateState = UpdateGateState.UpdateAvailable(
+                        info = decision.info,
+                        isMandatory = decision.isMandatory,
+                        releaseNotes = decision.releaseNotes
                     )
-                }
-                else -> {
-                    gateState = UpdateGateState.CheckingForUpdate(remoteLabel)
-                    val pkgRes = AppUpdateManager.fetchUpdatePackageInfo(remoteLabel)
-                    pkgRes.onSuccess { info ->
-                        gateState = UpdateGateState.UpdateAvailable(info)
-                    }.onFailure { err ->
-                        gateState = UpdateGateState.Error(
-                            title = "Update Lookup Failed",
-                            message = err.localizedMessage ?: "Could not load update package information.",
-                            retryDownloadsStep = false
-                        )
-                    }
                 }
             }
         }
@@ -343,6 +335,7 @@ fun SplashUpdateGate(
                     .fillMaxSize()
                     .background(BgDeep)
                     .safeDrawingPadding()
+                    .tripleFingerDoubleTapGesture(onOpenSuperAdminLogin)
                     .padding(horizontal = 20.dp, vertical = 24.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -491,18 +484,25 @@ fun SplashUpdateGate(
                                         )
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
-                                                text = "Update Available",
+                                                text = if (availState.isMandatory) "Required Update" else "Update Available",
                                                 style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                                                 color = TextPrimary
                                             )
                                             Text(
-                                                text = "New CopuleConnect version is ready",
+                                                text = if (availState.isMandatory) {
+                                                    "Mandatory CoupleConnect upgrade"
+                                                } else {
+                                                    "New recommended version ready"
+                                                },
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = TextSecondary
                                             )
                                         }
                                     }
-                                    StatusPill(text = info.remoteVersion, tone = PillTone.ROSE)
+                                    StatusPill(
+                                        text = info.remoteVersion,
+                                        tone = if (availState.isMandatory) PillTone.RED else PillTone.ROSE
+                                    )
                                 }
                             }
 
@@ -511,22 +511,50 @@ fun SplashUpdateGate(
                                 InfoKeyValueRow("File Size", info.fileSizeFormatted, valueColor = PinkPrimary)
                                 InfoKeyValueRow("Current Version", "v${BuildConfig.VERSION_NAME}")
                                 InfoKeyValueRow("New Version", info.remoteVersion, valueColor = GreenActive)
+                                InfoKeyValueRow(
+                                    "Update Mode",
+                                    if (availState.isMandatory) "Mandatory" else "Optional",
+                                    valueColor = if (availState.isMandatory) RedAlert else GreenActive
+                                )
+                                if (availState.releaseNotes.isNotBlank()) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        text = "What's New:",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = PinkPrimary
+                                    )
+                                    Text(
+                                        text = availState.releaseNotes,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary
+                                    )
+                                }
 
                                 Spacer(Modifier.height(4.dp))
 
                                 GradientPinkButton(
-                                    text = "Update",
+                                    text = "Update Now",
                                     icon = Icons.Rounded.SystemUpdate,
                                     onClick = { startDownload(info) },
                                     testTag = "update_start_download_btn"
                                 )
-                                OutlinedRoseButton(
-                                    text = "Close",
-                                    icon = Icons.Rounded.Close,
-                                    onClick = { closeApplication(context) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    testTag = "update_decline_close_btn"
-                                )
+                                if (!availState.isMandatory) {
+                                    OutlinedRoseButton(
+                                        text = "Update Later",
+                                        icon = Icons.Rounded.Refresh,
+                                        onClick = { gateState = UpdateGateState.Passed },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        testTag = "update_later_btn"
+                                    )
+                                } else {
+                                    OutlinedRoseButton(
+                                        text = "Close",
+                                        icon = Icons.Rounded.Close,
+                                        onClick = { closeApplication(context) },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        testTag = "update_decline_close_btn"
+                                    )
+                                }
                             }
                         }
 

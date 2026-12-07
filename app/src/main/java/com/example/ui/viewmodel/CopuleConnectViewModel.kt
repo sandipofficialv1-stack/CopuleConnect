@@ -3,9 +3,13 @@ package com.example.ui.viewmodel
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.AppBannerRecord
+import com.example.data.ApplicationSettingsConfig
 import com.example.data.ConnectionLog
 import com.example.data.CopuleConnectRepository
 import com.example.data.DailyTaskReward
+import com.example.data.DynamicRewardRule
+import com.example.data.DynamicSubscriptionPackage
 import com.example.data.FirestoreQuotaGuard
 import com.example.data.LivePartnerStateHub
 import com.example.data.LocalChatStore
@@ -13,13 +17,22 @@ import com.example.data.LocalRewardsStore
 import com.example.data.PartnerConnection
 import com.example.data.PartnerEvent
 import com.example.data.PartnerMessage
+import com.example.data.PaymentRequestRecord
 import com.example.data.PendingUsageBuffer
 import com.example.data.RelayJsonCodec
 import com.example.data.SharedFileEntry
+import com.example.data.SubscriptionTier
+import com.example.data.SupportTicketMessageRecord
+import com.example.data.SupportTicketRecord
 import com.example.data.TelemetryBundle
 import com.example.data.UiState
+import com.example.data.UpcomingFeatureConfig
+import com.example.data.UserNotificationRecord
 import com.example.data.UserProfile
+import com.example.data.UserSubscriptionRecord
+import com.example.data.WalletAndRewardsRepository
 import com.example.device.AppForegroundTracker
+import com.example.device.CoupleConnectFcmManager
 import com.example.device.DeviceTelemetryCollector
 import com.example.device.HandledEventsTracker
 import com.example.device.HeartbeatSnapshot
@@ -105,6 +118,62 @@ class CopuleConnectViewModel internal constructor(
     private val notificationHelper = PartnerNotificationHelper(appContext)
     private val rewardsStore = LocalRewardsStore.get(appContext, authSession.uid)
     private val chatStore = LocalChatStore.get(appContext, authSession.uid)
+    private val walletRepo: WalletAndRewardsRepository? = repository.createWalletRepositoryIfAvailable()
+
+    val appSettings: StateFlow<ApplicationSettingsConfig> =
+        (walletRepo?.observeApplicationSettings() ?: flowOf(ApplicationSettingsConfig()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ApplicationSettingsConfig())
+
+    val upcomingFeatures: StateFlow<List<UpcomingFeatureConfig>> =
+        (walletRepo?.observeUpcomingFeatures() ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val dynamicPackages: StateFlow<List<DynamicSubscriptionPackage>> =
+        (walletRepo?.observeDynamicPackages() ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val dynamicRewards: StateFlow<List<DynamicRewardRule>> =
+        (walletRepo?.observeDynamicRewards() ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val userNotifications: StateFlow<List<UserNotificationRecord>> =
+        (walletRepo?.observeUserNotifications(authSession.uid) ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val myPaymentRequests: StateFlow<List<PaymentRequestRecord>> =
+        (walletRepo?.observeMyPaymentRequests(authSession.uid) ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val appBanners: StateFlow<List<AppBannerRecord>> =
+        (walletRepo?.observeAppBanners() ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val mySubscriptions: StateFlow<List<UserSubscriptionRecord>> =
+        (walletRepo?.observeMySubscriptions(authSession.uid) ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val mySupportTickets: StateFlow<List<SupportTicketRecord>> =
+        (walletRepo?.observeMySupportTickets(authSession.uid) ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _selectedSupportTicketId = MutableStateFlow<String?>(null)
+    val selectedSupportTicketId: StateFlow<String?> = _selectedSupportTicketId.asStateFlow()
+
+    val activeTicketMessages: StateFlow<List<SupportTicketMessageRecord>> = _selectedSupportTicketId
+        .flatMapLatest { ticketId ->
+            val repo = walletRepo
+            if (repo == null || ticketId.isNullOrBlank()) flowOf(emptyList())
+            else repo.observeSupportTicketMessages(ticketId)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val bannerPrefs by lazy {
+        appContext.getSharedPreferences("dismissed_banners_${authSession.uid}", Context.MODE_PRIVATE)
+    }
+    private val _dismissedBannerIds = MutableStateFlow<Set<String>>(
+        runCatching { bannerPrefs.getStringSet("ids", emptySet())?.toSet() ?: emptySet() }.getOrDefault(emptySet())
+    )
+    val dismissedBannerIds: StateFlow<Set<String>> = _dismissedBannerIds.asStateFlow()
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val events = _events.asSharedFlow()
@@ -363,12 +432,16 @@ class CopuleConnectViewModel internal constructor(
     init {
         if (startBackgroundService) {
             notificationHelper.ensureChannels()
+            CoupleConnectFcmManager.ensureChannels(appContext)
             PartnerSyncService.start(appContext)
         }
         profileEnsureJob = injectedProfileEnsureJob ?: viewModelScope.launch {
             try {
                 rewardsStore.ensureDailyFresh()
                 ensureProfileWithRetry()
+                runCatching {
+                    CoupleConnectFcmManager.syncCurrentTokenForUserAndAdmin(appContext)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -411,6 +484,21 @@ class CopuleConnectViewModel internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+            }
+        }
+
+        if (walletRepo != null && injectedProfileEnsureJob == null) {
+            viewModelScope.launch {
+                try {
+                    walletRepo.observeWallet(authSession.uid).collect { remoteWallet ->
+                        if (remoteWallet != null) {
+                            rewardsStore.syncFromRemoteWallet(remoteWallet)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
             }
         }
 
@@ -553,7 +641,21 @@ class CopuleConnectViewModel internal constructor(
             if (res.isSuccess) {
                 _lastEnsureLocalSyncMs.value = System.currentTimeMillis()
                 _profileSyncError.value = null
-                return res.getOrNull()
+                var resolved = res.getOrNull()
+                val activeWalletRepo = walletRepo
+                if (activeWalletRepo != null && resolved != null) {
+                    if (resolved.uidNumber == null) {
+                        val uidNumRes = activeWalletRepo.ensureNumericUid(authSession.uid, authSession.email)
+                        val allocated = uidNumRes.getOrNull()
+                        if (allocated != null) {
+                            resolved = resolved.copy(uidNumber = allocated)
+                        }
+                    }
+                    runCatching {
+                        activeWalletRepo.syncAndMigrateWallet(authSession.uid, rewardsStore)
+                    }
+                }
+                return resolved
             }
             lastError = res.exceptionOrNull()
             if (attempt < maxAttempts - 1) {
@@ -1018,7 +1120,10 @@ class CopuleConnectViewModel internal constructor(
             _isBusy.value = true
             try {
                 repository.sendEvent(conn, myName, targetUid, "NUDGE", cleanText)
-                    .onSuccess { _events.tryEmit("Nudge popup sent to ${conn.partnerDisplayNameFor(authSession.uid)}!") }
+                    .onSuccess { sentEvt ->
+                        chatStore.upsertEvents(conn.id, listOf(sentEvt))
+                        _events.tryEmit("Nudge popup sent to ${conn.partnerDisplayNameFor(authSession.uid)}!")
+                    }
                     .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to send nudge.") }
             } finally {
                 _isBusy.value = false
@@ -1048,7 +1153,8 @@ class CopuleConnectViewModel internal constructor(
                 payloadText = "$myName is ringing your phone!",
                 respectDeviceMode = respectPartnerMode
             )
-                .onSuccess {
+                .onSuccess { sentEvt ->
+                    chatStore.upsertEvents(conn.id, listOf(sentEvt))
                     _events.tryEmit("Ringing $partnerDisplay (max 2m)...")
                     rewardsStore.incrementCounters(ringDelta = 1)
                     outgoingRingTimeoutJob?.cancel()
@@ -1077,6 +1183,7 @@ class CopuleConnectViewModel internal constructor(
         _ringStatusMessage.value = statusMessage
         viewModelScope.launch {
             repository.sendEvent(conn, myName, targetUid, "RING_STOP", statusMessage)
+                .onSuccess { sentEvt -> chatStore.upsertEvents(conn.id, listOf(sentEvt)) }
             startCooldownTimer()
         }
     }
@@ -1151,7 +1258,8 @@ class CopuleConnectViewModel internal constructor(
             _isBusy.value = true
             try {
                 repository.sendEvent(conn, myName, targetUid, "OPEN_LINK", "Opening $normalized", url = normalized)
-                    .onSuccess {
+                    .onSuccess { sentEvt ->
+                        chatStore.upsertEvents(conn.id, listOf(sentEvt))
                         _events.tryEmit("Link sent to open on ${conn.partnerDisplayNameFor(authSession.uid)}'s device!")
                     }
                     .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to send link.") }
@@ -1178,14 +1286,23 @@ class CopuleConnectViewModel internal constructor(
             _claimingRewardKey.value = "starterClaimed"
             try {
                 rewardsStore.ensureDailyFresh()
-                rewardsStore.claimMilestone(
+                val res = rewardsStore.claimMilestone(
                     claimField = "starterClaimed",
                     addedPoints = 60,
                     alreadyClaimedMessage = "Starter 2-day bonus already claimed."
-                ).onSuccess {
+                )
+                if (res.isSuccess) {
+                    walletRepo?.claimRewardTransaction(
+                        uid = authSession.uid,
+                        rewardKey = "STARTER_BUNDLE",
+                        dayKey = "once",
+                        coins = 60,
+                        expiryDays = 2,
+                        walletFlagField = "starterClaimed"
+                    )?.onSuccess { updated -> rewardsStore.syncFromRemoteWallet(updated) }
                     _events.tryEmit("Claimed +60 Love Points (2 Days Free)!")
-                }.onFailure {
-                    _events.tryEmit(it.localizedMessage ?: "Starter 2-day bonus already claimed.")
+                } else {
+                    _events.tryEmit(res.exceptionOrNull()?.localizedMessage ?: "Starter 2-day bonus already claimed.")
                 }
             } finally {
                 _claimingRewardKey.value = null
@@ -1199,14 +1316,23 @@ class CopuleConnectViewModel internal constructor(
             _claimingRewardKey.value = "welcomeBonusClaimed"
             try {
                 rewardsStore.ensureDailyFresh()
-                rewardsStore.claimMilestone(
+                val res = rewardsStore.claimMilestone(
                     claimField = "welcomeBonusClaimed",
                     addedPoints = 20,
                     alreadyClaimedMessage = "Welcome Bonus already claimed."
-                ).onSuccess {
+                )
+                if (res.isSuccess) {
+                    walletRepo?.claimRewardTransaction(
+                        uid = authSession.uid,
+                        rewardKey = "WELCOME_BONUS",
+                        dayKey = "once",
+                        coins = 20,
+                        expiryDays = 7,
+                        walletFlagField = "welcomeBonusClaimed"
+                    )?.onSuccess { updated -> rewardsStore.syncFromRemoteWallet(updated) }
                     _events.tryEmit("Claimed +20 Love Points Welcome Bonus!")
-                }.onFailure {
-                    _events.tryEmit(it.localizedMessage ?: "Welcome Bonus already claimed.")
+                } else {
+                    _events.tryEmit(res.exceptionOrNull()?.localizedMessage ?: "Welcome Bonus already claimed.")
                 }
             } finally {
                 _claimingRewardKey.value = null
@@ -1230,14 +1356,23 @@ class CopuleConnectViewModel internal constructor(
                     _events.tryEmit("Connect with a partner first to unlock New Connection!")
                     return@launch
                 }
-                rewardsStore.claimMilestone(
+                val res = rewardsStore.claimMilestone(
                     claimField = "newConnectionMilestoneClaimed",
                     addedPoints = 30,
                     alreadyClaimedMessage = "New Connection Milestone already claimed."
-                ).onSuccess {
+                )
+                if (res.isSuccess) {
+                    walletRepo?.claimRewardTransaction(
+                        uid = authSession.uid,
+                        rewardKey = "NEW_CONNECTION_MILESTONE",
+                        dayKey = "once",
+                        coins = 30,
+                        expiryDays = 7,
+                        walletFlagField = "newConnectionMilestoneClaimed"
+                    )?.onSuccess { updated -> rewardsStore.syncFromRemoteWallet(updated) }
                     _events.tryEmit("Claimed +30 Love Points New Connection Milestone!")
-                }.onFailure {
-                    _events.tryEmit(it.localizedMessage ?: "Failed to claim New Connection Milestone.")
+                } else {
+                    _events.tryEmit(res.exceptionOrNull()?.localizedMessage ?: "Failed to claim New Connection Milestone.")
                 }
             } finally {
                 _claimingRewardKey.value = null
@@ -1261,14 +1396,23 @@ class CopuleConnectViewModel internal constructor(
                     _events.tryEmit("Maintain an active partner link to unlock Connect Partner!")
                     return@launch
                 }
-                rewardsStore.claimMilestone(
+                val res = rewardsStore.claimMilestone(
                     claimField = "connectPartnerMilestoneClaimed",
                     addedPoints = 10,
                     alreadyClaimedMessage = "Connect Partner Milestone already claimed."
-                ).onSuccess {
+                )
+                if (res.isSuccess) {
+                    walletRepo?.claimRewardTransaction(
+                        uid = authSession.uid,
+                        rewardKey = "CONNECT_PARTNER_MILESTONE",
+                        dayKey = "once",
+                        coins = 10,
+                        expiryDays = 7,
+                        walletFlagField = "connectPartnerMilestoneClaimed"
+                    )?.onSuccess { updated -> rewardsStore.syncFromRemoteWallet(updated) }
                     _events.tryEmit("Claimed +10 Love Points Connect Partner Milestone!")
-                }.onFailure {
-                    _events.tryEmit(it.localizedMessage ?: "Failed to claim Connect Partner Milestone.")
+                } else {
+                    _events.tryEmit(res.exceptionOrNull()?.localizedMessage ?: "Failed to claim Connect Partner Milestone.")
                 }
             } finally {
                 _claimingRewardKey.value = null
@@ -1282,13 +1426,21 @@ class CopuleConnectViewModel internal constructor(
             _claimingRewardKey.value = task.claimedField
             try {
                 rewardsStore.ensureDailyFresh()
-                rewardsStore.claimDailyTask(task)
-                    .onSuccess {
-                        _events.tryEmit("Claimed +${task.rewardPoints} Love Points for ${task.title}!")
-                    }
-                    .onFailure {
-                        _events.tryEmit(it.localizedMessage ?: "Complete ${task.title} before claiming.")
-                    }
+                val res = rewardsStore.claimDailyTask(task)
+                if (res.isSuccess) {
+                    val today = LocalRewardsStore.todayKey()
+                    walletRepo?.claimRewardTransaction(
+                        uid = authSession.uid,
+                        rewardKey = task.name,
+                        dayKey = today,
+                        coins = task.rewardPoints,
+                        expiryDays = 2,
+                        walletFlagField = task.claimedField
+                    )?.onSuccess { updated -> rewardsStore.syncFromRemoteWallet(updated) }
+                    _events.tryEmit("Claimed +${task.rewardPoints} Love Points for ${task.title}!")
+                } else {
+                    _events.tryEmit(res.exceptionOrNull()?.localizedMessage ?: "Complete ${task.title} before claiming.")
+                }
             } finally {
                 _claimingRewardKey.value = null
             }
@@ -1366,5 +1518,169 @@ class CopuleConnectViewModel internal constructor(
 
     fun notifyMessage(msg: String) {
         _events.tryEmit(msg)
+    }
+
+    fun refreshCategoryTelemetry(category: String) {
+        requestPartnerTelemetry(category, force = true)
+        _events.tryEmit("Refreshing partner $category data...")
+    }
+
+    fun submitPaymentRequest(
+        tier: SubscriptionTier,
+        paymentMethod: String,
+        transactionRef: String,
+        senderPhone: String
+    ) {
+        val repo = walletRepo
+        if (repo == null) {
+            _events.tryEmit("Database unavailable.")
+            return
+        }
+        val cleanMethod = paymentMethod.trim()
+        if (cleanMethod != "bKash" && cleanMethod != "Nagad") {
+            _events.tryEmit("Only bKash or Nagad Send Money is accepted.")
+            return
+        }
+        val cleanRef = transactionRef.trim()
+        if (cleanRef.isEmpty()) {
+            _events.tryEmit("Please enter transaction ID / reference.")
+            return
+        }
+        val profile = (userProfileState.value as? UiState.Success)?.data
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                repo.submitPaymentRequest(
+                    uid = authSession.uid,
+                    userEmail = authSession.email ?: profile?.email.orEmpty(),
+                    uidNumber = profile?.uidNumber,
+                    tier = tier,
+                    paymentMethod = cleanMethod,
+                    transactionRef = cleanRef,
+                    senderPhone = senderPhone
+                ).onSuccess {
+                    _events.tryEmit("Payment request submitted! Awaiting Super Admin verification.")
+                }.onFailure {
+                    _events.tryEmit(it.localizedMessage ?: "Failed to submit payment request.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun dismissBanner(bannerId: String) {
+        if (bannerId.isBlank()) return
+        val next = _dismissedBannerIds.value + bannerId
+        _dismissedBannerIds.value = next
+        runCatching {
+            bannerPrefs.edit().putStringSet("ids", next).apply()
+        }
+    }
+
+    fun selectSupportTicket(ticketId: String?) {
+        _selectedSupportTicketId.value = ticketId
+    }
+
+    fun submitSupportTicket(subject: String, message: String, category: String = "GENERAL") {
+        val repo = walletRepo ?: return
+        if (subject.trim().isEmpty() || message.trim().isEmpty()) {
+            _events.tryEmit("Enter both subject and message.")
+            return
+        }
+        val profile = (userProfileState.value as? UiState.Success)?.data
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                repo.submitSupportTicket(
+                    uid = authSession.uid,
+                    userEmail = authSession.email ?: profile?.email.orEmpty(),
+                    uidNumber = profile?.uidNumber,
+                    subject = subject,
+                    message = message,
+                    category = category
+                ).onSuccess { ticketId ->
+                    _selectedSupportTicketId.value = ticketId
+                    _events.tryEmit("Support ticket submitted!")
+                }.onFailure {
+                    _events.tryEmit(it.localizedMessage ?: "Failed to submit support ticket.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun sendSupportTicketMessage(ticketId: String, message: String) {
+        val repo = walletRepo ?: return
+        if (ticketId.isBlank() || message.trim().isEmpty()) return
+        val profile = (userProfileState.value as? UiState.Success)?.data
+        val senderName = profile?.displayName?.ifBlank { authSession.displayName ?: "User" }
+            ?: (authSession.displayName ?: "User")
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                repo.sendUserSupportReply(
+                    uid = authSession.uid,
+                    senderName = senderName,
+                    ticketId = ticketId,
+                    message = message
+                ).onSuccess {
+                    _events.tryEmit("Reply sent to Super Admin Support.")
+                }.onFailure {
+                    _events.tryEmit(it.localizedMessage ?: "Failed to send support reply.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun toggleSupportTicketClosed(ticketId: String, reopen: Boolean) {
+        val repo = walletRepo ?: return
+        if (ticketId.isBlank()) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                repo.closeOrReopenSupportTicket(
+                    uid = authSession.uid,
+                    ticketId = ticketId,
+                    reopen = reopen
+                ).onSuccess {
+                    _events.tryEmit(if (reopen) "Ticket reopened." else "Ticket closed (retained 24h).")
+                }.onFailure {
+                    _events.tryEmit(it.localizedMessage ?: "Failed to update ticket status.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun markNotificationRead(notifId: String) {
+        viewModelScope.launch {
+            walletRepo?.markNotificationRead(notifId)
+        }
+    }
+
+    /**
+     * Cleanly disconnects all active partner links owned or initiated by this user before signing out,
+     * notifying partners and freeing connection code slots safely inside NonCancellable.
+     */
+    fun signOutCleanly(onComplete: () -> Unit) {
+        val profile = (userProfileState.value as? UiState.Success)?.data
+        val senderName = profile?.displayName?.ifBlank { authSession.displayName ?: "Partner" }
+            ?: (authSession.displayName ?: "Partner")
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                withTimeoutOrNull(4_500L) {
+                    repository.disconnectAllOnSignOut(senderName)
+                }
+            } finally {
+                _isBusy.value = false
+                onComplete()
+            }
+        }
     }
 }

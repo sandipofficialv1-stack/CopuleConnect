@@ -342,6 +342,11 @@ class CopuleConnectRepository private constructor(
         )
     )
 
+    fun createWalletRepositoryIfAvailable(): WalletAndRewardsRepository? =
+        db?.let { WalletAndRewardsRepository(it, authProvider) }
+
+    internal fun firestoreOrNull(): FirebaseFirestore? = db
+
     private fun requireUserId(): String {
         return authProvider()?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("Please sign in to continue.")
@@ -484,7 +489,10 @@ class CopuleConnectRepository private constructor(
                 )
             } else {
                 val raw = snap.data
-                val minimalKeys = setOf("userId", "displayName", "email", "connectionCode", "createdAt", "updatedAt")
+                val minimalKeys = setOf(
+                    "userId", "displayName", "email", "connectionCode",
+                    "uidNumber", "accountStatus", "createdAt", "updatedAt"
+                )
                 val hasLegacyExtraFields = raw.keys.any { it !in minimalKeys }
                 if (hasLegacyExtraFields) {
                     rewardsStore.migrateFromLegacyFirestoreMap(raw)
@@ -493,6 +501,8 @@ class CopuleConnectRepository private constructor(
                 val existingDisplayName = (raw["displayName"] as? String).orEmpty()
                 val existingEmail = (raw["email"] as? String).orEmpty()
                 val existingCode = (raw["connectionCode"] as? String).orEmpty()
+                val existingUidNumber = (raw["uidNumber"] as? Number)?.toLong()?.takeIf { it >= 100_000L }
+                val existingAccountStatus = (raw["accountStatus"] as? String)?.takeIf { it.isNotBlank() } ?: "ACTIVE"
                 val existingCreatedAt = raw["createdAt"] as? Timestamp
 
                 val effectiveCode = existingCode.takeIf { codeRegex.matches(it) } ?: generateConnectionCode()
@@ -543,7 +553,10 @@ class CopuleConnectRepository private constructor(
                             "connectionCode" to effectiveCode,
                             "createdAt" to (existingCreatedAt ?: FieldValue.serverTimestamp()),
                             "updatedAt" to FieldValue.serverTimestamp()
-                        )
+                        ).apply {
+                            if (existingUidNumber != null) put("uidNumber", existingUidNumber)
+                            if (raw.containsKey("accountStatus")) put("accountStatus", existingAccountStatus)
+                        }
                     } else null
 
                     val codePayload = if (!codeSnap.exists || (codeSnap.getString("ownerUid") == uid && codeNeedsSet)) {
@@ -595,6 +608,8 @@ class CopuleConnectRepository private constructor(
                         email = effectiveEmail,
                         signInMethod = signInMethod,
                         connectionCode = effectiveCode,
+                        uidNumber = existingUidNumber,
+                        accountStatus = existingAccountStatus,
                         heartbeat = heartbeat,
                         rewards = rewards
                     )
@@ -631,6 +646,8 @@ class CopuleConnectRepository private constructor(
         email: String,
         signInMethod: String,
         connectionCode: String,
+        uidNumber: Long? = null,
+        accountStatus: String = "ACTIVE",
         heartbeat: HeartbeatSnapshot,
         rewards: LocalRewardsState
     ): UserProfile {
@@ -642,6 +659,8 @@ class CopuleConnectRepository private constructor(
             email = email,
             signInMethod = signInMethod,
             connectionCode = connectionCode,
+            uidNumber = uidNumber,
+            accountStatus = accountStatus,
             lovePoints = rewards.lovePoints,
             lovePointsExpiresAtMillis = rewards.lovePointsExpiresAtMillis,
             starterClaimed = rewards.starterClaimed,
@@ -1365,6 +1384,57 @@ class CopuleConnectRepository private constructor(
         }
     }
 
+    /**
+     * Cleanly disconnects every active connection owned or initiated by this user prior to sign-out,
+     * releases `connectionCodes` slots, and sends a SYSTEM notice event to the connected partner.
+     */
+    suspend fun disconnectAllOnSignOut(senderName: String) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            val uid = authProvider() ?: return@withContext
+            val firestore = db ?: return@withContext
+            try {
+                val activeSnaps = withTimeoutOrNull(4_000L) {
+                    firestore.collection("connections")
+                        .whereArrayContains("memberUids", uid)
+                        .get()
+                        .await()
+                } ?: return@withContext
+
+                val activeConns = activeSnaps.toObjects(PartnerConnection::class.java)
+                    .filter { it.isActive() }
+                for (conn in activeConns) {
+                    val targetUid = conn.partnerUidFor(uid)
+                    if (conn.initiatorUid == uid) {
+                        runCatching {
+                            sendEvent(
+                                connection = conn,
+                                senderName = senderName.ifBlank { "Partner" },
+                                targetUid = targetUid,
+                                eventType = "SYSTEM",
+                                payloadText = "${senderName.ifBlank { "Partner" }} logged out and disconnected."
+                            )
+                        }
+                        runCatching { setConnectionStatus(conn, active = false) }
+                    } else if (conn.ownerUid == uid) {
+                        runCatching {
+                            sendEvent(
+                                connection = conn,
+                                senderName = senderName.ifBlank { "Partner" },
+                                targetUid = targetUid,
+                                eventType = "SYSTEM",
+                                payloadText = "${senderName.ifBlank { "Partner" }} signed out from this device."
+                            )
+                        }
+                        if (conn.ownerCode.isNotBlank()) {
+                            runCatching { updateConnectionCodeOwnerStatus(conn.ownerCode, 0, null) }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     // --- Ephemeral Relay Channel (Live Presence & On-Demand Telemetry) ---
 
     fun observeRelayPackets(connectionId: String, userId: String): Flow<List<RelayPacket>> = flow {
@@ -1776,29 +1846,49 @@ class CopuleConnectRepository private constructor(
         payloadText: String,
         url: String? = null,
         respectDeviceMode: Boolean = false
-    ): Result<Unit> {
+    ): Result<PartnerEvent> {
         return try {
             val uid = requireUserId()
             val firestore = requireFirestore()
             val ref = firestore.collection("connections").document(connection.id).collection("events").document()
+            val safeName = senderName.take(80)
+            val safePayload = payloadText.take(500)
+            val safeUrl = url?.takeIf { it.isNotBlank() }?.take(500)
             val payload = mutableMapOf<String, Any>(
                 "connectionId" to connection.id,
                 "senderId" to uid,
-                "senderName" to senderName.take(80),
+                "senderName" to safeName,
                 "targetUid" to targetUid,
                 "memberUids" to connection.memberUids,
                 "eventType" to eventType,
-                "payloadText" to payloadText.take(500),
+                "payloadText" to safePayload,
                 "respectDeviceMode" to respectDeviceMode,
                 "acknowledged" to false,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
-            if (!url.isNullOrBlank()) {
-                payload["url"] = url.take(500)
+            if (safeUrl != null) {
+                payload["url"] = safeUrl
             }
             ref.set(payload).await()
-            Result.success(Unit)
+            val nowTs = Timestamp.now()
+            Result.success(
+                PartnerEvent(
+                    id = ref.id,
+                    connectionId = connection.id,
+                    senderId = uid,
+                    senderName = safeName,
+                    targetUid = targetUid,
+                    memberUids = connection.memberUids,
+                    eventType = eventType,
+                    payloadText = safePayload,
+                    url = safeUrl,
+                    respectDeviceMode = respectDeviceMode,
+                    acknowledged = false,
+                    createdAt = nowTs,
+                    updatedAt = nowTs
+                )
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

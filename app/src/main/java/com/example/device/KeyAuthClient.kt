@@ -112,4 +112,51 @@ object KeyAuthClient {
             Result.failure(IllegalStateException(e.localizedMessage ?: "Network error contacting KeyAuth."))
         }
     }
+
+    fun loginWithLicenseKey(context: Context, licenseKeyInput: String): Result<KeyAuthLoginResult> {
+        val licenseKey = licenseKeyInput.trim()
+        if (licenseKey.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Enter your KeyAuth license key."))
+        }
+        return try {
+            val initResp = postForm(
+                mapOf(
+                    "type" to "init",
+                    "ver" to APP_VERSION,
+                    "name" to APP_NAME,
+                    "ownerid" to OWNER_ID
+                )
+            )
+            if (!initResp.optBoolean("success", false)) {
+                val msg = initResp.optString("message").ifBlank { "KeyAuth initialization failed." }
+                return Result.failure(IllegalStateException(msg))
+            }
+            val sessionId = initResp.optString("sessionid")
+            if (sessionId.isBlank()) {
+                return Result.failure(IllegalStateException("Missing KeyAuth session."))
+            }
+
+            val licenseResp = postForm(
+                mapOf(
+                    "type" to "license",
+                    "key" to licenseKey,
+                    "hwid" to deviceHwid(context),
+                    "sessionid" to sessionId,
+                    "name" to APP_NAME,
+                    "ownerid" to OWNER_ID
+                )
+            )
+            if (!licenseResp.optBoolean("success", false)) {
+                val msg = licenseResp.optString("message").ifBlank { "Invalid or expired KeyAuth license key." }
+                return Result.failure(IllegalArgumentException(msg))
+            }
+            val masked = if (licenseKey.length > 6) "Key-${licenseKey.take(6)}***" else "SuperAdminKey"
+            val infoUser = licenseResp.optJSONObject("info")?.optString("username")?.takeIf { it.isNotBlank() }
+                ?: masked
+            val message = licenseResp.optString("message").ifBlank { "Super Admin license key verified." }
+            Result.success(KeyAuthLoginResult(username = infoUser, message = message))
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Network error contacting KeyAuth."))
+        }
+    }
 }

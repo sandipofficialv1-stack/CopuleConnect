@@ -20,6 +20,10 @@ data class UserProfile(
     val email: String? = null,
     val signInMethod: String = "google.com",
     val connectionCode: String = "",
+    val uidNumber: Long? = null,
+    val accountStatus: String = "ACTIVE",
+    val banReason: String = "",
+    val banExpiresAtMillis: Long = 0L,
     val lovePoints: Int = 0,
     val lovePointsExpiresAtMillis: Long = 0L,
     val starterClaimed: Boolean = false,
@@ -92,7 +96,7 @@ data class UserProfile(
             observerProfile.lastSyncMillis > 0L
 
         val ageMs = if (canUseServerClock) {
-            val adjustedNowMs = nowMillis - (observerProfile?.estimatedClockOffsetMillis() ?: 0L)
+            val adjustedNowMs = nowMillis - observerProfile.estimatedClockOffsetMillis()
             (adjustedNowMs - partnerServerMs).coerceAtLeast(0L)
         } else {
             (nowMillis - referenceMs).coerceAtLeast(0L)
@@ -129,6 +133,7 @@ data class PartnerConnection(
     val ownerCode: String = "",
     val memberUids: List<String> = emptyList(),
     val status: String = "ACTIVE",
+    val adminOverride: Boolean = false,
     val disconnectRequestStatus: String = "NONE", // NONE, PENDING, APPROVED, REJECTED
     val disconnectRequestedBy: String = "",
     val disconnectRequestedAtMillis: Long = 0L,

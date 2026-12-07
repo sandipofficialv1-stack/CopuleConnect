@@ -12,6 +12,8 @@
 # Keep all Firestore & domain data models for reflection deserialization (toObject / toObjects)
 -keep class com.example.data.** { *; }
 -keepclassmembers class com.example.data.** { *; }
+-keep class com.example.admin.** { *; }
+-keepclassmembers class com.example.admin.** { *; }
 
 # Keep Firestore annotations and annotated members across any class
 -keepclassmembers class * {

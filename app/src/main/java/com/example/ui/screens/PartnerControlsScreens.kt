@@ -93,7 +93,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.material.icons.rounded.Refresh
 import com.example.data.PartnerConnection
+import com.example.data.PartnerEvent
 import com.example.data.PartnerMessage
 import com.example.data.SharedFileEntry
 import com.example.data.TelemetryBundle
@@ -138,7 +144,8 @@ fun ContactsScreen(
     partnerTelemetry: TelemetryBundle,
     currentUserId: String,
     onAddConnection: () -> Unit,
-    onOpenRewards: () -> Unit
+    onOpenRewards: () -> Unit,
+    onRefresh: () -> Unit = {}
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
@@ -232,7 +239,15 @@ fun ContactsScreen(
                         PremiumIconBadge(icon = Icons.Rounded.Contacts)
                         Text("$partnerName's Contacts", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
                     }
-                    StatusPill(text = "${partnerTelemetry.contacts.size} Contacts", tone = PillTone.GREEN)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        IconButton(
+                            onClick = onRefresh,
+                            modifier = Modifier.size(36.dp).testTag("refresh_contacts_btn")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh contacts", tint = PinkPrimary, modifier = Modifier.size(20.dp))
+                        }
+                        StatusPill(text = "${partnerTelemetry.contacts.size} Contacts", tone = PillTone.GREEN)
+                    }
                 }
 
                 Text(
@@ -376,7 +391,8 @@ fun FileManagerScreen(
     onDismissFileViewer: () -> Unit,
     onOpenFileExternally: (File, String) -> Unit,
     onAddConnection: () -> Unit,
-    onOpenRewards: () -> Unit
+    onOpenRewards: () -> Unit,
+    onRefresh: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
@@ -480,7 +496,15 @@ fun FileManagerScreen(
                         PremiumIconBadge(icon = Icons.Rounded.FolderOpen)
                         Text("$partnerName's Files", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
                     }
-                    StatusPill(text = "${partnerTelemetry.files.size} Files", tone = PillTone.GREEN)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        IconButton(
+                            onClick = onRefresh,
+                            modifier = Modifier.size(36.dp).testTag("refresh_files_btn")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh files", tint = PinkPrimary, modifier = Modifier.size(20.dp))
+                        }
+                        StatusPill(text = "${partnerTelemetry.files.size} Files", tone = PillTone.GREEN)
+                    }
                 }
 
                 CopuleTextField(
@@ -1182,7 +1206,8 @@ fun CallListScreen(
     partnerTelemetry: TelemetryBundle,
     currentUserId: String,
     onAddConnection: () -> Unit,
-    onOpenRewards: () -> Unit
+    onOpenRewards: () -> Unit,
+    onRefresh: () -> Unit = {}
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
@@ -1271,6 +1296,12 @@ fun CallListScreen(
                         Text("$partnerName's Calls", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onRefresh,
+                            modifier = Modifier.size(36.dp).testTag("refresh_calls_btn")
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh calls", tint = PinkPrimary, modifier = Modifier.size(20.dp))
+                        }
                         if (blockedCount > 0) {
                             StatusPill(text = "$blockedCount Blocked", tone = PillTone.RED)
                         }
@@ -1400,12 +1431,19 @@ fun RingPartnerScreen(
     ringStatusMessage: String?,
     onTriggerRing: (Boolean) -> Unit,
     onStopRing: () -> Unit,
-    onOpenRewards: () -> Unit
+    onOpenRewards: () -> Unit,
+    eventHistory: List<PartnerEvent> = emptyList()
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
     val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
     var respectPartnerMode by rememberSaveable { mutableStateOf(false) }
+    val ringHistory = remember(eventHistory, activeConnection?.id) {
+        eventHistory.filter { evt ->
+            (activeConnection == null || evt.connectionId == activeConnection.id) &&
+                (evt.eventType == "RING_START" || evt.eventType == "RING_STOP")
+        }.take(25)
+    }
 
     Column(
         modifier = Modifier
@@ -1525,6 +1563,14 @@ fun RingPartnerScreen(
                     )
                 }
             }
+
+            PartnerActionHistoryCard(
+                title = "Ring Activity History",
+                emptyText = "Recent incoming and outgoing rings appear here.",
+                events = ringHistory,
+                currentUserId = currentUserId,
+                testTag = "ring_history_card"
+            )
         }
     }
 }
@@ -1537,12 +1583,19 @@ fun NudgeScreen(
     currentUserId: String,
     isBusy: Boolean,
     onSendNudge: (String) -> Unit,
-    onOpenRewards: () -> Unit
+    onOpenRewards: () -> Unit,
+    eventHistory: List<PartnerEvent> = emptyList()
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
     val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
     var nudgeText by rememberSaveable { mutableStateOf("Sending you a warm CopuleConnect nudge!") }
+    val nudgeHistory = remember(eventHistory, activeConnection?.id) {
+        eventHistory.filter { evt ->
+            (activeConnection == null || evt.connectionId == activeConnection.id) &&
+                evt.eventType == "NUDGE"
+        }.take(25)
+    }
 
     Column(
         modifier = Modifier
@@ -1582,10 +1635,19 @@ fun NudgeScreen(
                     testTag = "send_nudge_btn"
                 )
             }
+
+            PartnerActionHistoryCard(
+                title = "Nudge History",
+                emptyText = "Sent and received nudge messages appear here.",
+                events = nudgeHistory,
+                currentUserId = currentUserId,
+                testTag = "nudge_history_card"
+            )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MessagesScreen(
     myProfile: UserProfile?,
@@ -1602,6 +1664,7 @@ fun MessagesScreen(
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
     var draft by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val imeVisible = WindowInsets.isImeVisible
 
     if (!myPointsOk) {
         Box(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -1628,14 +1691,18 @@ fun MessagesScreen(
     val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
     val messages = (messagesState as? UiState.Success)?.data.orEmpty()
 
-    LaunchedEffect(messages.size, messages.lastOrNull()?.id) {
+    LaunchedEffect(messages.size, messages.lastOrNull()?.id, imeVisible) {
         onMarkMessagesRead()
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+    ) {
         if (messages.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -1780,12 +1847,19 @@ fun LinkOpenerScreen(
     currentUserId: String,
     isBusy: Boolean,
     onSendLink: (String) -> Unit,
-    onOpenRewards: () -> Unit
+    onOpenRewards: () -> Unit,
+    eventHistory: List<PartnerEvent> = emptyList()
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
     val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
     var urlInput by rememberSaveable { mutableStateOf("") }
+    val linkHistory = remember(eventHistory, activeConnection?.id) {
+        eventHistory.filter { evt ->
+            (activeConnection == null || evt.connectionId == activeConnection.id) &&
+                evt.eventType == "OPEN_LINK"
+        }.take(25)
+    }
 
     Column(
         modifier = Modifier
@@ -1828,6 +1902,84 @@ fun LinkOpenerScreen(
                     },
                     testTag = "send_link_opener_btn"
                 )
+            }
+
+            PartnerActionHistoryCard(
+                title = "Sent & Opened Links History",
+                emptyText = "Links dispatched to or from your partner appear here.",
+                events = linkHistory,
+                currentUserId = currentUserId,
+                testTag = "link_opener_history_card"
+            )
+        }
+    }
+}
+
+@Composable
+private fun PartnerActionHistoryCard(
+    title: String,
+    emptyText: String,
+    events: List<PartnerEvent>,
+    currentUserId: String,
+    testTag: String
+) {
+    CopuleCard(modifier = Modifier.testTag(testTag)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+            StatusPill(
+                text = "${events.size}",
+                tone = if (events.isNotEmpty()) PillTone.ROSE else PillTone.AMBER,
+                showDot = false
+            )
+        }
+        if (events.isEmpty()) {
+            Text(emptyText, style = MaterialTheme.typography.bodySmall, color = RoseMuted)
+        } else {
+            events.forEach { evt ->
+                val isSent = evt.senderId == currentUserId
+                val ts = evt.createdAt?.toDate()?.time
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = BgSurfaceElevated,
+                    border = BorderStroke(1.dp, BorderRose),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isSent) "Sent • ${evt.eventType}" else "Received • ${evt.senderName}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (isSent) PinkPrimary else TextPrimary
+                            )
+                            Text(
+                                text = ts?.let(::formatShortDateTime) ?: "Just now",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RoseMuted
+                            )
+                        }
+                        val detail = evt.url?.takeIf { it.isNotBlank() } ?: evt.payloadText
+                        if (detail.isNotBlank()) {
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
             }
         }
     }

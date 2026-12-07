@@ -10,8 +10,13 @@ import android.provider.Settings
 import android.util.Base64
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
+import com.example.R
+import com.example.data.ApplicationSettingsConfig
+import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
@@ -29,8 +34,19 @@ data class UpdatePackageInfo(
     val directDownloadUrl: String,
     val fileName: String,
     val totalBytes: Long,
-    val fileSizeFormatted: String
+    val fileSizeFormatted: String,
+    val releaseNotes: String = "",
+    val isMandatory: Boolean = true
 )
+
+sealed interface UpdateDecision {
+    data object UpToDate : UpdateDecision
+    data class UpdateReady(
+        val info: UpdatePackageInfo,
+        val isMandatory: Boolean,
+        val releaseNotes: String
+    ) : UpdateDecision
+}
 
 data class DownloadProgress(
     val downloadedBytes: Long,
@@ -47,7 +63,11 @@ sealed interface UpdateGateState {
     data object NoNetwork : UpdateGateState
     data class OutOfDate(val remoteVersion: String, val installedVersion: String) : UpdateGateState
     data class CheckingForUpdate(val remoteVersion: String) : UpdateGateState
-    data class UpdateAvailable(val info: UpdatePackageInfo) : UpdateGateState
+    data class UpdateAvailable(
+        val info: UpdatePackageInfo,
+        val isMandatory: Boolean = info.isMandatory,
+        val releaseNotes: String = info.releaseNotes
+    ) : UpdateGateState
     data class Downloading(val info: UpdatePackageInfo, val progress: DownloadProgress) : UpdateGateState
     data class NeedsInstallPermission(val info: UpdatePackageInfo, val apkFile: File) : UpdateGateState
     data class Installing(val info: UpdatePackageInfo, val apkFile: File) : UpdateGateState
@@ -218,6 +238,104 @@ object AppUpdateManager {
             }
         }
         return cmp to "v$token"
+    }
+
+    suspend fun fetchFirestoreUpdateConfig(context: Context): ApplicationSettingsConfig? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                withTimeoutOrNull(4_500L) {
+                    val dbId = context.applicationContext.getString(R.string.firestore_database_id)
+                    if (dbId.isBlank()) return@withTimeoutOrNull null
+                    val snap = FirebaseFirestore.getInstance(dbId)
+                        .collection("applicationSettings")
+                        .document("global")
+                        .get()
+                        .await()
+                    if (!snap.exists()) null else snap.toObject(ApplicationSettingsConfig::class.java)
+                }
+            }.getOrNull()
+        }
+
+    fun evaluateVersionPolicy(
+        settings: ApplicationSettingsConfig?,
+        githubVersionLabel: String? = null
+    ): Triple<Boolean, Boolean, String>? {
+        val minVer = settings?.minSupportedVersion?.trim().orEmpty()
+        val latestVer = settings?.latestVersion?.trim().orEmpty()
+        val recVer = settings?.recommendedVersion?.trim().orEmpty()
+
+        val belowMin = minVer.isNotBlank() && compareRemoteVersion(minVer).first > 0
+        val belowLatest = latestVer.isNotBlank() && compareRemoteVersion(latestVer).first > 0
+        val belowRec = recVer.isNotBlank() && compareRemoteVersion(recVer).first > 0
+        val belowGithub = !githubVersionLabel.isNullOrBlank() && compareRemoteVersion(githubVersionLabel).first > 0
+
+        if (!belowMin && !belowLatest && !belowRec && !belowGithub) {
+            return null // Up-to-date
+        }
+
+        val targetVersionLabel = when {
+            belowLatest -> compareRemoteVersion(latestVer).second
+            belowRec -> compareRemoteVersion(recVer).second
+            belowGithub -> compareRemoteVersion(githubVersionLabel.orEmpty()).second
+            else -> compareRemoteVersion(minVer).second
+        }
+        val isMandatory = (settings?.mandatoryUpdate == true && (belowMin || belowLatest)) ||
+            (settings == null && belowGithub)
+        val notes = settings?.releaseNotes?.trim().orEmpty()
+        return Triple(true, isMandatory, "$targetVersionLabel|$notes")
+    }
+
+    suspend fun fetchUpdateDecision(
+        context: Context,
+        onCheckingPackage: (String) -> Unit = {}
+    ): Result<UpdateDecision> = withContext(Dispatchers.IO) {
+        try {
+            val remoteSettings = fetchFirestoreUpdateConfig(context)
+            val githubCheckEnabled = remoteSettings?.githubVersionSyncEnabled ?: true
+            val githubRes = if (githubCheckEnabled) fetchRemoteVersionComparison() else Result.failure(IllegalStateException("GitHub sync disabled"))
+            val githubLabel = githubRes.getOrNull()?.second
+
+            if (remoteSettings == null && githubRes.isFailure) {
+                return@withContext Result.failure(
+                    githubRes.exceptionOrNull() ?: IllegalStateException("Unable to verify app version right now.")
+                )
+            }
+
+            val policy = evaluateVersionPolicy(remoteSettings, githubLabel)
+                ?: return@withContext Result.success(UpdateDecision.UpToDate)
+
+            val (_, isMandatory, payload) = policy
+            val splitIdx = payload.indexOf('|')
+            val targetLabel = if (splitIdx >= 0) payload.substring(0, splitIdx) else payload
+            val notes = if (splitIdx >= 0) payload.substring(splitIdx + 1) else ""
+
+            withContext(Dispatchers.Main.immediate) {
+                onCheckingPackage(targetLabel)
+            }
+
+            val directSettingsUrl = remoteSettings?.latestApkUrl?.trim().orEmpty()
+            val pkgInfo = if (directSettingsUrl.startsWith("http", ignoreCase = true)) {
+                resolveDownloadUrl(directSettingsUrl, targetLabel).copy(
+                    releaseNotes = notes,
+                    isMandatory = isMandatory
+                )
+            } else {
+                fetchUpdatePackageInfo(targetLabel).getOrThrow().copy(
+                    releaseNotes = notes,
+                    isMandatory = isMandatory
+                )
+            }
+
+            Result.success(
+                UpdateDecision.UpdateReady(
+                    info = pkgInfo,
+                    isMandatory = isMandatory,
+                    releaseNotes = notes
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     suspend fun fetchRemoteVersionComparison(): Result<Pair<Int, String>> = withContext(Dispatchers.IO) {

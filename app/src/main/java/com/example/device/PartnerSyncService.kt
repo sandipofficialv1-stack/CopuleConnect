@@ -163,6 +163,7 @@ class PartnerSyncService : Service() {
     private val activeConnectionsById = ConcurrentHashMap<String, PartnerConnection>()
     private val handledRelayKeys = ConcurrentHashMap.newKeySet<String>()
     private val chunkBuffers = ConcurrentHashMap<String, MutableMap<Int, RelayPacket>>()
+    private val chunkBufferUpdatedAt = ConcurrentHashMap<String, Long>()
     private val requestedPresenceForConn = ConcurrentHashMap.newKeySet<String>()
     private var lastOwnerCodeSyncKey: String? = null
     private var lastRenderedNotificationSignature: String? = null
@@ -869,9 +870,17 @@ class PartnerSyncService : Service() {
                                         launch { repository.deleteRelayPacket(pkt.connectionId, pkt.id) }
                                     } else {
                                         val bufKey = "${pkt.connectionId}|${pkt.senderId}|${pkt.batchId}"
+                                        val nowBuf = System.currentTimeMillis()
+                                        chunkBufferUpdatedAt.entries.removeIf { (k, ts) ->
+                                            val stale = (nowBuf - ts) > 90_000L
+                                            if (stale) chunkBuffers.remove(k)
+                                            stale
+                                        }
                                         val map = chunkBuffers.getOrPut(bufKey) { ConcurrentHashMap() }
+                                        chunkBufferUpdatedAt[bufKey] = nowBuf
                                         map[pkt.chunkIndex] = pkt
                                         if (map.size >= pkt.totalChunks) {
+                                            chunkBufferUpdatedAt.remove(bufKey)
                                             val completed = chunkBuffers.remove(bufKey) ?: map
                                             val ordered = (0 until pkt.totalChunks).mapNotNull { idx -> completed[idx] }
                                             if (ordered.size == pkt.totalChunks) {

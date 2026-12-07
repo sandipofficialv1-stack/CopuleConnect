@@ -462,8 +462,12 @@ class DeviceTelemetryCollector(private val context: Context) {
                 events.getNextEvent(event)
                 val type = event.eventType
                 @Suppress("DEPRECATION")
-                val isResumed = type == UsageEvents.Event.ACTIVITY_RESUMED ||
+                val isResumed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    type == UsageEvents.Event.ACTIVITY_RESUMED ||
+                        type == UsageEvents.Event.MOVE_TO_FOREGROUND
+                } else {
                     type == UsageEvents.Event.MOVE_TO_FOREGROUND
+                }
                 if (isResumed && !event.packageName.isNullOrBlank()) {
                     val pkg = event.packageName
                     if (pkg != "com.android.systemui" && pkg != "android" && event.timeStamp >= latestEventTime) {
@@ -571,9 +575,14 @@ class DeviceTelemetryCollector(private val context: Context) {
             while (events != null && events.hasNextEvent()) {
                 events.getNextEvent(evt)
                 @Suppress("DEPRECATION")
-                val relevant = evt.eventType == UsageEvents.Event.ACTIVITY_RESUMED ||
-                    evt.eventType == UsageEvents.Event.ACTIVITY_PAUSED ||
-                    evt.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND
+                val relevant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    evt.eventType == UsageEvents.Event.ACTIVITY_RESUMED ||
+                        evt.eventType == UsageEvents.Event.ACTIVITY_PAUSED ||
+                        evt.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND
+                } else {
+                    evt.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND ||
+                        evt.eventType == UsageEvents.Event.MOVE_TO_BACKGROUND
+                }
                 val pkg = evt.packageName
                 if (relevant && !pkg.isNullOrBlank()) {
                     val prev = eventLastUsed[pkg] ?: 0L

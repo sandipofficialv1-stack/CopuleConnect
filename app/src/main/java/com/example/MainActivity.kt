@@ -33,12 +33,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -54,6 +57,8 @@ import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Contacts
@@ -74,6 +79,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SupportAgent
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -138,14 +144,24 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.admin.SuperAdminAuthState
+import com.example.admin.SuperAdminLoginDialog
+import com.example.admin.SuperAdminRoot
+import com.example.admin.SuperAdminViewModel
 import com.example.data.CopuleConnectRepository
 import com.example.data.LivePartnerStateHub
 import com.example.data.UiState
 import com.example.device.AppForegroundTracker
+import com.example.device.CoupleConnectFcmManager
 import com.example.device.PartnerSyncService
+import com.example.ui.screens.formatShortDateTime
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.SplashSessionScreen
 import com.example.ui.auth.signOut
+import com.example.ui.components.CopuleCard
+import com.example.ui.components.GradientPinkButton
+import com.example.ui.components.OutlinedRoseButton
+import com.example.ui.components.PremiumIconBadge
 import com.example.ui.screens.AccountAndSettingsScreen
 import com.example.ui.screens.AdminLoginScreen
 import com.example.ui.screens.AppListScreen
@@ -167,6 +183,7 @@ import com.example.ui.screens.OwnerConnectionScreen
 import com.example.ui.screens.PermissionsScreen
 import com.example.ui.screens.RingPartnerScreen
 import com.example.ui.screens.SharingConnectionsScreen
+import com.example.ui.screens.tripleFingerDoubleTapGesture
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.ui.geometry.Offset
@@ -176,7 +193,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.material.icons.rounded.Favorite
-import com.example.ui.components.PremiumIconBadge
 import com.example.ui.theme.BgBottomBar
 import com.example.ui.theme.BgDeep
 import com.example.ui.theme.BgSurface
@@ -195,6 +211,7 @@ import com.example.ui.theme.RoseMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.CopuleConnectViewModel
+import com.example.update.AppUpdateManager
 import com.example.update.SplashUpdateGate
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -257,22 +274,54 @@ private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 class MainActivity : ComponentActivity() {
     private var openMessagesCounter by mutableStateOf(0)
     private var openConnectedPartnersCounter by mutableStateOf(0)
+    private var pendingAdminSection by mutableStateOf<String?>(null)
+    private var pendingAdminTargetId by mutableStateOf<String?>(null)
+    private var pendingUserDestination by mutableStateOf<String?>(null)
+    private var deepLinkNonce by mutableStateOf(0)
+
+    private fun extractNotificationIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra("open_messages", false)) {
+            openMessagesCounter++
+        }
+        if (intent.getBooleanExtra("open_connected_partners", false)) {
+            openConnectedPartnersCounter++
+        }
+        val adminSection = intent.getStringExtra(CoupleConnectFcmManager.EXTRA_ADMIN_SECTION)
+        val adminTargetId = intent.getStringExtra(CoupleConnectFcmManager.EXTRA_ADMIN_TARGET_ID)
+        val userDest = intent.getStringExtra(CoupleConnectFcmManager.EXTRA_USER_DESTINATION)
+        if (!adminSection.isNullOrBlank()) {
+            pendingAdminSection = adminSection
+            pendingAdminTargetId = adminTargetId
+            deepLinkNonce++
+        }
+        if (!userDest.isNullOrBlank()) {
+            pendingUserDestination = userDest
+            deepLinkNonce++
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent?.getBooleanExtra("open_messages", false) == true) {
-            openMessagesCounter++
-        }
-        if (intent?.getBooleanExtra("open_connected_partners", false) == true) {
-            openConnectedPartnersCounter++
-        }
+        extractNotificationIntent(intent)
         enableEdgeToEdge()
         setContent {
             CopuleConnectTheme {
                 SplashUpdateGate {
                     AppNavigation(
                         openMessagesTrigger = openMessagesCounter,
-                        openConnectedPartnersTrigger = openConnectedPartnersCounter
+                        openConnectedPartnersTrigger = openConnectedPartnersCounter,
+                        pendingAdminSection = pendingAdminSection,
+                        pendingAdminTargetId = pendingAdminTargetId,
+                        pendingUserDestination = pendingUserDestination,
+                        deepLinkNonce = deepLinkNonce,
+                        onConsumeAdminDeepLink = {
+                            pendingAdminSection = null
+                            pendingAdminTargetId = null
+                        },
+                        onConsumeUserDeepLink = {
+                            pendingUserDestination = null
+                        }
                     )
                 }
             }
@@ -282,12 +331,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra("open_messages", false)) {
-            openMessagesCounter++
-        }
-        if (intent.getBooleanExtra("open_connected_partners", false)) {
-            openConnectedPartnersCounter++
-        }
+        extractNotificationIntent(intent)
     }
 }
 
@@ -295,7 +339,13 @@ class MainActivity : ComponentActivity() {
 fun AppNavigation(
     auth: FirebaseAuth = Firebase.auth,
     openMessagesTrigger: Int = 0,
-    openConnectedPartnersTrigger: Int = 0
+    openConnectedPartnersTrigger: Int = 0,
+    pendingAdminSection: String? = null,
+    pendingAdminTargetId: String? = null,
+    pendingUserDestination: String? = null,
+    deepLinkNonce: Int = 0,
+    onConsumeAdminDeepLink: () -> Unit = {},
+    onConsumeUserDeepLink: () -> Unit = {}
 ) {
     val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
     val user = currentUser
@@ -306,18 +356,30 @@ fun AppNavigation(
             CopuleConnectRoot(
                 currentUser = user,
                 openMessagesTrigger = openMessagesTrigger,
-                openConnectedPartnersTrigger = openConnectedPartnersTrigger
+                openConnectedPartnersTrigger = openConnectedPartnersTrigger,
+                pendingAdminSection = pendingAdminSection,
+                pendingAdminTargetId = pendingAdminTargetId,
+                pendingUserDestination = pendingUserDestination,
+                deepLinkNonce = deepLinkNonce,
+                onConsumeAdminDeepLink = onConsumeAdminDeepLink,
+                onConsumeUserDeepLink = onConsumeUserDeepLink
             )
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun CopuleConnectRoot(
     currentUser: FirebaseUser,
     openMessagesTrigger: Int = 0,
-    openConnectedPartnersTrigger: Int = 0
+    openConnectedPartnersTrigger: Int = 0,
+    pendingAdminSection: String? = null,
+    pendingAdminTargetId: String? = null,
+    pendingUserDestination: String? = null,
+    deepLinkNonce: Int = 0,
+    onConsumeAdminDeepLink: () -> Unit = {},
+    onConsumeUserDeepLink: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -342,6 +404,23 @@ private fun CopuleConnectRoot(
         }
     )
 
+    val superAdminViewModel: SuperAdminViewModel = viewModel(
+        key = "super_admin_${currentUser.uid}",
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY])
+                val databaseId = app.getString(R.string.firestore_database_id)
+                val db = FirebaseFirestore.getInstance(databaseId)
+                SuperAdminViewModel(db = db, appContext = app)
+            }
+        }
+    )
+
+    val superAdminAuthState by superAdminViewModel.authState.collectAsStateWithLifecycle()
+    val superAdminBusy by superAdminViewModel.isBusy.collectAsStateWithLifecycle()
+    val superAdminLoginError by superAdminViewModel.loginError.collectAsStateWithLifecycle()
+    var showSuperAdminLoginDialog by rememberSaveable { mutableStateOf(false) }
+
     val userProfileState by viewModel.userProfileState.collectAsStateWithLifecycle()
     val connectionsState by viewModel.connectionsState.collectAsStateWithLifecycle()
     val activeConnection by viewModel.activeConnection.collectAsStateWithLifecycle()
@@ -363,6 +442,17 @@ private fun CopuleConnectRoot(
     val profileSyncError by viewModel.profileSyncError.collectAsStateWithLifecycle()
     val claimingRewardKey by viewModel.claimingRewardKey.collectAsStateWithLifecycle()
     val pendingUsageBuffer by viewModel.pendingUsageBuffer.collectAsStateWithLifecycle()
+    val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
+    val upcomingFeatures by viewModel.upcomingFeatures.collectAsStateWithLifecycle()
+    val dynamicPackages by viewModel.dynamicPackages.collectAsStateWithLifecycle()
+    val userNotifications by viewModel.userNotifications.collectAsStateWithLifecycle()
+    val myPaymentRequests by viewModel.myPaymentRequests.collectAsStateWithLifecycle()
+    val mySupportTickets by viewModel.mySupportTickets.collectAsStateWithLifecycle()
+    val appBanners by viewModel.appBanners.collectAsStateWithLifecycle()
+    val mySubscriptions by viewModel.mySubscriptions.collectAsStateWithLifecycle()
+    val selectedSupportTicketId by viewModel.selectedSupportTicketId.collectAsStateWithLifecycle()
+    val activeTicketMessages by viewModel.activeTicketMessages.collectAsStateWithLifecycle()
+    val dismissedBannerIds by viewModel.dismissedBannerIds.collectAsStateWithLifecycle()
 
     var currentDestination by rememberSaveable { mutableStateOf(CopuleDestination.HOME_DASHBOARD) }
     val navHistory = remember { mutableStateListOf<CopuleDestination>() }
@@ -400,6 +490,18 @@ private fun CopuleConnectRoot(
         if (openConnectedPartnersTrigger > 0) {
             navigateTo(CopuleDestination.CONNECTED_PARTNERS)
         }
+    }
+
+    LaunchedEffect(deepLinkNonce, pendingUserDestination) {
+        val dest = pendingUserDestination ?: return@LaunchedEffect
+        when (dest.uppercase()) {
+            "MESSAGES" -> navigateTo(CopuleDestination.MESSAGES)
+            "NOTIFICATIONS" -> navigateTo(CopuleDestination.NOTIFICATIONS)
+            "DEVELOPER_SUPPORT", "SUPPORT" -> navigateTo(CopuleDestination.DEVELOPER_SUPPORT)
+            "ACCOUNT_SETTINGS", "SUBSCRIPTIONS", "PAYMENTS" -> navigateTo(CopuleDestination.ACCOUNT_SETTINGS)
+            else -> navigateTo(CopuleDestination.HOME_DASHBOARD)
+        }
+        onConsumeUserDeepLink()
     }
 
     LaunchedEffect(currentDestination) {
@@ -508,9 +610,44 @@ private fun CopuleConnectRoot(
     }
 
     val handleSignOut: () -> Unit = {
-        PartnerSyncService.stop(context)
-        LivePartnerStateHub.clearAll()
-        signOut(credentialManager = credentialManager, scope = scope)
+        viewModel.signOutCleanly {
+            PartnerSyncService.stop(context)
+            LivePartnerStateHub.clearAll()
+            signOut(credentialManager = credentialManager, scope = scope)
+        }
+    }
+
+    SuperAdminLoginDialog(
+        visible = showSuperAdminLoginDialog,
+        isBusy = superAdminBusy,
+        errorText = superAdminLoginError,
+        onDismiss = {
+            showSuperAdminLoginDialog = false
+            superAdminViewModel.clearLoginError()
+        },
+        onSubmit = { licenseKey ->
+            superAdminViewModel.loginSuperAdmin(licenseKey) {
+                showSuperAdminLoginDialog = false
+            }
+        }
+    )
+
+    when (val adminState = superAdminAuthState) {
+        SuperAdminAuthState.CheckingSession -> {
+            SplashSessionScreen(statusText = "Verifying session...")
+            return
+        }
+        is SuperAdminAuthState.SuperAdminActive -> {
+            SuperAdminRoot(
+                session = adminState.session,
+                adminViewModel = superAdminViewModel,
+                initialSectionName = pendingAdminSection,
+                initialTargetId = pendingAdminTargetId,
+                onConsumeInitialNavigation = onConsumeAdminDeepLink
+            )
+            return
+        }
+        SuperAdminAuthState.NormalMode -> Unit
     }
 
     val profileState = userProfileState
@@ -544,12 +681,214 @@ private fun CopuleConnectRoot(
     }
 
     val myProfile = (profileState as? UiState.Success)?.data
+    if (appSettings.maintenanceMode) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDeep)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(24.dp)
+                .testTag("maintenance_mode_gate"),
+            contentAlignment = Alignment.Center
+        ) {
+            CopuleCard(
+                modifier = Modifier.tripleFingerDoubleTapGesture {
+                    superAdminViewModel.clearLoginError()
+                    showSuperAdminLoginDialog = true
+                }
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    PremiumIconBadge(
+                        icon = Icons.Rounded.Build,
+                        contentDescription = "Maintenance Mode",
+                        size = 54.dp,
+                        iconSize = 26.dp,
+                        tint = PinkPrimary
+                    )
+                    Text(
+                        text = "Scheduled Maintenance",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = TextPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = appSettings.maintenanceMessage.ifBlank {
+                            "CoupleConnect is currently undergoing maintenance. Please check back shortly."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                    if (appSettings.maintenanceDurationText.isNotBlank() || appSettings.maintenanceEndsAtMillis > 0L) {
+                        val windowLabel = buildString {
+                            if (appSettings.maintenanceDurationText.isNotBlank()) {
+                                append("Estimated Window: ${appSettings.maintenanceDurationText}")
+                            }
+                            if (appSettings.maintenanceEndsAtMillis > 0L) {
+                                if (isNotEmpty()) append(" • ")
+                                append("Ends: ${formatShortDateTime(appSettings.maintenanceEndsAtMillis)}")
+                            }
+                        }
+                        Text(
+                            text = windowLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = PinkPrimary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    OutlinedRoseButton(
+                        text = "Sign Out",
+                        onClick = handleSignOut
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    if (myProfile?.accountStatus == "SUSPENDED" || myProfile?.accountStatus == "BANNED") {
+        val nowMs = System.currentTimeMillis()
+        val remainingMs = (myProfile.banExpiresAtMillis - nowMs).coerceAtLeast(0L)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDeep)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(24.dp)
+                .testTag("account_status_gate"),
+            contentAlignment = Alignment.Center
+        ) {
+            CopuleCard(borderColor = RedAlert) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    PremiumIconBadge(
+                        icon = Icons.Rounded.Block,
+                        contentDescription = "Account Restricted",
+                        size = 54.dp,
+                        iconSize = 26.dp,
+                        tint = RedAlert
+                    )
+                    Text(
+                        text = if (myProfile.accountStatus == "BANNED") "Account Banned" else "Account Suspended",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = RedAlert,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = if (myProfile.accountStatus == "BANNED") {
+                            "Your account has been permanently banned by administration."
+                        } else {
+                            "Access to this account has been suspended by administration."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                    if (myProfile.banReason.isNotBlank()) {
+                        Text(
+                            text = "Reason: ${myProfile.banReason}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PinkPrimary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    if (myProfile.accountStatus == "SUSPENDED" && myProfile.banExpiresAtMillis > 0L) {
+                        val remHours = (remainingMs / 3_600_000L)
+                        val days = remHours / 24L
+                        val hours = remHours % 24L
+                        Text(
+                            text = if (remainingMs > 0L) {
+                                "Time Remaining: ${days}d ${hours}h • Ends: ${formatShortDateTime(myProfile.banExpiresAtMillis)}"
+                            } else {
+                                "Suspension window expired. Sign out and back in to refresh."
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = RoseLabel,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    OutlinedRoseButton(
+                        text = "Sign Out",
+                        onClick = handleSignOut
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val needsMandatoryUpdate = appSettings.mandatoryUpdate &&
+        appSettings.minSupportedVersion.isNotBlank() &&
+        AppUpdateManager.compareRemoteVersion(appSettings.minSupportedVersion).first > 0
+    if (needsMandatoryUpdate) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDeep)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(24.dp)
+                .testTag("mandatory_update_gate"),
+            contentAlignment = Alignment.Center
+        ) {
+            CopuleCard(
+                modifier = Modifier.tripleFingerDoubleTapGesture {
+                    superAdminViewModel.clearLoginError()
+                    showSuperAdminLoginDialog = true
+                }
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    PremiumIconBadge(
+                        icon = Icons.Rounded.SystemUpdate,
+                        contentDescription = "Update Required",
+                        size = 54.dp,
+                        iconSize = 26.dp,
+                        tint = PinkPrimary
+                    )
+                    Text(
+                        text = "Update Required (${appSettings.minSupportedVersion})",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = TextPrimary,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "Please update CoupleConnect to version ${appSettings.minSupportedVersion} or newer to continue.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                    if (appSettings.latestApkUrl.isNotBlank()) {
+                        GradientPinkButton(
+                            text = "Download Update",
+                            onClick = { viewModel.openSafeUrl(appSettings.latestApkUrl) }
+                        )
+                    }
+                    OutlinedRoseButton(
+                        text = "Sign Out",
+                        onClick = handleSignOut
+                    )
+                }
+            }
+        }
+        return
+    }
+
     val connections = (connectionsState as? UiState.Success)?.data.orEmpty()
     val activeSharingCount = connections.count { it.initiatorUid == currentUser.uid && it.isActive() }
     val partnerHeaderName = activeConnection?.partnerDisplayNameFor(currentUser.uid)
     val unreadNotificationsCount = partnerEvents.count {
         it.targetUid == currentUser.uid && !it.acknowledged
-    }
+    } + userNotifications.count { !it.read }
 
     var expandedCategory by rememberSaveable { mutableStateOf<DrawerCategory?>(DrawerCategory.CONNECTIONS) }
 
@@ -798,7 +1137,10 @@ private fun CopuleConnectRoot(
                     }
                 },
                 bottomBar = {
-                    if (!useRail) {
+                    val hideBottomBar = useRail ||
+                        currentDestination == CopuleDestination.MESSAGES ||
+                        WindowInsets.isImeVisible
+                    if (!hideBottomBar) {
                         Column(modifier = Modifier.background(BgBottomBar)) {
                             HorizontalDivider(color = DividerWine, thickness = 1.dp)
                             NavigationBar(
@@ -1010,7 +1352,13 @@ private fun CopuleConnectRoot(
                                     onNavigateConnectPartner = openConnectPartner,
                                     onNavigatePermissions = { navigateTo(CopuleDestination.PERMISSIONS) },
                                     onOpenChat = { navigateTo(CopuleDestination.MESSAGES) },
-                                    onFeedback = viewModel::notifyMessage
+                                    onFeedback = viewModel::notifyMessage,
+                                    appSettings = appSettings,
+                                    upcomingFeatures = upcomingFeatures,
+                                    appBanners = appBanners,
+                                    dismissedBannerIds = dismissedBannerIds,
+                                    onDismissBanner = viewModel::dismissBanner,
+                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) }
                                 )
 
                                 CopuleDestination.CONNECTED_PARTNERS -> ConnectedPartnersScreen(
@@ -1119,7 +1467,8 @@ private fun CopuleConnectRoot(
                                     partnerTelemetry = partnerTelemetry,
                                     currentUserId = currentUser.uid,
                                     onAddConnection = openConnectPartner,
-                                    onOpenRewards = openRewards
+                                    onOpenRewards = openRewards,
+                                    onRefresh = { viewModel.refreshCategoryTelemetry("contacts") }
                                 )
 
                                 CopuleDestination.FILE_MANAGER -> FileManagerScreen(
@@ -1133,7 +1482,8 @@ private fun CopuleConnectRoot(
                                     onDismissFileViewer = viewModel::dismissFileViewer,
                                     onOpenFileExternally = viewModel::openFileWithSystem,
                                     onAddConnection = openConnectPartner,
-                                    onOpenRewards = openRewards
+                                    onOpenRewards = openRewards,
+                                    onRefresh = { viewModel.refreshCategoryTelemetry("files") }
                                 )
 
                                 CopuleDestination.CALL_LIST -> CallListScreen(
@@ -1143,7 +1493,8 @@ private fun CopuleConnectRoot(
                                     partnerTelemetry = partnerTelemetry,
                                     currentUserId = currentUser.uid,
                                     onAddConnection = openConnectPartner,
-                                    onOpenRewards = openRewards
+                                    onOpenRewards = openRewards,
+                                    onRefresh = { viewModel.refreshCategoryTelemetry("callLog") }
                                 )
 
                                 CopuleDestination.RING_PARTNER -> RingPartnerScreen(
@@ -1156,7 +1507,8 @@ private fun CopuleConnectRoot(
                                     ringStatusMessage = ringStatusMessage,
                                     onTriggerRing = viewModel::triggerRingPartner,
                                     onStopRing = viewModel::stopOutgoingRing,
-                                    onOpenRewards = openRewards
+                                    onOpenRewards = openRewards,
+                                    eventHistory = partnerEvents
                                 )
 
                                 CopuleDestination.NUDGE -> NudgeScreen(
@@ -1166,7 +1518,8 @@ private fun CopuleConnectRoot(
                                     currentUserId = currentUser.uid,
                                     isBusy = isBusy,
                                     onSendNudge = viewModel::sendNudge,
-                                    onOpenRewards = openRewards
+                                    onOpenRewards = openRewards,
+                                    eventHistory = partnerEvents
                                 )
 
                                 CopuleDestination.MESSAGES -> MessagesScreen(
@@ -1188,7 +1541,8 @@ private fun CopuleConnectRoot(
                                     currentUserId = currentUser.uid,
                                     isBusy = isBusy,
                                     onSendLink = viewModel::sendLinkOpener,
-                                    onOpenRewards = openRewards
+                                    onOpenRewards = openRewards,
+                                    eventHistory = partnerEvents
                                 )
 
                                 CopuleDestination.PERMISSIONS -> PermissionsScreen(
@@ -1200,7 +1554,19 @@ private fun CopuleConnectRoot(
 
                                 CopuleDestination.DEVELOPER_SUPPORT -> DeveloperSupportScreen(
                                     onOpenUrl = { url -> viewModel.openSafeUrl(url) },
-                                    onFeedback = viewModel::notifyMessage
+                                    onFeedback = viewModel::notifyMessage,
+                                    mySupportTickets = mySupportTickets,
+                                    onSubmitSupportTicket = { sub, msg -> viewModel.submitSupportTicket(sub, msg) },
+                                    onSubmitSupportTicketWithCategory = viewModel::submitSupportTicket,
+                                    selectedTicketId = selectedSupportTicketId,
+                                    activeTicketMessages = activeTicketMessages,
+                                    onSelectTicket = viewModel::selectSupportTicket,
+                                    onSendTicketReply = viewModel::sendSupportTicketMessage,
+                                    onToggleTicketClosed = viewModel::toggleSupportTicketClosed,
+                                    onOpenSuperAdminLogin = {
+                                        superAdminViewModel.clearLoginError()
+                                        showSuperAdminLoginDialog = true
+                                    }
                                 )
 
                                 CopuleDestination.ADMIN_LOGIN -> AdminLoginScreen(
@@ -1215,7 +1581,11 @@ private fun CopuleConnectRoot(
                                             currentDestination = CopuleDestination.HOME_DASHBOARD
                                         }
                                     },
-                                    onLockAdmin = viewModel::lockAdmin
+                                    onLockAdmin = viewModel::lockAdmin,
+                                    onTripleFingerSuperAdmin = {
+                                        superAdminViewModel.clearLoginError()
+                                        showSuperAdminLoginDialog = true
+                                    }
                                 )
 
                                 CopuleDestination.ACCOUNT_SETTINGS -> AccountAndSettingsScreen(
@@ -1237,14 +1607,23 @@ private fun CopuleConnectRoot(
                                     onClaimDailyAppUse = viewModel::claimDailyAppUseTask,
                                     onClaimDailyMessage = viewModel::claimDailyMessageTask,
                                     onFeedback = viewModel::notifyMessage,
-                                    onSignOut = handleSignOut
+                                    onSignOut = handleSignOut,
+                                    dynamicPackages = dynamicPackages,
+                                    myPaymentRequests = myPaymentRequests,
+                                    onSubmitPaymentRequest = viewModel::submitPaymentRequest,
+                                    appSettings = appSettings,
+                                    appBanners = appBanners,
+                                    mySubscriptions = mySubscriptions,
+                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) }
                                 )
 
                                 CopuleDestination.NOTIFICATIONS -> NotificationsScreen(
                                     events = partnerEvents,
                                     connections = connections,
                                     currentUserId = currentUser.uid,
-                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) }
+                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) },
+                                    userNotifications = userNotifications,
+                                    onMarkNotificationRead = viewModel::markNotificationRead
                                 )
                             }
                             }

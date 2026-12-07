@@ -19,6 +19,17 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedSuperAdmin() {
+      return isSignedIn() && (
+        request.auth.uid == 'QdWOPI7DOtR8ZHfv59Ws289MJFx1' ||
+        (
+          exists(/databases/$(database)/documents/adminRoles/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/adminRoles/$(request.auth.uid)).data.active == true &&
+          get(/databases/$(database)/documents/adminRoles/$(request.auth.uid)).data.role == 'SUPER_ADMIN'
+        )
+      );
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 260 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -64,12 +75,20 @@ service cloud.firestore {
              uids[0] != uids[1];
     }
 
+    function isUserAccountActive(uid) {
+      return !exists(/databases/$(database)/documents/users/$(uid)) ||
+             !('accountStatus' in get(/databases/$(database)/documents/users/$(uid)).data) ||
+             get(/databases/$(database)/documents/users/$(uid)).data.accountStatus == 'ACTIVE';
+    }
+
     // --- Entity Validation Helpers ---
     function isValidMinimalUserProfile(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
              (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 140)) &&
              isValidConnectionCode(data.connectionCode) &&
+             (!('uidNumber' in data) || data.uidNumber == null || (data.uidNumber is int && data.uidNumber >= 100000)) &&
+             (!('accountStatus' in data) || data.accountStatus in ['ACTIVE', 'SUSPENDED', 'BANNED']) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -96,7 +115,8 @@ service cloud.firestore {
              isValidMemberUids(data.memberUids) &&
              data.initiatorUid in data.memberUids &&
              data.ownerUid in data.memberUids &&
-             data.status in ['ACTIVE', 'DISCONNECTED'] &&
+             data.status in ['ACTIVE', 'DISCONNECTED', 'SUSPENDED'] &&
+             (!('adminOverride' in data) || data.adminOverride is bool) &&
              (!('disconnectRequestStatus' in data) || data.disconnectRequestStatus in ['NONE', 'PENDING', 'APPROVED', 'REJECTED']) &&
              (!('disconnectRequestedBy' in data) || data.disconnectRequestedBy == null || (data.disconnectRequestedBy is string && data.disconnectRequestedBy.size() <= 128)) &&
              (!('disconnectRequestedAtMillis' in data) || (data.disconnectRequestedAtMillis is int && data.disconnectRequestedAtMillis >= 0)) &&
@@ -179,45 +199,435 @@ service cloud.firestore {
              isValidTimestamp(data.createdAt);
     }
 
+    // --- Admin Identity & Sessions (Zero-Trust) ---
+
+    match /adminRoles/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isVerifiedSuperAdmin());
+      allow list: if isVerifiedSuperAdmin();
+      allow create: if isVerifiedSuperAdmin() &&
+                       isValidId(uid) &&
+                       incoming().role == 'SUPER_ADMIN' &&
+                       incoming().active is bool;
+      allow update: if isVerifiedSuperAdmin() &&
+                       isValidId(uid) &&
+                       uid != request.auth.uid &&
+                       (!('role' in incoming()) || incoming().role == 'SUPER_ADMIN') &&
+                       incoming().active is bool;
+      allow delete: if false;
+    }
+
+    match /adminSessions/{sessionId} {
+      allow get, list: if isVerifiedSuperAdmin();
+      allow create: if isVerifiedSuperAdmin() &&
+                       isValidId(sessionId) &&
+                       incoming().adminUid == request.auth.uid &&
+                       incoming().status == 'ACTIVE' &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isVerifiedSuperAdmin() &&
+                       incoming().status in ['ACTIVE', 'REVOKED', 'EXPIRED'] &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if false;
+    }
+
+    match /adminAuditLogs/{logId} {
+      allow get, list: if isVerifiedSuperAdmin();
+      allow create: if isVerifiedSuperAdmin() &&
+                       isValidId(logId) &&
+                       incoming().adminUid == request.auth.uid &&
+                       incoming().action is string && incoming().action.size() >= 1 && incoming().action.size() <= 80 &&
+                       incoming().targetType is string && incoming().targetId is string &&
+                       incoming().summary is string && incoming().summary.size() <= 500 &&
+                       isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
+    match /adminDevices/{deviceId} {
+      allow get, list: if isVerifiedSuperAdmin();
+      allow create, update: if isVerifiedSuperAdmin() &&
+                               isValidId(deviceId) &&
+                               incoming().adminUid == request.auth.uid &&
+                               incoming().active is bool &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if isVerifiedSuperAdmin() && existing().adminUid == request.auth.uid;
+    }
+
+    match /adminNotifications/{notifId} {
+      allow get, list: if isVerifiedSuperAdmin();
+      allow create: if isSignedIn() &&
+                       isValidId(notifId) &&
+                       incoming().read == false &&
+                       incoming().category in ['PAYMENTS', 'SUPPORT', 'USERS', 'WALLET', 'SUBSCRIPTIONS', 'SYSTEM'] &&
+                       incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 160 &&
+                       incoming().body is string && incoming().body.size() <= 600 &&
+                       isValidTimestamp(incoming().createdAt);
+      allow update: if isVerifiedSuperAdmin() &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAtMillis', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /adminNotificationPrefs/{uid} {
+      allow get: if isVerifiedSuperAdmin() && request.auth.uid == uid;
+      allow list: if false;
+      allow create, update: if isVerifiedSuperAdmin() &&
+                               request.auth.uid == uid &&
+                               incoming().lockScreenSafe is bool &&
+                               isValidTimestamp(incoming().updatedAt);
+      allow delete: if false;
+    }
+
+    match /userModerationLogs/{logId} {
+      allow get, list: if isVerifiedSuperAdmin();
+      allow create: if isVerifiedSuperAdmin() &&
+                       isValidId(logId) &&
+                       (('userId' in incoming() && incoming().userId is string) ||
+                        ('targetUid' in incoming() && incoming().targetUid is string)) &&
+                       incoming().action in ['ACTIVE', 'SUSPENDED', 'BANNED'] &&
+                       isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
+    match /backupRecords/{backupId} {
+      allow get, list: if isVerifiedSuperAdmin();
+      allow create, update: if isVerifiedSuperAdmin() &&
+                               isValidId(backupId) &&
+                               incoming().status is string;
+      allow delete: if false;
+    }
+
+    match /systemHealth/{docId} {
+      allow get, list, create, update: if isVerifiedSuperAdmin();
+      allow delete: if false;
+    }
+
+    // --- Numeric UID Allocator & Registry ---
+
+    match /uidCounters/{counterId} {
+      allow get: if isSignedIn() && counterId == 'users';
+      allow list: if false;
+      allow create: if isSignedIn() &&
+                       counterId == 'users' &&
+                       incoming().nextUid is int && incoming().nextUid >= 100001 &&
+                       incoming().keys().hasAll(['nextUid', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['nextUid', 'updatedAt']) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isSignedIn() &&
+                       counterId == 'users' &&
+                       incoming().nextUid is int &&
+                       incoming().nextUid == existing().nextUid + 1 &&
+                       incoming().keys().hasAll(['nextUid', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['nextUid', 'updatedAt']) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if false;
+    }
+
+    match /userUidRegistry/{uidNumber} {
+      allow get: if isSignedIn() && (
+        resource == null ||
+        existing().uid == request.auth.uid ||
+        isVerifiedSuperAdmin()
+      );
+      allow list: if isVerifiedSuperAdmin();
+      allow create: if isSignedIn() &&
+                       incoming().uid == request.auth.uid &&
+                       incoming().uidNumber is int && incoming().uidNumber >= 100000 &&
+                       incoming().keys().hasAll(['uid', 'uidNumber', 'createdAt']) &&
+                       incoming().keys().hasOnly(['uid', 'uidNumber', 'email', 'createdAt']) &&
+                       isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
     // --- Collection Rules ---
 
-    // Users collection strictly stores ONLY: userId, displayName, email (optional), connectionCode, createdAt, updatedAt.
-    // Never readable by partners or strangers, and never allows storing device/telemetry/points/personal data.
+    // Users collection strictly stores ONLY identity fields + optional permanent numeric uidNumber + accountStatus.
+    // Never stores device info, telemetry, or admin hashes, and never readable by other normal users.
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
-      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isVerifiedSuperAdmin());
+      allow list: if isSignedIn() && (request.auth.uid == userId || isVerifiedSuperAdmin());
 
       allow create: if isSignedIn() &&
                        isValidId(userId) &&
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'connectionCode', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'uidNumber', 'accountStatus', 'createdAt', 'updatedAt']) &&
+                       (!('accountStatus' in incoming()) || incoming().accountStatus == 'ACTIVE') &&
                        isValidMinimalUserProfile(incoming());
 
-      allow update: if isSignedIn() &&
-                       isValidId(userId) &&
-                       request.auth.uid == userId &&
-                       incoming().userId == request.auth.uid &&
-                       incoming().keys().hasAll(['userId', 'displayName', 'connectionCode', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'createdAt', 'updatedAt']) &&
-                       isValidMinimalUserProfile(incoming()) &&
-                       (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
-                       (!('connectionCode' in existing()) || !isValidModernConnectionCode(existing().connectionCode) || incoming().connectionCode == existing().connectionCode);
+      allow update: if isSignedIn() && isValidId(userId) && (
+        (
+          request.auth.uid == userId &&
+          incoming().userId == request.auth.uid &&
+          incoming().keys().hasAll(['userId', 'displayName', 'connectionCode', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'uidNumber', 'accountStatus', 'createdAt', 'updatedAt']) &&
+          isValidMinimalUserProfile(incoming()) &&
+          (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
+          (!('connectionCode' in existing()) || !isValidModernConnectionCode(existing().connectionCode) || incoming().connectionCode == existing().connectionCode) &&
+          (!('uidNumber' in existing()) || existing().uidNumber == null || (incoming().uidNumber == existing().uidNumber)) &&
+          (!('accountStatus' in existing()) || incoming().accountStatus == existing().accountStatus) &&
+          (!('accountStatus' in incoming()) || ('accountStatus' in existing() && incoming().accountStatus == existing().accountStatus) || (!('accountStatus' in existing()) && incoming().accountStatus == 'ACTIVE'))
+        ) ||
+        (
+          isVerifiedSuperAdmin() &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'accountStatus', 'banReason', 'banExpiresAtMillis', 'uidNumber', 'displayName', 'updatedAt'
+          ]) &&
+          (!('accountStatus' in incoming()) || incoming().accountStatus in ['ACTIVE', 'SUSPENDED', 'BANNED']) &&
+          isValidTimestamp(incoming().updatedAt)
+        )
+      );
 
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
 
-      // Telemetry subcollection is completely disabled for read & write (owner delete permitted only to purge pre-existing legacy docs).
       match /telemetry/{category} {
         allow get, list, create, update: if false;
         allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
       }
     }
 
+    // --- Authoritative User Wallets & Immutable Ledger ---
+
+    match /wallets/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isVerifiedSuperAdmin());
+      allow list: if isVerifiedSuperAdmin();
+
+      allow create: if isSignedIn() && isValidId(userId) && (
+        isVerifiedSuperAdmin() ||
+        (
+          request.auth.uid == userId &&
+          incoming().userId == request.auth.uid &&
+          incoming().balance is int && incoming().balance >= 0 && incoming().balance <= 50000 &&
+          (!('lovePointsExpiresAtMillis' in incoming()) || (incoming().lovePointsExpiresAtMillis is int && incoming().lovePointsExpiresAtMillis >= 0)) &&
+          (!('accountStatus' in incoming()) || incoming().accountStatus == 'ACTIVE') &&
+          isValidTimestamp(incoming().createdAt) &&
+          isValidTimestamp(incoming().updatedAt)
+        )
+      );
+
+      allow update: if isSignedIn() && isValidId(userId) && (
+        (
+          isVerifiedSuperAdmin() &&
+          (!('balance' in incoming()) || (incoming().balance is int && incoming().balance >= 0)) &&
+          (!('accountStatus' in incoming()) || incoming().accountStatus in ['ACTIVE', 'SUSPENDED', 'BANNED']) &&
+          isValidTimestamp(incoming().updatedAt)
+        ) ||
+        (
+          request.auth.uid == userId &&
+          incoming().userId == request.auth.uid &&
+          (!('accountStatus' in existing()) || existing().accountStatus == 'ACTIVE') &&
+          (!('accountStatus' in incoming()) || incoming().accountStatus == existing().accountStatus) &&
+          incoming().balance is int && incoming().balance >= 0 &&
+          incoming().balance >= existing().balance &&
+          (incoming().balance - existing().balance) <= 500 &&
+          isValidTimestamp(incoming().updatedAt)
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    match /walletTransactions/{txId} {
+      allow get, list: if isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        isVerifiedSuperAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(txId) &&
+                       incoming().keys().hasAll(['userId', 'delta', 'balanceBefore', 'balanceAfter', 'source', 'reason', 'idempotencyKey', 'createdAt']) &&
+                       incoming().keys().hasOnly(['userId', 'delta', 'balanceBefore', 'balanceAfter', 'source', 'reason', 'idempotencyKey', 'adminId', 'createdAt']) &&
+                       incoming().delta is int &&
+                       incoming().balanceBefore is int && incoming().balanceAfter is int &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       (
+                         isVerifiedSuperAdmin() ||
+                         (
+                           incoming().userId == request.auth.uid &&
+                           incoming().delta >= 0 &&
+                           incoming().delta <= 50000 &&
+                           incoming().balanceAfter == (incoming().balanceBefore + incoming().delta)
+                         )
+                       );
+      allow update, delete: if false;
+    }
+
+    match /rewards/{rewardId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isVerifiedSuperAdmin();
+    }
+
+    match /rewardClaims/{claimId} {
+      allow get, list: if isSignedIn() && (
+        resource == null ||
+        existing().userId == request.auth.uid ||
+        isVerifiedSuperAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(claimId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().coinsGranted is int && incoming().coinsGranted > 0 && incoming().coinsGranted <= 500 &&
+                       isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
+    match /subscriptionPackages/{packageId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isVerifiedSuperAdmin();
+    }
+
+    match /userSubscriptions/{subId} {
+      allow get, list: if isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        isVerifiedSuperAdmin()
+      );
+      allow create, update: if isVerifiedSuperAdmin();
+      allow delete: if false;
+    }
+
+    match /paymentRequests/{requestId} {
+      allow get, list: if isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        isVerifiedSuperAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(requestId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'PENDING' &&
+                       incoming().paymentMethod in ['bKash', 'Nagad'] &&
+                       incoming().tierName is string && incoming().tierName.size() >= 1 &&
+                       incoming().amountBdt is number && incoming().amountBdt > 0 &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isVerifiedSuperAdmin() &&
+                       incoming().status in ['PENDING', 'APPROVED', 'REJECTED'] &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if false;
+    }
+
+    match /notificationCampaigns/{campaignId} {
+      allow get, list, create, update: if isVerifiedSuperAdmin();
+      allow delete: if false;
+    }
+
+    match /userNotifications/{notifId} {
+      allow get, list: if isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        isVerifiedSuperAdmin()
+      );
+      allow create: if isVerifiedSuperAdmin();
+      allow update: if isVerifiedSuperAdmin() || (
+        isSignedIn() &&
+        existing().userId == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAtMillis', 'updatedAt']) &&
+        isValidTimestamp(incoming().updatedAt)
+      );
+      allow delete: if isSignedIn() && (
+        existing().userId == request.auth.uid ||
+        isVerifiedSuperAdmin()
+      );
+    }
+
+    match /applicationSettings/{settingId} {
+      allow get: if settingId == 'global' || isSignedIn();
+      allow list: if isSignedIn();
+      allow create, update, delete: if isVerifiedSuperAdmin();
+    }
+
+    match /appBanners/{bannerId} {
+      allow get, list: if isSignedIn();
+      allow create, update: if isVerifiedSuperAdmin() &&
+                               isValidId(bannerId) &&
+                               incoming().placement in ['HOME_ANNOUNCEMENT', 'SUBSCRIPTION_BANNER'] &&
+                               incoming().title is string && incoming().title.size() <= 160 &&
+                               incoming().message is string && incoming().message.size() <= 800 &&
+                               incoming().active is bool &&
+                               (!('sortOrder' in incoming()) || incoming().sortOrder is int) &&
+                               (!('priority' in incoming()) || incoming().priority is int);
+      allow delete: if isVerifiedSuperAdmin();
+    }
+
+    match /upcomingFeatures/{featureId} {
+      allow get, list: if isSignedIn();
+      allow create, update, delete: if isVerifiedSuperAdmin();
+    }
+
+    match /userActivityLogs/{logId} {
+      allow get, list: if isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        isVerifiedSuperAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       incoming().userId == request.auth.uid &&
+                       isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
+    match /errorLogs/{logId} {
+      allow get, list: if isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        isVerifiedSuperAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       incoming().userId == request.auth.uid &&
+                       isValidTimestamp(incoming().createdAt);
+      allow update, delete: if false;
+    }
+
+    match /supportTickets/{ticketId} {
+      allow get, list: if isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        isVerifiedSuperAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(ticketId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'OPEN' &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isVerifiedSuperAdmin() || (
+        isSignedIn() &&
+        existing().userId == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'message', 'status', 'lastSenderRole', 'closedAtMillis', 'reopenedAtMillis', 'expiresAtMillis', 'updatedAt'
+        ]) &&
+        incoming().status in ['OPEN', 'CLOSED'] &&
+        isValidTimestamp(incoming().updatedAt)
+      );
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get, list: if isSignedIn() && isValidId(ticketId) && isValidId(messageId) && (
+          isVerifiedSuperAdmin() ||
+          (exists(/databases/$(database)/documents/supportTickets/$(ticketId)) &&
+           get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid)
+        );
+        allow create: if isSignedIn() &&
+                         isValidId(ticketId) &&
+                         isValidId(messageId) &&
+                         incoming().senderUid == request.auth.uid &&
+                         incoming().text is string &&
+                         incoming().text.size() >= 1 &&
+                         incoming().text.size() <= 1500 &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         (
+                           (isVerifiedSuperAdmin() && incoming().senderRole in ['ADMIN', 'SUPER_ADMIN']) ||
+                           (incoming().senderRole == 'USER' &&
+                            exists(/databases/$(database)/documents/supportTickets/$(ticketId)) &&
+                            get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid)
+                         );
+        allow update, delete: if false;
+      }
+    }
+
+    match /analyticsDaily/{dayKey} {
+      allow get, list, create, update: if isVerifiedSuperAdmin();
+      allow delete: if false;
+    }
+
+    // --- Partner Connection & Relay Channels ---
+
     match /connectionCodes/{code} {
-      // Single-document lookup by exact CC-... code only; no collection enumeration
       allow get: if isSignedIn() && isValidConnectionCode(code);
-      allow list: if false;
+      allow list: if isVerifiedSuperAdmin();
 
       allow create: if isSignedIn() &&
                        isValidConnectionCode(code) &&
@@ -227,52 +637,55 @@ service cloud.firestore {
                        incoming().keys().hasAll(['code', 'ownerUid', 'ownerName', 'createdAt', 'updatedAt']) &&
                        incoming().keys().hasOnly(['code', 'ownerUid', 'ownerName', 'activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'updatedAt']);
 
-      allow update: if isSignedIn() &&
-                       isValidConnectionCode(code) &&
-                       isValidConnectionCodeDoc(incoming()) &&
-                       incoming().code == existing().code &&
-                       incoming().ownerUid == existing().ownerUid &&
-                       (
-                         (
-                           existing().ownerUid == request.auth.uid &&
-                           incoming().keys().hasAll(['code', 'ownerUid', 'ownerName', 'createdAt', 'updatedAt']) &&
-                           incoming().keys().hasOnly(['code', 'ownerUid', 'ownerName', 'activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'updatedAt']) &&
-                           (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt)
-                         ) ||
-                         (
-                           (
-                             (('createdAt' in existing()) && existing().createdAt != null && incoming().createdAt == existing().createdAt) ||
-                             (!('createdAt' in existing()) || existing().createdAt == null)
-                           ) &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'ownerName', 'updatedAt']) &&
-                           (
-                             !('ownerName' in existing()) ||
-                             !(existing().ownerName is string) ||
-                             existing().ownerName.size() == 0 ||
-                             incoming().ownerName == existing().ownerName
-                           ) &&
-                           (
-                             (
-                               incoming().activeOwnerCount == 1 &&
-                               incoming().activeOwnerInitiatorUid == request.auth.uid &&
-                               isCodeSlotFreeOrStale(existing(), request.auth.uid) &&
-                               getAfter(/databases/$(database)/documents/connections/$(request.auth.uid + '_' + existing().ownerUid)).data.status == 'ACTIVE'
-                             ) ||
-                             (
-                               incoming().activeOwnerCount == 0 &&
-                               incoming().activeOwnerInitiatorUid == null &&
-                               existing().activeOwnerInitiatorUid == request.auth.uid &&
-                               getAfter(/databases/$(database)/documents/connections/$(request.auth.uid + '_' + existing().ownerUid)).data.status == 'DISCONNECTED'
-                             )
-                           )
-                         )
-                       );
+      allow update: if isSignedIn() && isValidConnectionCode(code) && isValidConnectionCodeDoc(incoming()) && (
+        (
+          incoming().code == existing().code &&
+          incoming().ownerUid == existing().ownerUid &&
+          (
+            (
+              existing().ownerUid == request.auth.uid &&
+              incoming().keys().hasAll(['code', 'ownerUid', 'ownerName', 'createdAt', 'updatedAt']) &&
+              incoming().keys().hasOnly(['code', 'ownerUid', 'ownerName', 'activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'updatedAt']) &&
+              (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt)
+            ) ||
+            (
+              (
+                (('createdAt' in existing()) && existing().createdAt != null && incoming().createdAt == existing().createdAt) ||
+                (!('createdAt' in existing()) || existing().createdAt == null)
+              ) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['activeOwnerCount', 'activeOwnerInitiatorUid', 'createdAt', 'ownerName', 'updatedAt']) &&
+              (
+                !('ownerName' in existing()) ||
+                !(existing().ownerName is string) ||
+                existing().ownerName.size() == 0 ||
+                incoming().ownerName == existing().ownerName
+              ) &&
+              (
+                (
+                  incoming().activeOwnerCount == 1 &&
+                  incoming().activeOwnerInitiatorUid == request.auth.uid &&
+                  isCodeSlotFreeOrStale(existing(), request.auth.uid) &&
+                  getAfter(/databases/$(database)/documents/connections/$(request.auth.uid + '_' + existing().ownerUid)).data.status == 'ACTIVE'
+                ) ||
+                (
+                  incoming().activeOwnerCount == 0 &&
+                  incoming().activeOwnerInitiatorUid == null &&
+                  existing().activeOwnerInitiatorUid == request.auth.uid &&
+                  getAfter(/databases/$(database)/documents/connections/$(request.auth.uid + '_' + existing().ownerUid)).data.status == 'DISCONNECTED'
+                )
+              )
+            )
+          )
+        ) ||
+        isVerifiedSuperAdmin()
+      );
 
-      allow delete: if isSignedIn() && isValidConnectionCode(code) && existing().ownerUid == request.auth.uid;
+      allow delete: if isSignedIn() && isValidConnectionCode(code) && (existing().ownerUid == request.auth.uid || isVerifiedSuperAdmin());
     }
 
     match /connections/{connectionId} {
       allow get: if isSignedIn() && isValidId(connectionId) && (
+        isVerifiedSuperAdmin() ||
         (resource == null && isConnectionMemberId(connectionId)) ||
         (resource != null && (
           ('memberUids' in existing() && request.auth.uid in existing().memberUids) ||
@@ -281,87 +694,99 @@ service cloud.firestore {
             ('ownerUid' in existing() && existing().ownerUid == request.auth.uid)))
         ))
       );
-      allow list: if isSignedIn() && request.auth.uid in existing().memberUids;
+      allow list: if isSignedIn() && (
+        isVerifiedSuperAdmin() ||
+        request.auth.uid in existing().memberUids
+      );
 
-      allow create: if isSignedIn() &&
-                       isValidId(connectionId) &&
-                       connectionId == (incoming().initiatorUid + '_' + incoming().ownerUid) &&
-                       incoming().initiatorUid == request.auth.uid &&
-                       isValidPartnerConnection(incoming()) &&
-                       incoming().status == 'ACTIVE' &&
-                       incoming().keys().hasAll([
-                         'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
-                         'ownerCode', 'memberUids', 'status', 'createdAt', 'updatedAt'
-                       ]) &&
-                       incoming().keys().hasOnly([
-                         'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
-                         'ownerPartnerNickname', 'ownerCode', 'memberUids', 'status',
-                         'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
-                         'createdAt', 'updatedAt'
-                       ]) &&
-                       exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) &&
-                       get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.ownerUid == incoming().ownerUid &&
-                       isCodeSlotFreeOrStale(
-                         get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data,
-                         incoming().initiatorUid
-                       );
+      allow create: if isSignedIn() && isValidId(connectionId) && isValidPartnerConnection(incoming()) && (
+        isVerifiedSuperAdmin() ||
+        (
+          isUserAccountActive(request.auth.uid) &&
+          connectionId == (incoming().initiatorUid + '_' + incoming().ownerUid) &&
+          incoming().initiatorUid == request.auth.uid &&
+          incoming().status == 'ACTIVE' &&
+          (!('adminOverride' in incoming()) || incoming().adminOverride == false) &&
+          incoming().keys().hasAll([
+            'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
+            'ownerCode', 'memberUids', 'status', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
+            'ownerPartnerNickname', 'ownerCode', 'memberUids', 'status', 'adminOverride',
+            'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
+            'createdAt', 'updatedAt'
+          ]) &&
+          exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) &&
+          get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.ownerUid == incoming().ownerUid &&
+          isCodeSlotFreeOrStale(
+            get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data,
+            incoming().initiatorUid
+          )
+        )
+      );
 
-      allow update: if isSignedIn() &&
-                       isValidId(connectionId) &&
-                       (
-                         ('memberUids' in existing() && request.auth.uid in existing().memberUids) ||
-                         (isConnectionMemberId(connectionId) && existing().initiatorUid == request.auth.uid)
-                       ) &&
-                       isValidPartnerConnection(incoming()) &&
-                       incoming().initiatorUid == existing().initiatorUid &&
-                       incoming().ownerUid == existing().ownerUid &&
-                       (
-                         incoming().ownerCode == existing().ownerCode ||
-                         (
-                           request.auth.uid == existing().initiatorUid &&
-                           exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) &&
-                           get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.ownerUid == existing().ownerUid
-                         )
-                       ) &&
-                       (
-                         incoming().memberUids == [existing().initiatorUid, existing().ownerUid] ||
-                         ('memberUids' in existing() && incoming().memberUids == existing().memberUids)
-                       ) &&
-                       (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
-                       (
-                         incoming().status == existing().status ||
-                         request.auth.uid == existing().initiatorUid
-                       ) &&
-                       (
-                         !(existing().status != 'ACTIVE' && incoming().status == 'ACTIVE') ||
-                         !exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) ||
-                         isCodeSlotFreeOrStale(
-                           get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data,
-                           existing().initiatorUid
-                         )
-                       ) &&
-                       (
-                         incoming().diff(existing()).affectedKeys().hasOnly([
-                           'status', 'ownerCode', 'partnerNickname', 'ownerPartnerNickname', 'initiatorName', 'ownerName',
-                           'memberUids', 'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
-                           'createdAt', 'updatedAt'
-                         ]) ||
-                         (
-                           request.auth.uid == existing().initiatorUid &&
-                           incoming().keys().hasAll([
-                             'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
-                             'ownerCode', 'memberUids', 'status', 'createdAt', 'updatedAt'
-                           ]) &&
-                           incoming().keys().hasOnly([
-                             'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
-                             'ownerPartnerNickname', 'ownerCode', 'memberUids', 'status',
-                             'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
-                             'createdAt', 'updatedAt'
-                           ])
-                         )
-                       );
+      allow update: if isSignedIn() && isValidId(connectionId) && isValidPartnerConnection(incoming()) && (
+        isVerifiedSuperAdmin() ||
+        (
+          (
+            ('memberUids' in existing() && request.auth.uid in existing().memberUids) ||
+            (isConnectionMemberId(connectionId) && existing().initiatorUid == request.auth.uid)
+          ) &&
+          incoming().initiatorUid == existing().initiatorUid &&
+          incoming().ownerUid == existing().ownerUid &&
+          (
+            incoming().ownerCode == existing().ownerCode ||
+            (
+              request.auth.uid == existing().initiatorUid &&
+              exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) &&
+              get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data.ownerUid == existing().ownerUid
+            )
+          ) &&
+          (
+            incoming().memberUids == [existing().initiatorUid, existing().ownerUid] ||
+            ('memberUids' in existing() && incoming().memberUids == existing().memberUids)
+          ) &&
+          (!('createdAt' in existing()) || existing().createdAt == null || incoming().createdAt == existing().createdAt) &&
+          (
+            incoming().status == existing().status ||
+            request.auth.uid == existing().initiatorUid
+          ) &&
+          (
+            !(existing().status != 'ACTIVE' && incoming().status == 'ACTIVE') ||
+            !exists(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)) ||
+            isCodeSlotFreeOrStale(
+              get(/databases/$(database)/documents/connectionCodes/$(incoming().ownerCode)).data,
+              existing().initiatorUid
+            )
+          ) &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'ownerCode', 'partnerNickname', 'ownerPartnerNickname', 'initiatorName', 'ownerName',
+              'memberUids', 'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
+              'createdAt', 'updatedAt'
+            ]) ||
+            (
+              request.auth.uid == existing().initiatorUid &&
+              incoming().keys().hasAll([
+                'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
+                'ownerCode', 'memberUids', 'status', 'createdAt', 'updatedAt'
+              ]) &&
+              incoming().keys().hasOnly([
+                'initiatorUid', 'initiatorName', 'ownerUid', 'ownerName', 'partnerNickname',
+                'ownerPartnerNickname', 'ownerCode', 'memberUids', 'status', 'adminOverride',
+                'disconnectRequestStatus', 'disconnectRequestedBy', 'disconnectRequestedAtMillis', 'disconnectRespondedAtMillis',
+                'createdAt', 'updatedAt'
+              ])
+            )
+          )
+        )
+      );
 
-      allow delete: if isSignedIn() && isValidId(connectionId) && request.auth.uid in existing().memberUids;
+      allow delete: if isSignedIn() && isValidId(connectionId) && (
+        request.auth.uid in existing().memberUids ||
+        isVerifiedSuperAdmin()
+      );
 
       match /relay/{packetId} {
         allow get: if isSignedIn() && isValidId(connectionId) && isValidId(packetId) && (

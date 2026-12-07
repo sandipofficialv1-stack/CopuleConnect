@@ -86,9 +86,14 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.rounded.Campaign
+import androidx.compose.material.icons.rounded.AutoAwesome
 import com.example.R
+import com.example.data.AppBannerRecord
+import com.example.data.ApplicationSettingsConfig
 import com.example.data.PartnerConnection
 import com.example.data.PermissionKey
+import com.example.data.UpcomingFeatureConfig
 import com.example.data.UserProfile
 import com.example.device.HeartbeatSnapshot
 import com.example.device.PartnerNotificationHelper
@@ -167,7 +172,13 @@ fun HomeDashboardScreen(
     onNavigateConnectPartner: () -> Unit,
     onNavigatePermissions: () -> Unit,
     onOpenChat: () -> Unit,
-    onFeedback: (String) -> Unit
+    onFeedback: (String) -> Unit,
+    appSettings: ApplicationSettingsConfig = ApplicationSettingsConfig(),
+    upcomingFeatures: List<UpcomingFeatureConfig> = emptyList(),
+    appBanners: List<AppBannerRecord> = emptyList(),
+    dismissedBannerIds: Set<String> = emptySet(),
+    onDismissBanner: (String) -> Unit = {},
+    onOpenUrl: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     @Suppress("DEPRECATION")
@@ -184,6 +195,13 @@ fun HomeDashboardScreen(
     }
 
     val activeConns = connections.filter { it.isActive() }
+    val homeBanners = remember(appBanners, dismissedBannerIds, nowMs) {
+        appBanners.filter { banner ->
+            banner.placement == "HOME_ANNOUNCEMENT" &&
+                banner.id !in dismissedBannerIds &&
+                banner.isCurrentlyVisible(nowMs)
+        }.sortedBy { it.priority }
+    }
 
     Column(
         modifier = Modifier
@@ -192,6 +210,96 @@ fun HomeDashboardScreen(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (homeBanners.isNotEmpty()) {
+            homeBanners.forEach { banner ->
+                CopuleCard(borderColor = PinkPrimary.copy(alpha = 0.72f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        PremiumIconBadge(
+                            icon = Icons.Rounded.Campaign,
+                            size = 38.dp,
+                            iconSize = 19.dp
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = banner.title.ifBlank { "Announcement" },
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = PinkPrimary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (banner.badgeText.isNotBlank()) {
+                                    StatusPill(text = banner.badgeText, tone = PillTone.ROSE, showDot = false)
+                                }
+                            }
+                            if (banner.message.isNotBlank()) {
+                                Text(
+                                    text = banner.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextPrimary
+                                )
+                            }
+                            if (banner.ctaText.isNotBlank() && banner.ctaUrl.isNotBlank()) {
+                                OutlinedRoseButton(
+                                    text = banner.ctaText,
+                                    onClick = { onOpenUrl(banner.ctaUrl) },
+                                    modifier = Modifier.padding(top = 4.dp),
+                                    testTag = "home_banner_cta_${banner.id}"
+                                )
+                            }
+                        }
+                        if (banner.dismissible) {
+                            IconButton(
+                                onClick = { onDismissBanner(banner.id) },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("dismiss_home_banner_${banner.id}")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss announcement",
+                                    tint = RoseMuted
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (appSettings.announcementEnabled && appSettings.announcementMessage.isNotBlank()) {
+            CopuleCard(borderColor = PinkPrimary.copy(alpha = 0.7f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PremiumIconBadge(
+                        icon = Icons.Rounded.Campaign,
+                        size = 38.dp,
+                        iconSize = 19.dp
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = appSettings.announcementTitle.ifBlank { "Announcement" },
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = PinkPrimary
+                        )
+                        Text(
+                            text = appSettings.announcementMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary
+                        )
+                    }
+                }
+            }
+        }
+
         if (adminUnlocked) {
             CopuleCard(borderColor = GreenPillBorder) {
                 Row(
@@ -760,6 +868,45 @@ fun HomeDashboardScreen(
                         Text("Tap to review device permissions", style = MaterialTheme.typography.bodySmall, color = RoseMuted)
                     }
                     Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = RoseMuted)
+                }
+            }
+        }
+
+        val visibleFeatures = upcomingFeatures.filter { it.enabled && it.visibility == "VISIBLE" }
+        if (visibleFeatures.isNotEmpty()) {
+            CopuleCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        PremiumIconBadge(icon = Icons.Rounded.AutoAwesome, size = 36.dp, iconSize = 18.dp)
+                        Text("Upcoming Features", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                    }
+                    StatusPill(text = "${visibleFeatures.size}", tone = PillTone.ROSE, showDot = false)
+                }
+                visibleFeatures.take(4).forEach { feat ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = BgSurfaceElevated,
+                        border = BorderStroke(1.dp, BorderRose),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(feat.title, style = MaterialTheme.typography.labelLarge, color = TextPrimary)
+                                StatusPill(text = "v${feat.targetVersion}", tone = PillTone.AMBER, showDot = false)
+                            }
+                            if (feat.description.isNotBlank()) {
+                                Text(feat.description, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            }
+                        }
+                    }
                 }
             }
         }

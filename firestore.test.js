@@ -641,3 +641,559 @@ test("User B queries and sees User A as connected, self-connection is rejected, 
   await assertSucceeds(reconnBatch.commit());
 });
 
+test("Numeric UID allocator and immutable registry work strictly per user without tampering", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const assertModule = require("node:assert/strict");
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set(buildMinimalUserDoc(ALICE_UID, ALICE_CODE))
+  );
+
+  // Alice atomically allocates numeric UID 100001
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const userSnap = await tx.get(aliceDb.collection("users").doc(ALICE_UID));
+      tx.set(aliceDb.collection("uidCounters").doc("users"), {
+        nextUid: 100001,
+        updatedAt: pastDate(500),
+      });
+      tx.set(aliceDb.collection("userUidRegistry").doc("100001"), {
+        uid: ALICE_UID,
+        uidNumber: 100001,
+        email: "alice@example.com",
+        createdAt: pastDate(500),
+      });
+      tx.update(aliceDb.collection("users").doc(ALICE_UID), {
+        userId: ALICE_UID,
+        displayName: "Alice",
+        email: "alice_uid_101@gmail.com",
+        connectionCode: ALICE_CODE,
+        uidNumber: 100001,
+        createdAt: userSnap.data().createdAt,
+        updatedAt: pastDate(400),
+      });
+    })
+  );
+
+  const aliceUserSnap = await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).get());
+  assertModule.equal(aliceUserSnap.data().uidNumber, 100001);
+
+  // Alice CANNOT change her uidNumber once assigned
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      uidNumber: 999999,
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Bob CANNOT overwrite registry 100001 or read Alice's user doc
+  await assertFails(
+    bobDb.collection("userUidRegistry").doc("100001").set({
+      uid: BOB_UID,
+      uidNumber: 100001,
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).get());
+});
+
+test("Wallets, reward claims, immutable transactions, and payment requests enforce zero-trust isolation", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  // Alice creates her wallet & reward claim
+  await assertSucceeds(
+    aliceDb.collection("wallets").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      balance: 60,
+      lovePointsExpiresAtMillis: Date.now() + 86400000,
+      starterClaimed: true,
+      accountStatus: "ACTIVE",
+      migratedFromLocal: true,
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("rewardClaims").doc(`${ALICE_UID}_STARTER_once`).set({
+      userId: ALICE_UID,
+      rewardKey: "STARTER",
+      dayKey: "once",
+      coinsGranted: 60,
+      createdAt: pastDate(),
+    })
+  );
+
+  // Double-claim update or recreate on rewardClaims is blocked
+  await assertFails(
+    aliceDb.collection("rewardClaims").doc(`${ALICE_UID}_STARTER_once`).update({
+      coinsGranted: 120,
+    })
+  );
+
+  // Arbitrary huge wallet minting by normal user (> 500 delta) is blocked
+  await assertFails(
+    aliceDb.collection("wallets").doc(ALICE_UID).update({
+      balance: 99999,
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Normal user CANNOT suspend/modify own accountStatus
+  await assertFails(
+    aliceDb.collection("wallets").doc(ALICE_UID).update({
+      accountStatus: "BANNED",
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Bob cannot read or mutate Alice's wallet or submit payments for Alice
+  await assertFails(bobDb.collection("wallets").doc(ALICE_UID).get());
+  await assertFails(
+    bobDb.collection("paymentRequests").doc("pay_spoof").set({
+      userId: ALICE_UID,
+      tierName: "Gold",
+      amountBdt: 119,
+      status: "PENDING",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Alice submits payment request -> succeeds only as PENDING, cannot self-approve
+  await assertSucceeds(
+    aliceDb.collection("paymentRequests").doc("pay_alice_1").set({
+      userId: ALICE_UID,
+      tierName: "Gold",
+      amountBdt: 119,
+      lovePoints: 150,
+      durationDays: 5,
+      paymentMethod: "bKash",
+      transactionRef: "TX12345",
+      status: "PENDING",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("paymentRequests").doc("pay_alice_1").update({
+      status: "APPROVED",
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Immutable wallet transaction creation succeeds; update/delete fails
+  await assertSucceeds(
+    aliceDb.collection("walletTransactions").doc("tx_alice_1").set({
+      userId: ALICE_UID,
+      delta: 60,
+      balanceBefore: 0,
+      balanceAfter: 60,
+      source: "STARTER_BUNDLE",
+      reason: "Starter reward",
+      idempotencyKey: "starter_alice",
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("walletTransactions").doc("tx_alice_1").update({ delta: 6000 })
+  );
+  await assertFails(aliceDb.collection("walletTransactions").doc("tx_alice_1").delete());
+});
+
+test("Super Admin controls require verified adminRoles (QdWOPI7DOtR8ZHfv59Ws289MJFx1), block client session forgery, and enforce active/role checks", async () => {
+  const configuredSuperAdminUid = "QdWOPI7DOtR8ZHfv59Ws289MJFx1";
+  const inactiveAdminUid = "inactive_admin_901";
+  const wrongRoleAdminUid = "wrong_role_admin_902";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const spoofClaimAliceDb = testEnv.authenticatedContext(ALICE_UID, { superAdmin: true }).firestore();
+  const superAdminDb = testEnv.authenticatedContext(configuredSuperAdminUid).firestore();
+  const inactiveAdminDb = testEnv.authenticatedContext(inactiveAdminUid).firestore();
+  const wrongRoleAdminDb = testEnv.authenticatedContext(wrongRoleAdminUid).firestore();
+
+  // Normal user CANNOT self-promote via adminRoles, cannot forge adminSessions, and cannot edit applicationSettings
+  await assertFails(
+    aliceDb.collection("adminRoles").doc(ALICE_UID).set({
+      role: "SUPER_ADMIN",
+      active: true,
+    })
+  );
+  await assertFails(aliceDb.collection("adminRoles").get());
+  await assertFails(
+    aliceDb.collection("adminSessions").doc("sess_fake_alice").set({
+      adminUid: ALICE_UID,
+      keyAuthUsername: "alice",
+      status: "ACTIVE",
+      deviceHash: "12345678abcd",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+      expiresAt: new Date(Date.now() + 3600000),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("applicationSettings").doc("global").set({
+      maintenanceMode: true,
+    })
+  );
+
+  // Even a custom claim without an active SUPER_ADMIN Firestore adminRoles document MUST fail closed
+  await assertFails(
+    spoofClaimAliceDb.collection("applicationSettings").doc("global").set({
+      maintenanceMode: true,
+    })
+  );
+
+  // Provision verified Super Admin + inactive/wrong-role edge cases + sample server session
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("adminRoles").doc(configuredSuperAdminUid).set({
+      role: "SUPER_ADMIN",
+      active: true,
+      createdAt: pastDate(),
+    });
+    await db.collection("adminRoles").doc(inactiveAdminUid).set({
+      role: "SUPER_ADMIN",
+      active: false,
+      createdAt: pastDate(),
+    });
+    await db.collection("adminRoles").doc(wrongRoleAdminUid).set({
+      role: "MODERATOR",
+      active: true,
+      createdAt: pastDate(),
+    });
+    await db.collection("adminSessions").doc("sess_server_issued_1").set({
+      adminUid: configuredSuperAdminUid,
+      keyAuthUsername: "sandip_super",
+      status: "ACTIVE",
+      deviceHash: "devicehash123456",
+      tokenHash: "abc123tokenhash",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+      expiresAt: new Date(Date.now() + 3600000),
+    });
+    await db.collection("users").doc(ALICE_UID).set(buildMinimalUserDoc(ALICE_UID, ALICE_CODE));
+    await db.collection("wallets").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      balance: 60,
+      lovePointsExpiresAtMillis: Date.now() + 86400000,
+      accountStatus: "ACTIVE",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    });
+    await db.collection("paymentRequests").doc("pay_req_99").set({
+      userId: ALICE_UID,
+      tierName: "Platinum",
+      amountBdt: 149,
+      lovePoints: 210,
+      durationDays: 7,
+      status: "PENDING",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    });
+  });
+
+  // Inactive (active=false) or changed role (!= SUPER_ADMIN) MUST be rejected from Super Admin actions
+  await assertFails(
+    inactiveAdminDb.collection("applicationSettings").doc("global").set({
+      maintenanceMode: true,
+      updatedBy: inactiveAdminUid,
+      updatedAt: pastDate(500),
+    })
+  );
+  await assertFails(
+    wrongRoleAdminDb.collection("paymentRequests").doc("pay_req_99").update({
+      status: "APPROVED",
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Verified Super Admin can grant/revoke another user's SUPER_ADMIN role, but cannot tamper with own role or delete adminRoles
+  await assertSucceeds(
+    superAdminDb.collection("adminRoles").doc(ALICE_UID).set({
+      role: "SUPER_ADMIN",
+      active: true,
+    })
+  );
+  await assertFails(
+    superAdminDb.collection("adminRoles").doc(configuredSuperAdminUid).update({
+      active: false,
+    })
+  );
+  await assertFails(
+    superAdminDb.collection("adminRoles").doc(ALICE_UID).delete()
+  );
+  await assertSucceeds(
+    superAdminDb.collection("adminSessions").doc("sess_client_issued").set({
+      adminUid: configuredSuperAdminUid,
+      keyAuthUsername: "sandip_super",
+      status: "ACTIVE",
+      deviceHash: "devicehash123456",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+      expiresAt: new Date(Date.now() + 3600000),
+    })
+  );
+  await assertSucceeds(
+    superAdminDb.collection("adminSessions").doc("sess_server_issued_1").update({
+      status: "REVOKED",
+      updatedAt: pastDate(100),
+    })
+  );
+
+  // Verified Super Admin (QdWOPI7DOtR8ZHfv59Ws289MJFx1) can read own adminRoles doc and adminSessions
+  await assertSucceeds(superAdminDb.collection("adminRoles").doc(configuredSuperAdminUid).get());
+  await assertSucceeds(superAdminDb.collection("adminSessions").doc("sess_server_issued_1").get());
+  await assertFails(aliceDb.collection("adminSessions").doc("sess_server_issued_1").get());
+
+  // Verified Super Admin can approve payment, credit/debit coins, update app settings, and write audit log
+  await assertSucceeds(
+    superAdminDb.collection("paymentRequests").doc("pay_req_99").update({
+      status: "APPROVED",
+      adminNote: "Verified bKash TRX",
+      updatedAt: pastDate(500),
+    })
+  );
+
+  await assertSucceeds(
+    superAdminDb.collection("wallets").doc(ALICE_UID).update({
+      balance: 1500,
+      accountStatus: "ACTIVE",
+      updatedAt: pastDate(400),
+    })
+  );
+
+  // Super Admin coin debit ledger (negative delta) succeeds while normal user negative delta fails
+  await assertSucceeds(
+    superAdminDb.collection("walletTransactions").doc("tx_admin_debit_1").set({
+      userId: ALICE_UID,
+      delta: -250,
+      balanceBefore: 1500,
+      balanceAfter: 1250,
+      source: "SUPER_ADMIN_DEBIT",
+      reason: "Manual coin debit correction",
+      idempotencyKey: "admin_debit_alice_1",
+      adminId: configuredSuperAdminUid,
+      createdAt: pastDate(350),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("walletTransactions").doc("tx_alice_negative").set({
+      userId: ALICE_UID,
+      delta: -50,
+      balanceBefore: 1250,
+      balanceAfter: 1200,
+      source: "CLIENT_FORGED",
+      reason: "Spoof",
+      idempotencyKey: "spoof_neg",
+      createdAt: pastDate(340),
+    })
+  );
+
+  await assertSucceeds(
+    superAdminDb.collection("applicationSettings").doc("global").set({
+      maintenanceMode: false,
+      minSupportedVersion: "1.4.0",
+      latestVersion: "1.5.0",
+      latestApkUrl: "https://example.com/CoupleConnect-1.5.0.apk",
+      mandatoryUpdate: false,
+      updatedBy: configuredSuperAdminUid,
+      updatedAt: pastDate(300),
+    })
+  );
+
+  // Unauthenticated pre-login update check can GET applicationSettings/global, but CANNOT list or read other docs or write
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  await assertSucceeds(unauthDb.collection("applicationSettings").doc("global").get());
+  await assertFails(unauthDb.collection("applicationSettings").get());
+  await assertFails(unauthDb.collection("applicationSettings").doc("other").get());
+  await assertFails(unauthDb.collection("applicationSettings").doc("global").set({ maintenanceMode: true }));
+
+  // App Banners, Subscription Packages, Rewards, Upcoming Features: Full CRUD for Super Admin; read-only for normal users
+  await assertSucceeds(
+    superAdminDb.collection("appBanners").doc("banner_home_1").set({
+      placement: "HOME_ANNOUNCEMENT",
+      title: "Eid Special",
+      message: "Double Love Points active!",
+      badgeText: "NEW",
+      ctaText: "",
+      ctaUrl: "",
+      accentTone: "ROSE",
+      active: true,
+      sortOrder: 1,
+      createdAt: pastDate(250),
+      updatedAt: pastDate(250),
+    })
+  );
+  await assertSucceeds(aliceDb.collection("appBanners").doc("banner_home_1").get());
+  await assertFails(
+    aliceDb.collection("appBanners").doc("banner_alice_fake").set({
+      placement: "HOME_ANNOUNCEMENT",
+      title: "Fake",
+      message: "Fake",
+      active: true,
+      sortOrder: 1,
+      updatedAt: pastDate(240),
+    })
+  );
+  await assertSucceeds(
+    superAdminDb.collection("appBanners").doc("banner_home_1").update({
+      title: "Eid Special Updated",
+      updatedAt: pastDate(230),
+    })
+  );
+  await assertSucceeds(superAdminDb.collection("appBanners").doc("banner_home_1").delete());
+
+  await assertSucceeds(
+    superAdminDb.collection("subscriptionPackages").doc("pkg_custom_1").set({
+      name: "Diamond Couple",
+      durationLabel: "60 Days",
+      durationDays: 60,
+      lovePoints: 1800,
+      priceBdt: 499,
+      priceText: "৳499",
+      active: true,
+      sortOrder: 10,
+      updatedAt: pastDate(220),
+    })
+  );
+  await assertFails(aliceDb.collection("subscriptionPackages").doc("pkg_custom_1").delete());
+  await assertSucceeds(superAdminDb.collection("subscriptionPackages").doc("pkg_custom_1").delete());
+
+  await assertSucceeds(
+    superAdminDb.collection("adminAuditLogs").doc("audit_1").set({
+      adminUid: configuredSuperAdminUid,
+      adminUsername: "sandip_super",
+      action: "PAYMENT_APPROVED",
+      targetType: "paymentRequests",
+      targetId: "pay_req_99",
+      summary: "Approved Platinum subscription for Alice",
+      createdAt: pastDate(200),
+    })
+  );
+
+  // Audit logs are immutable even for Super Admin
+  await assertFails(
+    superAdminDb.collection("adminAuditLogs").doc("audit_1").delete()
+  );
+});
+
+test("Payments enforce bKash/Nagad only; 2-way support messages, adminDevices, adminNotifications, and backups are protected", async () => {
+  const configuredSuperAdminUid = "QdWOPI7DOtR8ZHfv59Ws289MJFx1";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const superAdminDb = testEnv.authenticatedContext(configuredSuperAdminUid).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("adminRoles").doc(configuredSuperAdminUid).set({
+      role: "SUPER_ADMIN",
+      active: true,
+      createdAt: pastDate(),
+    });
+  });
+
+  // Payment method strictly allows bKash / Nagad only
+  await assertSucceeds(
+    aliceDb.collection("paymentRequests").doc("pay_bkash_1").set({
+      userId: ALICE_UID,
+      tierName: "Basic",
+      amountBdt: 49,
+      lovePoints: 60,
+      durationDays: 2,
+      paymentMethod: "bKash",
+      transactionRef: "BKH12345",
+      senderPhone: "01700000000",
+      status: "PENDING",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("paymentRequests").doc("pay_crypto_1").set({
+      userId: ALICE_UID,
+      tierName: "Basic",
+      amountBdt: 49,
+      paymentMethod: "Binance",
+      transactionRef: "BIN123",
+      status: "PENDING",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Two-way support ticket messages: owner + Super Admin allowed; unrelated user denied
+  await assertSucceeds(
+    aliceDb.collection("supportTickets").doc("tkt_1").set({
+      userId: ALICE_UID,
+      subject: "Need coin check",
+      message: "Coins pending",
+      status: "OPEN",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("supportTickets").doc("tkt_1").collection("messages").doc("msg_1").set({
+      senderUid: ALICE_UID,
+      senderRole: "USER",
+      text: "Here is my TrxID",
+      createdAt: pastDate(50),
+    })
+  );
+  await assertSucceeds(
+    superAdminDb.collection("supportTickets").doc("tkt_1").collection("messages").doc("msg_2").set({
+      senderUid: configuredSuperAdminUid,
+      senderRole: "ADMIN",
+      text: "Checking now",
+      createdAt: pastDate(20),
+    })
+  );
+  await assertFails(
+    bobDb.collection("supportTickets").doc("tkt_1").collection("messages").doc("msg_3").set({
+      senderUid: BOB_UID,
+      senderRole: "USER",
+      text: "Hijack",
+      createdAt: pastDate(10),
+    })
+  );
+
+  // Super Admin devices, notifications, prefs, and backups
+  await assertSucceeds(
+    superAdminDb.collection("adminDevices").doc("dev_admin_1").set({
+      adminUid: configuredSuperAdminUid,
+      fcmToken: "fcm_tok_123",
+      active: true,
+      updatedAt: pastDate(10),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("adminDevices").doc("dev_alice_1").set({
+      adminUid: ALICE_UID,
+      fcmToken: "spoof",
+      active: true,
+      updatedAt: pastDate(10),
+    })
+  );
+  await assertSucceeds(
+    superAdminDb.collection("adminNotificationPrefs").doc(configuredSuperAdminUid).set({
+      lockScreenSafe: true,
+      payments: true,
+      updatedAt: pastDate(10),
+    })
+  );
+  await assertSucceeds(
+    superAdminDb.collection("backupRecords").doc("bkp_1").set({
+      status: "COMPLETED",
+      totalUsers: 1,
+      createdAt: pastDate(10),
+    })
+  );
+  await assertFails(superAdminDb.collection("backupRecords").doc("bkp_1").delete());
+});
+
+
+
+

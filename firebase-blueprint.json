@@ -2,23 +2,137 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Minimal authenticated user identity document storing only display name, optional Gmail/email, and CC connection code.",
+      "description": "Minimal authenticated user identity document storing display name, optional Gmail/email, unique CC-... connection code, immutable permanent numeric UID, and accountStatus.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
         "displayName": { "type": "string" },
         "email": { "type": "string" },
         "connectionCode": { "type": "string" },
+        "uidNumber": { "type": "integer" },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "BANNED"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "userId",
-        "displayName",
-        "connectionCode",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["userId", "displayName", "connectionCode", "createdAt", "updatedAt"]
+    },
+    "UserWallet": {
+      "title": "UserWallet",
+      "description": "Server-backed user Love Points wallet, expiry timestamp, one-time & daily reward claim flags, and migration status.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "balance": { "type": "integer" },
+        "lovePointsExpiresAtMillis": { "type": "integer" },
+        "starterClaimed": { "type": "boolean" },
+        "welcomeBonusClaimed": { "type": "boolean" },
+        "newConnectionMilestoneClaimed": { "type": "boolean" },
+        "connectPartnerMilestoneClaimed": { "type": "boolean" },
+        "dailyResetDay": { "type": "string" },
+        "dailyFileManagerClaimed": { "type": "boolean" },
+        "dailyRingSessionsClaimed": { "type": "boolean" },
+        "dailyAdminLoginsClaimed": { "type": "boolean" },
+        "dailyAppUseClaimed": { "type": "boolean" },
+        "dailyMessageClaimed": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED", "BANNED"] },
+        "migratedFromLocal": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "balance", "updatedAt"]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable Love Points credit/debit ledger record with balanceBefore, balanceAfter, source, reason, and idempotencyKey.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "delta": { "type": "integer" },
+        "balanceBefore": { "type": "integer" },
+        "balanceAfter": { "type": "integer" },
+        "source": { "type": "string" },
+        "reason": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "adminId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "delta", "balanceBefore", "balanceAfter", "source", "reason", "idempotencyKey", "createdAt"]
+    },
+    "PaymentRequest": {
+      "title": "PaymentRequest",
+      "description": "Subscription manual payment verification request submitted by users and approved/rejected by Super Admin.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "uidNumber": { "type": "integer" },
+        "packageId": { "type": "string" },
+        "tierName": { "type": "string" },
+        "amountBdt": { "type": "number" },
+        "lovePoints": { "type": "integer" },
+        "durationDays": { "type": "integer" },
+        "paymentMethod": { "type": "string" },
+        "transactionRef": { "type": "string" },
+        "senderPhone": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "APPROVED", "REJECTED"] },
+        "adminNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "tierName", "amountBdt", "status", "createdAt", "updatedAt"]
+    },
+    "ApplicationSettings": {
+      "title": "ApplicationSettings",
+      "description": "Global application settings managed by Super Admin: maintenanceMode, minSupportedVersion, latestVersion, mandatoryUpdate, announcementBanner, and featureFlags.",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string" },
+        "minSupportedVersion": { "type": "string" },
+        "latestVersion": { "type": "string" },
+        "latestApkUrl": { "type": "string" },
+        "mandatoryUpdate": { "type": "boolean" },
+        "releaseNotes": { "type": "string" },
+        "announcementEnabled": { "type": "boolean" },
+        "announcementTitle": { "type": "string" },
+        "announcementMessage": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "AppBanner": {
+      "title": "AppBanner",
+      "description": "Dynamic Home announcement and Subscription promotional banners managed by Super Admin.",
+      "type": "object",
+      "properties": {
+        "placement": { "type": "string", "enum": ["HOME_ANNOUNCEMENT", "SUBSCRIPTION_BANNER"] },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "badgeText": { "type": "string" },
+        "ctaText": { "type": "string" },
+        "ctaUrl": { "type": "string" },
+        "accentTone": { "type": "string" },
+        "active": { "type": "boolean" },
+        "sortOrder": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["placement", "title", "message", "active", "sortOrder", "updatedAt"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable Super Admin action audit trail.",
+      "type": "object",
+      "properties": {
+        "adminUid": { "type": "string" },
+        "adminUsername": { "type": "string" },
+        "action": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "summary": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["adminUid", "action", "targetType", "targetId", "summary", "createdAt"]
     },
     "ConnectionCode": {
       "title": "ConnectionCode",
@@ -37,7 +151,7 @@
     },
     "PartnerConnection": {
       "title": "PartnerConnection",
-      "description": "Direct connection link between an initiator (Sharing Connection) and a code owner (Owner Connection).",
+      "description": "Direct connection link between an initiator and a code owner.",
       "type": "object",
       "properties": {
         "initiatorUid": { "type": "string" },
@@ -48,113 +162,108 @@
         "ownerPartnerNickname": { "type": "string" },
         "ownerCode": { "type": "string" },
         "memberUids": { "type": "array" },
-        "status": { "type": "string", "enum": ["ACTIVE", "DISCONNECTED"] },
-        "disconnectRequestStatus": { "type": "string", "enum": ["NONE", "PENDING", "APPROVED", "REJECTED"] },
-        "disconnectRequestedBy": { "type": "string" },
-        "disconnectRequestedAtMillis": { "type": "integer" },
-        "disconnectRespondedAtMillis": { "type": "integer" },
+        "status": { "type": "string", "enum": ["ACTIVE", "DISCONNECTED", "SUSPENDED"] },
+        "adminOverride": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "initiatorUid",
-        "initiatorName",
-        "ownerUid",
-        "ownerName",
-        "partnerNickname",
-        "ownerCode",
-        "memberUids",
-        "status",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "RelayPacket": {
-      "title": "RelayPacket",
-      "description": "Ephemeral live presence or on-demand telemetry packet deleted immediately once consumed by the connected partner.",
-      "type": "object",
-      "properties": {
-        "connectionId": { "type": "string" },
-        "senderId": { "type": "string" },
-        "targetUid": { "type": "string" },
-        "memberUids": { "type": "array" },
-        "packetType": { "type": "string", "enum": ["PRESENCE", "REQ_TELEMETRY", "RESP_TELEMETRY"] },
-        "category": { "type": "string", "enum": ["presence", "usage", "appList", "contacts", "callLog", "files", "all"] },
-        "batchId": { "type": "string" },
-        "chunkIndex": { "type": "integer" },
-        "totalChunks": { "type": "integer" },
-        "payloadJson": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": [
-        "connectionId",
-        "senderId",
-        "targetUid",
-        "memberUids",
-        "packetType",
-        "category",
-        "batchId",
-        "chunkIndex",
-        "totalChunks",
-        "payloadJson",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "PartnerMessage": {
-      "title": "PartnerMessage",
-      "description": "Ephemeral chat delivery record deleted from Firestore once delivered/read and stored on-device.",
-      "type": "object",
-      "properties": {
-        "connectionId": { "type": "string" },
-        "senderId": { "type": "string" },
-        "senderName": { "type": "string" },
-        "memberUids": { "type": "array" },
-        "text": { "type": "string" },
-        "deliveredAtMillis": { "type": "integer" },
-        "readAtMillis": { "type": "integer" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["connectionId", "senderId", "senderName", "memberUids", "text", "createdAt", "updatedAt"]
-    },
-    "PartnerEvent": {
-      "title": "PartnerEvent",
-      "description": "Ephemeral real-time companion trigger (Ring Partner, Bottom Popup Nudge, Link Opener, Disconnect notice).",
-      "type": "object",
-      "properties": {
-        "connectionId": { "type": "string" },
-        "senderId": { "type": "string" },
-        "senderName": { "type": "string" },
-        "targetUid": { "type": "string" },
-        "memberUids": { "type": "array" },
-        "eventType": { "type": "string", "enum": ["RING_START", "RING_STOP", "NUDGE", "OPEN_LINK", "DISCONNECT_REQUEST", "DISCONNECT_RESPONSE", "SYSTEM"] },
-        "payloadText": { "type": "string" },
-        "url": { "type": "string" },
-        "respectDeviceMode": { "type": "boolean" },
-        "acknowledged": { "type": "boolean" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": [
-        "connectionId",
-        "senderId",
-        "senderName",
-        "targetUid",
-        "memberUids",
-        "eventType",
-        "payloadText",
-        "acknowledged",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["initiatorUid", "initiatorName", "ownerUid", "ownerName", "partnerNickname", "ownerCode", "memberUids", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Minimal user identity: name, email, and unique CC-... connection code only."
+      "description": "Minimal user identity, permanent uidNumber, and accountStatus."
+    },
+    "/uidCounters/{counterId}": {
+      "description": "Atomic sequential numeric UID allocator."
+    },
+    "/userUidRegistry/{uidNumber}": {
+      "description": "Immutable mapping from numeric UID to Firebase Auth UID."
+    },
+    "/wallets/{userId}": {
+      "schema": { "$ref": "#/entities/UserWallet" },
+      "description": "Server-backed Love Points wallet and reward claims."
+    },
+    "/walletTransactions/{txId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Immutable wallet audit ledger."
+    },
+    "/rewards/{rewardId}": {
+      "description": "Dynamic reward rules configurable by Super Admin."
+    },
+    "/rewardClaims/{claimId}": {
+      "description": "Idempotent one-time and daily reward claim records."
+    },
+    "/subscriptionPackages/{packageId}": {
+      "description": "Dynamic subscription tiers manageable by Super Admin."
+    },
+    "/userSubscriptions/{subId}": {
+      "description": "User subscription history and active tier state."
+    },
+    "/paymentRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PaymentRequest" },
+      "description": "Manual payment submission & Super Admin approval workflow."
+    },
+    "/notificationCampaigns/{campaignId}": {
+      "description": "Super Admin broadcast & targeted notification campaigns."
+    },
+    "/userNotifications/{notifId}": {
+      "description": "Per-user inbox notifications."
+    },
+    "/applicationSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/ApplicationSettings" },
+      "description": "Global maintenance, version gate, announcements, and feature flags."
+    },
+    "/appBanners/{bannerId}": {
+      "schema": { "$ref": "#/entities/AppBanner" },
+      "description": "Dynamic Home announcements & Subscription promo banners managed by Super Admin."
+    },
+    "/upcomingFeatures/{featureId}": {
+      "description": "Upcoming features & beta rollout visibility control."
+    },
+    "/userActivityLogs/{logId}": {
+      "description": "Session/feature usage activity events."
+    },
+    "/errorLogs/{logId}": {
+      "description": "Client diagnostic error telemetry."
+    },
+    "/supportTickets/{ticketId}": {
+      "description": "User support tickets with 24h auto-expiry lifecycle and Super Admin responses."
+    },
+    "/supportTickets/{ticketId}/messages/{messageId}": {
+      "description": "Two-way real-time chat thread inside a support ticket."
+    },
+    "/adminRoles/{uid}": {
+      "description": "Zero-trust server-provisioned Super Admin role registry."
+    },
+    "/adminSessions/{sessionId}": {
+      "description": "Expirable, revocable KeyAuth-verified Super Admin sessions."
+    },
+    "/adminDevices/{deviceId}": {
+      "description": "Verified Super Admin FCM push device registration tokens."
+    },
+    "/adminNotifications/{notifId}": {
+      "description": "Super Admin activity notification feed & push delivery history."
+    },
+    "/adminNotificationPrefs/{uid}": {
+      "description": "Super Admin notification category preferences and lock-screen privacy settings."
+    },
+    "/userModerationLogs/{logId}": {
+      "description": "Immutable ban, suspension duration, and reactivation audit records."
+    },
+    "/backupRecords/{backupId}": {
+      "description": "Server-generated system metadata & snapshot records."
+    },
+    "/systemHealth/{docId}": {
+      "description": "Live backend health, scheduled jobs, and FCM delivery diagnostics."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Immutable Super Admin audit trail."
+    },
+    "/analyticsDaily/{dayKey}": {
+      "description": "Pre-aggregated daily KPIs for Super Admin analytics."
     },
     "/connectionCodes/{code}": {
       "schema": { "$ref": "#/entities/ConnectionCode" },
@@ -162,18 +271,15 @@
     },
     "/connections/{connectionId}": {
       "schema": { "$ref": "#/entities/PartnerConnection" },
-      "description": "Direct partner connection links keyed by initiatorUid_ownerUid."
+      "description": "Direct partner connection links."
     },
     "/connections/{connectionId}/relay/{packetId}": {
-      "schema": { "$ref": "#/entities/RelayPacket" },
-      "description": "Ephemeral live presence & on-demand telemetry packets cleaned immediately after delivery."
+      "description": "Ephemeral live presence & on-demand telemetry packets."
     },
     "/connections/{connectionId}/messages/{messageId}": {
-      "schema": { "$ref": "#/entities/PartnerMessage" },
-      "description": "Ephemeral chat delivery channel between connected partners."
+      "description": "Ephemeral chat delivery channel."
     },
     "/connections/{connectionId}/events/{eventId}": {
-      "schema": { "$ref": "#/entities/PartnerEvent" },
       "description": "Ephemeral Ring Partner, Nudge popup, Link Opener, and notification events."
     }
   }

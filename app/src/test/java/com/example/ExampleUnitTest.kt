@@ -15,13 +15,13 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun versionCheck_matches150() {
-    assertEquals("1.5.0", BuildConfig.VERSION_NAME)
-    assertEquals(6, BuildConfig.VERSION_CODE)
-    assertEquals(0 to "v1.5.0", AppUpdateManager.compareRemoteVersion("1.5.0"))
-    assertEquals(0 to "v1.5.0", AppUpdateManager.compareRemoteVersion("v1.5.0"))
-    assertEquals(0 to "v1.5.0", AppUpdateManager.compareRemoteVersion("v.1.5.0"))
-    assertTrue(AppUpdateManager.compareRemoteVersion("1.4.0").first < 0)
-    assertTrue(AppUpdateManager.compareRemoteVersion("1.6.0").first > 0)
+  fun versionCheck_matches213() {
+    assertEquals("2.1.3", BuildConfig.VERSION_NAME)
+    assertEquals(9, BuildConfig.VERSION_CODE)
+    assertEquals(0 to "v2.1.3", AppUpdateManager.compareRemoteVersion("2.1.3"))
+    assertEquals(0 to "v2.1.3", AppUpdateManager.compareRemoteVersion("v2.1.3"))
+    assertEquals(0 to "v2.1.3", AppUpdateManager.compareRemoteVersion("v.2.1.3"))
+    assertTrue(AppUpdateManager.compareRemoteVersion("2.1.2").first < 0)
+    assertTrue(AppUpdateManager.compareRemoteVersion("2.2.0").first > 0)
   }
 }
