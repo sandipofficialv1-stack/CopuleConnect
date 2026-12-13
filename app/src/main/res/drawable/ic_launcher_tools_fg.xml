@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean geometric wrench & hex nut utility emblem inside 66dp safe zone -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M67.5,33.5c-4.2,-1.6 -9.1,-0.7 -12.5,2.7c-2.9,2.9 -3.9,7.1 -2.9,10.9L36.2,63c-1.8,1.8 -1.8,4.7 0,6.5l2.3,2.3c1.8,1.8 4.7,1.8 6.5,0L60.9,55.9c3.8,1 8,0 10.9,-2.9c3.4,-3.4 4.3,-8.3 2.7,-12.5l-6.6,6.6l-5.8,-1.2l-1.2,-5.8l6.6,-6.6z" />
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M41.2,68.4a2.2,2.2 0 1,1 0,-4.4a2.2,2.2 0 1,1 0,4.4z" />
+    <path
+        android:fillColor="#0284C7"
+        android:pathData="M34,36h10v4h-10zM37,33h4v10h-4z" />
+</vector>

@@ -1,13 +1,21 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -17,6 +25,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,18 +51,22 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CardGiftcard
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MarkEmailRead
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Payments
@@ -68,6 +82,7 @@ import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -78,6 +93,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -101,12 +117,15 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.data.AppBannerRecord
 import com.example.data.ApplicationSettingsConfig
+import com.example.data.BugReportRecord
+import com.example.data.DynamicRewardRule
 import com.example.data.DynamicSubscriptionPackage
 import com.example.data.PartnerConnection
 import com.example.data.PartnerEvent
 import com.example.data.PaymentRequestRecord
 import com.example.data.PendingUsageBuffer
 import com.example.data.PermissionKey
+import com.example.data.RewardClaimRecord
 import com.example.data.SUBSCRIPTION_TIERS
 import com.example.data.SubscriptionTier
 import com.example.data.SupportTicketMessageRecord
@@ -118,6 +137,7 @@ import com.example.device.HeartbeatSnapshot
 import com.example.ui.components.CopuleCard
 import com.example.ui.components.CopuleFilterChip
 import com.example.ui.components.CopuleTextField
+import com.example.ui.components.GlowingCopuleCard
 import com.example.ui.components.GradientPinkButton
 import com.example.ui.components.InfoKeyValueRow
 import com.example.ui.components.OutlinedRoseButton
@@ -129,6 +149,7 @@ import com.example.ui.components.PremiumInfoTile
 import com.example.ui.components.PremiumProgressBar
 import com.example.ui.components.PremiumSectionHeader
 import com.example.ui.components.StatusPill
+import com.example.ui.components.encodeProfilePhotoUriToBase64
 import com.example.ui.theme.AmberBg
 import com.example.ui.theme.AmberBorder
 import com.example.ui.theme.AmberGold
@@ -149,13 +170,14 @@ import com.example.ui.theme.RoseLabel
 import com.example.ui.theme.RoseMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.launch
 
 fun Modifier.tripleFingerDoubleTapGesture(onTriggered: () -> Unit): Modifier = pointerInput(onTriggered) {
     var lastTripleTapUpMs = 0L
     awaitEachGesture {
         var maxConcurrent = 0
         while (true) {
-            val event = awaitPointerEvent()
+            val event = awaitPointerEvent(PointerEventPass.Initial)
             val pressedCount = event.changes.count { it.pressed }
             if (pressedCount > maxConcurrent) {
                 maxConcurrent = pressedCount
@@ -434,15 +456,77 @@ fun PermissionsScreen(
                         borderColor = if (granted) GreenPillBorder else PinkPrimary,
                         contentColor = if (granted) GreenActive else TextPrimary,
                         onClick = { launchGrantFor(perm) },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        testTag = "permission_grant_${perm.key}"
                     )
                     OutlinedRoseButton(
                         text = "Open Settings",
                         onClick = { openAppDetailsSettings() },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        testTag = "permission_settings_${perm.key}"
                     )
                 }
             }
+        }
+
+        val batteryReady = permMap[PermissionKey.BATTERY_OPTIMIZATION.key] == true
+        CopuleCard(borderColor = if (batteryReady) GreenPillBorder.copy(alpha = 0.7f) else BorderBright) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "All-Device Background AutoStart",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                StatusPill(
+                    text = if (batteryReady) "Unrestricted" else "Recommended",
+                    tone = if (batteryReady) PillTone.GREEN else PillTone.AMBER
+                )
+            }
+            Text(
+                text = "Xiaomi, Redmi, Poco, Oppo, Realme, Vivo, OnePlus, and Samsung phones may pause background apps unless AutoStart and Unrestricted Battery are allowed.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+            OutlinedRoseButton(
+                text = "Open OEM AutoStart / Background Settings",
+                onClick = {
+                    val oemIntents = listOf(
+                        Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                        Intent().setComponent(ComponentName("com.letv.android.letvsafe", "com.letv.android.letvsafe.AutobootManageActivity")),
+                        Intent().setComponent(ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")),
+                        Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+                        Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.startupapp.StartupAppListActivity")),
+                        Intent().setComponent(ComponentName("com.oppo.safe", "com.oppo.safe.permission.startup.StartupAppListActivity")),
+                        Intent().setComponent(ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")),
+                        Intent().setComponent(ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.BgStartUpManager")),
+                        Intent().setComponent(ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
+                        Intent().setComponent(ComponentName("com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity")),
+                        Intent().setComponent(ComponentName("com.oneplus.security", "com.oneplus.security.chainlaunch.view.ChainLaunchAppListActivity"))
+                    )
+                    val launched = oemIntents.any { candidate ->
+                        try {
+                            candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            if (context.packageManager.resolveActivity(candidate, 0) != null) {
+                                context.startActivity(candidate)
+                                true
+                            } else {
+                                false
+                            }
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                    if (!launched) {
+                        openAppDetailsSettings()
+                    }
+                },
+                testTag = "open_oem_autostart_btn"
+            )
         }
     }
 }
@@ -790,29 +874,6 @@ fun DeveloperSupportScreen(
                 }
             }
         }
-
-        CopuleCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("System Administration", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-                StatusPill(text = "Key Login", tone = PillTone.ROSE, showDot = false)
-            }
-            Text(
-                text = "Authorized Super Admin operators can unlock the administration suite using a verified KeyAuth License Key.",
-                style = MaterialTheme.typography.bodySmall,
-                color = RoseMuted
-            )
-            OutlinedRoseButton(
-                text = "Super Admin Login",
-                icon = Icons.Rounded.AdminPanelSettings,
-                onClick = onOpenSuperAdminLogin,
-                modifier = Modifier.fillMaxWidth(),
-                testTag = "developer_super_admin_login_btn"
-            )
-        }
     }
 }
 
@@ -1053,17 +1114,62 @@ fun AccountAndSettingsScreen(
     appSettings: ApplicationSettingsConfig = ApplicationSettingsConfig(),
     appBanners: List<AppBannerRecord> = emptyList(),
     mySubscriptions: List<UserSubscriptionRecord> = emptyList(),
-    onOpenUrl: (String) -> Unit = {}
+    onOpenUrl: (String) -> Unit = {},
+    dynamicRewards: List<DynamicRewardRule> = emptyList(),
+    myRewardClaims: List<RewardClaimRecord> = emptyList(),
+    onClaimDynamicReward: (DynamicRewardRule) -> Unit = {},
+    onPaymentSubmitted: () -> Unit = {},
+    isPasswordAccount: Boolean = false,
+    isEmailVerified: Boolean = true,
+    onSendEmailVerification: () -> Unit = {},
+    onVerifyEmailCodeOrLink: (String) -> Unit = {},
+    onRefreshEmailVerification: () -> Unit = {},
+    onUpdateProfileIdentity: (String, String?, Boolean) -> Unit = { _, _, _ -> }
 ) {
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val editScope = rememberCoroutineScope()
     var expandedSection by rememberSaveable(openRewardsByDefault) {
         mutableStateOf<Int?>(if (openRewardsByDefault) 1 else null)
     } // null = both collapsed, 0 = Subscription, 1 = Free Rewards
     var paymentTier by remember { mutableStateOf<SubscriptionTier?>(null) }
+    var checkoutStep by rememberSaveable { mutableIntStateOf(0) } // 0 = closed, 1 = option picker, 2 = branded Send Money
     var paymentMethod by rememberSaveable { mutableStateOf("bKash") }
     var paymentTrxRef by rememberSaveable { mutableStateOf("") }
     var paymentPhone by rememberSaveable { mutableStateOf("") }
+
+    var showEditProfileDialog by rememberSaveable { mutableStateOf(false) }
+    var editDisplayName by rememberSaveable { mutableStateOf("") }
+    var draftAvatarBase64 by remember { mutableStateOf<String?>(null) }
+    var removeDraftAvatar by remember { mutableStateOf(false) }
+    var isEncodingPhoto by remember { mutableStateOf(false) }
+    var verifyCodeInput by rememberSaveable { mutableStateOf("") }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            isEncodingPhoto = true
+            editScope.launch {
+                val encoded = encodeProfilePhotoUriToBase64(context, uri)
+                isEncodingPhoto = false
+                if (!encoded.isNullOrBlank()) {
+                    draftAvatarBase64 = encoded
+                    removeDraftAvatar = false
+                } else {
+                    onFeedback("Could not read selected image. Please try another photo.")
+                }
+            }
+        }
+    }
+
+    fun openEditProfileModal() {
+        editDisplayName = myProfile?.displayName?.ifBlank { "CopuleConnect User" }.orEmpty()
+        draftAvatarBase64 = null
+        removeDraftAvatar = false
+        showEditProfileDialog = true
+    }
 
     val activeLp = myProfile?.hasActiveLovePoints() == true
     val coins = myProfile?.lovePoints ?: 0
@@ -1105,126 +1211,147 @@ fun AccountAndSettingsScreen(
     }
 
     val activePaymentTier = paymentTier
-    if (activePaymentTier != null) {
-        val receiverNumber = if (paymentMethod == "Nagad") {
-            appSettings.nagadNumber.ifBlank { "01581832906" }
-        } else {
-            appSettings.bkashNumber.ifBlank { "01581832906" }
+    if (activePaymentTier != null && checkoutStep == 1) {
+        PaymentOptionPickerDialog(
+            tier = activePaymentTier,
+            appSettings = appSettings,
+            onSelectMethod = { chosen ->
+                paymentMethod = chosen
+                checkoutStep = 2
+            },
+            onDismiss = {
+                checkoutStep = 0
+                paymentTier = null
+            }
+        )
+    } else if (activePaymentTier != null && checkoutStep == 2) {
+        BrandedSendMoneyCheckoutDialog(
+            tier = activePaymentTier,
+            paymentMethod = paymentMethod,
+            appSettings = appSettings,
+            senderPhone = paymentPhone,
+            onSenderPhoneChange = { paymentPhone = it },
+            transactionRef = paymentTrxRef,
+            onTransactionRefChange = { paymentTrxRef = it },
+            onCopyNumber = { num ->
+                clipboard.setText(AnnotatedString(num))
+                onFeedback("$paymentMethod number $num copied!")
+            },
+            onBackToPicker = { checkoutStep = 1 },
+            onDismiss = {
+                checkoutStep = 0
+                paymentTier = null
+            },
+            onProcessed = {
+                onSubmitPaymentRequest(activePaymentTier, paymentMethod, paymentTrxRef, paymentPhone)
+                checkoutStep = 0
+                paymentTier = null
+                paymentTrxRef = ""
+                paymentPhone = ""
+                onPaymentSubmitted()
+            }
+        )
+    }
+
+    if (showEditProfileDialog) {
+        val previewAvatarBase64 = when {
+            removeDraftAvatar -> ""
+            draftAvatarBase64 != null -> draftAvatarBase64.orEmpty()
+            else -> myProfile?.avatarBase64.orEmpty()
         }
         AlertDialog(
-            onDismissRequest = { paymentTier = null },
+            onDismissRequest = { showEditProfileDialog = false },
             containerColor = BgSurfaceElevated,
             titleContentColor = TextPrimary,
-            textContentColor = TextPrimary,
-            shape = RoundedCornerShape(22.dp),
-            title = {
-                Text("Submit Payment • ${activePaymentTier.name}", style = MaterialTheme.typography.titleLarge)
-            },
+            textContentColor = TextSecondary,
+            title = { Text("Edit Profile & Photo") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    PremiumAvatarCircle(
+                        size = 86.dp,
+                        avatarBase64 = previewAvatarBase64,
+                        showOnlineDot = false,
+                        showEditBadge = true,
+                        onClick = {
+                            photoPickerLauncher.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        contentDescription = "Profile photo preview"
+                    )
                     Text(
-                        text = "${activePaymentTier.durationLabel} • ${activePaymentTier.lovePoints} Love Points • ${activePaymentTier.priceText}",
+                        text = if (isEncodingPhoto) {
+                            "Preparing photo for partner sync..."
+                        } else {
+                            "Name and photo are synced automatically to all connected partners."
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = PinkPrimary
+                        color = RoseMuted,
+                        textAlign = TextAlign.Center
                     )
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        listOf("bKash", "Nagad").forEach { method ->
-                            CopuleFilterChip(
-                                selected = paymentMethod == method,
-                                onClick = { paymentMethod = method },
-                                label = method,
-                                modifier = Modifier.testTag("payment_method_chip_${method.lowercase()}")
+                        OutlinedRoseButton(
+                            text = if (isEncodingPhoto) "Loading..." else "Choose Photo",
+                            icon = Icons.Rounded.CameraAlt,
+                            enabled = !isEncodingPhoto,
+                            onClick = {
+                                photoPickerLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                            testTag = "edit_profile_choose_photo_btn"
+                        )
+                        if (previewAvatarBase64.isNotBlank()) {
+                            OutlinedRoseButton(
+                                text = "Remove",
+                                icon = Icons.Rounded.DeleteOutline,
+                                borderColor = RedAlert.copy(alpha = 0.7f),
+                                contentColor = RedAlert,
+                                enabled = !isEncodingPhoto,
+                                onClick = {
+                                    draftAvatarBase64 = null
+                                    removeDraftAvatar = true
+                                },
+                                modifier = Modifier.weight(0.85f),
+                                testTag = "edit_profile_remove_photo_btn"
                             )
                         }
                     }
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = BgSurface,
-                        border = BorderStroke(1.dp, BorderBright),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable {
-                                clipboard.setText(AnnotatedString(receiverNumber))
-                                onFeedback("$paymentMethod number $receiverNumber copied!")
-                            }
-                            .testTag("payment_receiver_copy_box")
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "$paymentMethod Send Money Number",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = RoseMuted
-                                )
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = "Copy Receiver Number",
-                                    tint = PinkPrimary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            Text(
-                                text = receiverNumber,
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontFamily = MonoCodeFamily,
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = GreenActive
-                            )
-                            Text(
-                                text = "ONLY SEND MONEY ACCEPTED",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = RedAlert
-                            )
-                            if (appSettings.paymentInstructions.isNotBlank()) {
-                                Text(
-                                    text = appSettings.paymentInstructions,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TextSecondary
-                                )
-                            }
-                        }
-                    }
                     CopuleTextField(
-                        value = paymentTrxRef,
-                        onValueChange = { paymentTrxRef = it },
-                        label = "Transaction ID (TrxID)",
-                        placeholder = "e.g., BKH82910XY",
-                        testTag = "payment_trx_input"
-                    )
-                    CopuleTextField(
-                        value = paymentPhone,
-                        onValueChange = { paymentPhone = it },
-                        label = "Sender $paymentMethod Number",
-                        placeholder = "01XXXXXXXXX",
-                        testTag = "payment_phone_input"
+                        value = editDisplayName,
+                        onValueChange = { editDisplayName = it.take(60) },
+                        label = "Your Display Name",
+                        placeholder = "Enter name visible to partners",
+                        testTag = "edit_profile_name_input"
                     )
                 }
             },
             confirmButton = {
                 TextButton(
+                    enabled = !isEncodingPhoto && editDisplayName.trim().length >= 2,
                     onClick = {
-                        onSubmitPaymentRequest(activePaymentTier, paymentMethod, paymentTrxRef, paymentPhone)
-                        paymentTier = null
-                        paymentTrxRef = ""
-                        paymentPhone = ""
+                        onUpdateProfileIdentity(
+                            editDisplayName.trim(),
+                            draftAvatarBase64,
+                            removeDraftAvatar
+                        )
+                        showEditProfileDialog = false
                     },
-                    enabled = paymentTrxRef.isNotBlank(),
-                    modifier = Modifier.testTag("submit_payment_request_btn")
+                    modifier = Modifier.testTag("edit_profile_save_btn")
                 ) {
-                    Text("Submit", color = PinkPrimary, fontWeight = FontWeight.Bold)
+                    Text("Save Changes", color = PinkPrimary, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { paymentTier = null }) {
+                TextButton(onClick = { showEditProfileDialog = false }) {
                     Text("Cancel", color = RoseMuted)
                 }
             }
@@ -1251,9 +1378,12 @@ fun AccountAndSettingsScreen(
                 ) {
                     PremiumAvatarCircle(
                         size = 68.dp,
+                        avatarBase64 = myProfile?.avatarBase64.orEmpty(),
                         showOnlineDot = true,
                         isOnline = activeLp,
-                        contentDescription = myProfile?.displayName ?: "Account Avatar"
+                        showEditBadge = true,
+                        onClick = { openEditProfileModal() },
+                        contentDescription = myProfile?.displayName ?: "Edit Account Avatar"
                     )
 
                     Column(
@@ -1262,19 +1392,32 @@ fun AccountAndSettingsScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
                                 text = myProfile?.displayName?.ifBlank { "CopuleConnect User" } ?: "Syncing...",
                                 style = MaterialTheme.typography.headlineMedium.copy(
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 23.sp
+                                    fontSize = 22.sp
                                 ),
                                 color = TextPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
+                            IconButton(
+                                onClick = { openEditProfileModal() },
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .testTag("account_edit_profile_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Edit,
+                                    contentDescription = "Edit Name & Photo",
+                                    tint = PinkPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                             StatusPill(
                                 text = if (activeLp) "Active" else "Locked",
                                 tone = if (activeLp) PillTone.GREEN else PillTone.RED
@@ -1290,6 +1433,84 @@ fun AccountAndSettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary.copy(alpha = 0.9f)
                         )
+                    }
+                }
+
+                val activeHeroSub = mySubscriptions.firstOrNull {
+                    it.status == "ACTIVE" && it.expiresAtMillis > System.currentTimeMillis()
+                }
+                if (activeHeroSub != null) {
+                    val infinite = rememberInfiniteTransition(label = "premium_user_glow")
+                    val glowAlpha by infinite.animateFloat(
+                        initialValue = 0.45f,
+                        targetValue = 1.0f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(1100, easing = FastOutSlowInEasing),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "premium_glow_alpha"
+                    )
+                    val badgeScale by infinite.animateFloat(
+                        initialValue = 0.985f,
+                        targetValue = 1.015f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(1100, easing = FastOutSlowInEasing),
+                            repeatMode = RepeatMode.Reverse
+                        ),
+                        label = "premium_scale"
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = AmberBg,
+                        border = BorderStroke(
+                            width = 1.5.dp,
+                            brush = Brush.horizontalGradient(
+                                listOf(
+                                    AmberGold.copy(alpha = glowAlpha),
+                                    PinkPrimary.copy(alpha = glowAlpha),
+                                    AmberGold.copy(alpha = glowAlpha)
+                                )
+                            )
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer {
+                                scaleX = badgeScale
+                                scaleY = badgeScale
+                            }
+                            .testTag("profile_premium_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WorkspacePremium,
+                                    contentDescription = "Premium User",
+                                    tint = AmberGold,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "Premium User • ${activeHeroSub.tierName}",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.ExtraBold),
+                                        color = AmberGold
+                                    )
+                                    Text(
+                                        text = "Active until ${formatShortDateTime(activeHeroSub.expiresAtMillis)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextPrimary.copy(alpha = 0.9f)
+                                    )
+                                }
+                            }
+                            StatusPill(text = "VIP", tone = PillTone.AMBER, showDot = true)
+                        }
                     }
                 }
 
@@ -1415,6 +1636,114 @@ fun AccountAndSettingsScreen(
             )
         }
 
+        // 3b. One-Time Email Verification Card for Email+Password accounts
+        if (isPasswordAccount) {
+            if (!isEmailVerified) {
+                CopuleCard(borderColor = PinkPrimary.copy(alpha = 0.85f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            PremiumIconBadge(
+                                icon = Icons.Rounded.MarkEmailRead,
+                                contentDescription = "Verify Email",
+                                size = 40.dp,
+                                iconSize = 20.dp,
+                                tint = PinkPrimary,
+                                containerColor = PinkMutedFill,
+                                borderColor = PinkPrimary.copy(alpha = 0.55f)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Verify Email (One-Time)", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                Text(
+                                    text = "Complete once for $resolvedEmail using inbox link or oobCode",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = RoseMuted
+                                )
+                            }
+                        }
+                        StatusPill(text = "Unverified", tone = PillTone.AMBER)
+                    }
+
+                    OutlinedRoseButton(
+                        text = "Send Verification Link",
+                        icon = Icons.Rounded.Email,
+                        onClick = onSendEmailVerification,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "account_send_verify_email_btn"
+                    )
+
+                    CopuleTextField(
+                        value = verifyCodeInput,
+                        onValueChange = { verifyCodeInput = it },
+                        label = "Paste verification code (oobCode) or link",
+                        placeholder = "Optional if clicked link in inbox",
+                        testTag = "account_verify_code_input"
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        GradientPinkButton(
+                            text = "Verify Email",
+                            icon = Icons.Rounded.VerifiedUser,
+                            onClick = {
+                                onVerifyEmailCodeOrLink(verifyCodeInput)
+                                verifyCodeInput = ""
+                            },
+                            modifier = Modifier.weight(1f),
+                            testTag = "account_verify_email_btn"
+                        )
+                        OutlinedRoseButton(
+                            text = "Refresh Status",
+                            icon = Icons.Rounded.Refresh,
+                            onClick = onRefreshEmailVerification,
+                            modifier = Modifier.weight(1f),
+                            testTag = "account_refresh_verify_btn"
+                        )
+                    }
+                }
+            } else {
+                CopuleCard(borderColor = GreenPillBorder) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("account_email_verified_badge"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            PremiumIconBadge(
+                                icon = Icons.Rounded.CheckCircle,
+                                contentDescription = "Email Verified",
+                                size = 40.dp,
+                                iconSize = 20.dp,
+                                tint = GreenActive,
+                                containerColor = GreenPillBg,
+                                borderColor = GreenPillBorder
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Email Verified ✓", style = MaterialTheme.typography.titleMedium, color = GreenActive)
+                                Text("One-time email verification complete", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            }
+                        }
+                        StatusPill(text = "Verified", tone = PillTone.GREEN)
+                    }
+                }
+            }
+        }
+
         // 4. Permanent Account Session Security Shield Banner
         CopuleCard {
             Row(
@@ -1510,7 +1839,7 @@ fun AccountAndSettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 subscriptionBanners.forEach { banner ->
-                    CopuleCard(borderColor = AmberBorder) {
+                    GlowingCopuleCard(glowColor = AmberGold, secondaryGlowColor = PinkPrimary) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1634,9 +1963,12 @@ fun AccountAndSettingsScreen(
                         }
 
                         GradientPinkButton(
-                            text = "Request ${tier.name} • ${tier.priceText}",
+                            text = "Pay Selected Money & Get ${tier.name}",
                             icon = Icons.Rounded.Payments,
-                            onClick = { paymentTier = tier },
+                            onClick = {
+                                paymentTier = tier
+                                checkoutStep = 1
+                            },
                             testTag = "request_tier_btn_${tier.name}"
                         )
                     }
@@ -1644,7 +1976,7 @@ fun AccountAndSettingsScreen(
 
                 if (myPaymentRequests.isNotEmpty()) {
                     CopuleCard {
-                        Text("Your Payment Requests", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                        Text("Pay & Active History", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
                         myPaymentRequests.take(10).forEach { req ->
                             val tone = when (req.status.uppercase()) {
                                 "APPROVED" -> PillTone.GREEN
@@ -1733,6 +2065,81 @@ fun AccountAndSettingsScreen(
                             onClick = onClaimStarter,
                             testTag = "claim_starter_btn"
                         )
+                    }
+                }
+
+                val activeDynamicRewards = remember(dynamicRewards) {
+                    dynamicRewards.filter { it.active }
+                }
+                if (activeDynamicRewards.isNotEmpty()) {
+                    PremiumSectionHeader(
+                        title = "Special Event Rewards",
+                        trailingText = "${activeDynamicRewards.size} live"
+                    )
+                    activeDynamicRewards.forEach { rule ->
+                        val claimKey = "dyn_${rule.rewardKey.ifBlank { rule.id }}"
+                        val expectedDayKey = if (rule.repeatableDaily) todayDayKey else "once"
+                        val alreadyClaimed = myRewardClaims.any {
+                            it.rewardKey == claimKey && it.dayKey == expectedDayKey
+                        }
+                        val isBusyThis = claimingRewardKey == claimKey
+                        CopuleCard(borderColor = if (alreadyClaimed) GreenPillBorder else PinkPrimary.copy(alpha = 0.75f)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    PremiumIconBadge(
+                                        icon = Icons.Rounded.CardGiftcard,
+                                        contentDescription = rule.title,
+                                        size = 42.dp,
+                                        iconSize = 20.dp,
+                                        tint = if (alreadyClaimed) GreenActive else PinkPrimary,
+                                        containerColor = if (alreadyClaimed) GreenPillBg else PinkMutedFill,
+                                        borderColor = if (alreadyClaimed) GreenPillBorder else BorderRose
+                                    )
+                                    Column {
+                                        Text(rule.title.ifBlank { "Bonus Reward" }, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                        if (rule.description.isNotBlank()) {
+                                            Text(rule.description, style = MaterialTheme.typography.bodySmall, color = RoseMuted)
+                                        }
+                                        Text(
+                                            text = "${if (rule.repeatableDaily) "Daily" else "One-time"} • +${rule.coins} Love Points (${rule.expiryDays}d)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = PinkPrimary
+                                        )
+                                    }
+                                }
+                                StatusPill(
+                                    text = if (alreadyClaimed) "Claimed" else "+${rule.coins} LP",
+                                    tone = if (alreadyClaimed) PillTone.GREEN else PillTone.ROSE
+                                )
+                            }
+                            if (alreadyClaimed) {
+                                OutlinedRoseButton(
+                                    text = if (rule.repeatableDaily) "Claimed Today" else "Claimed",
+                                    icon = Icons.Rounded.CheckCircle,
+                                    enabled = false,
+                                    borderColor = GreenPillBorder,
+                                    contentColor = GreenActive,
+                                    onClick = {},
+                                    modifier = Modifier.fillMaxWidth(),
+                                    testTag = "claim_dynamic_reward_${rule.id}"
+                                )
+                            } else {
+                                GradientPinkButton(
+                                    text = if (isBusyThis) "Claiming..." else "Claim +${rule.coins} Love Points",
+                                    enabled = claimingRewardKey == null,
+                                    onClick = { onClaimDynamicReward(rule) },
+                                    testTag = "claim_dynamic_reward_${rule.id}"
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -2152,6 +2559,11 @@ fun NotificationsScreen(
     userNotifications: List<UserNotificationRecord> = emptyList(),
     onMarkNotificationRead: (String) -> Unit = {}
 ) {
+    // Connector actions (Ring, Nudge, Link Opener) belong in their own feature history cards, not Notifications.
+    val visibleEvents = remember(events) {
+        events.filter { it.eventType !in setOf("RING_START", "RING_STOP", "NUDGE", "OPEN_LINK") }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2166,12 +2578,12 @@ fun NotificationsScreen(
             ) {
                 PremiumIconBadge(icon = Icons.Rounded.Notifications)
                 Column {
-                    Text("Partner Alerts & Activity", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
-                    Text("Real-time event feed", style = MaterialTheme.typography.bodySmall, color = RoseMuted)
+                    Text("Alerts & System Notices", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                    Text("Account, payment, update & connection alerts", style = MaterialTheme.typography.bodySmall, color = RoseMuted)
                 }
             }
             Text(
-                text = "System announcements, payment updates, Ring alerts, Nudges, and Link events appear here in real time.",
+                text = "Super Admin announcements, payments, wallet credits/debits, updates, support replies, bug rewards, and connection alerts appear here. Ring, Nudge & Link actions stay in their own tool histories.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary
             )
@@ -2208,13 +2620,13 @@ fun NotificationsScreen(
             }
         }
 
-        if (events.isEmpty() && userNotifications.isEmpty()) {
+        if (visibleEvents.isEmpty() && userNotifications.isEmpty()) {
             CopuleCard {
                 Text("No Recent Notifications", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-                Text("When your partner sends a Nudge, Ring, or Link, it shows up here.", style = MaterialTheme.typography.bodyMedium, color = RoseMuted)
+                Text("Payment updates, Super Admin alerts, support replies, bug rewards, and partner status changes appear here.", style = MaterialTheme.typography.bodyMedium, color = RoseMuted)
             }
-        } else {
-            events.forEach { evt ->
+        } else if (visibleEvents.isNotEmpty()) {
+            visibleEvents.forEach { evt ->
                 val senderLabel = if (evt.senderId == currentUserId) {
                     "You"
                 } else {
@@ -2254,3 +2666,133 @@ fun NotificationsScreen(
         }
     }
 }
+
+@Composable
+fun BugFinderScreen(
+    appSettings: ApplicationSettingsConfig,
+    myBugReports: List<BugReportRecord>,
+    isBusy: Boolean,
+    onSubmitBugReport: (title: String, description: String) -> Unit
+) {
+    var bugTitle by rememberSaveable { mutableStateOf("") }
+    var bugDesc by rememberSaveable { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        PremiumHeroBannerCard(borderColor = AmberBorder) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        PremiumIconBadge(
+                            icon = Icons.Rounded.BugReport,
+                            contentDescription = "Bug Finder",
+                            size = 46.dp,
+                            iconSize = 24.dp,
+                            tint = AmberGold,
+                            containerColor = AmberBg,
+                            borderColor = AmberBorder
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Bug Finder & Rewards", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                            Text("Installed v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.labelSmall, color = PinkPrimary)
+                        }
+                    }
+                    if (appSettings.bugFinderRewardCoins > 0) {
+                        StatusPill(text = "+${appSettings.bugFinderRewardCoins} LP Reward", tone = PillTone.AMBER, showDot = false)
+                    }
+                }
+                Text(
+                    text = appSettings.bugFinderRewardText.ifBlank {
+                        "Find & report valid app bugs to earn bonus Love Points directly from Super Admin!"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextPrimary.copy(alpha = 0.92f)
+                )
+            }
+        }
+
+        CopuleCard {
+            Text("Report an App Bug", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+            CopuleTextField(
+                value = bugTitle,
+                onValueChange = { bugTitle = it },
+                label = "Bug Title",
+                placeholder = "e.g., Crash or UI glitch on...",
+                testTag = "bug_finder_title_input"
+            )
+            CopuleTextField(
+                value = bugDesc,
+                onValueChange = { bugDesc = it },
+                label = "Describe What Happened & Steps",
+                placeholder = "Explain the issue clearly so Super Admin can verify & reward...",
+                singleLine = false,
+                minLines = 3,
+                testTag = "bug_finder_desc_input"
+            )
+            GradientPinkButton(
+                text = if (isBusy) "Submitting..." else "Submit Bug Report",
+                icon = Icons.Rounded.BugReport,
+                enabled = !isBusy && bugTitle.isNotBlank() && bugDesc.isNotBlank(),
+                onClick = {
+                    onSubmitBugReport(bugTitle, bugDesc)
+                    bugTitle = ""
+                    bugDesc = ""
+                },
+                testTag = "submit_bug_report_btn"
+            )
+        }
+
+        PremiumSectionHeader(
+            title = "My Bug Reports",
+            trailingText = "${myBugReports.size} submitted"
+        )
+        if (myBugReports.isEmpty()) {
+            CopuleCard {
+                Text("No Bugs Reported Yet", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                Text("Any bugs you report appear here with live Super Admin review status & rewards.", style = MaterialTheme.typography.bodySmall, color = RoseMuted)
+            }
+        } else {
+            myBugReports.forEach { bug ->
+                val tone = when (bug.status.uppercase()) {
+                    "FIXED" -> PillTone.GREEN
+                    "REJECTED" -> PillTone.RED
+                    else -> PillTone.AMBER
+                }
+                CopuleCard(borderColor = if (bug.status == "FIXED") GreenPillBorder else BorderRose) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(bug.title, style = MaterialTheme.typography.titleMedium, color = TextPrimary, modifier = Modifier.weight(1f))
+                        StatusPill(text = bug.status, tone = tone)
+                    }
+                    Text(bug.description, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    if (bug.rewardCoinsGranted > 0) {
+                        StatusPill(text = "Reward Credited: +${bug.rewardCoinsGranted} Love Points", tone = PillTone.GREEN)
+                    }
+                    if (bug.adminNote.isNotBlank()) {
+                        Text("Admin Note: ${bug.adminNote}", style = MaterialTheme.typography.labelSmall, color = PinkPrimary)
+                    }
+                }
+            }
+        }
+    }
+}
+

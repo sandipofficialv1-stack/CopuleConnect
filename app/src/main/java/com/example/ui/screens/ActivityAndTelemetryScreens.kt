@@ -53,6 +53,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -138,12 +141,15 @@ fun DeviceInformationScreen(
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    val lifecycleOwner = LocalLifecycleOwner.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    LaunchedEffect(activeConnection?.id) {
-        while (true) {
-            delay(2_000L)
-            nowMs = System.currentTimeMillis()
+    LaunchedEffect(activeConnection?.id, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(4_000L)
+                nowMs = System.currentTimeMillis()
+            }
         }
     }
 
@@ -187,6 +193,7 @@ fun DeviceInformationScreen(
                     ) {
                         PremiumAvatarCircle(
                             size = 56.dp,
+                            avatarBase64 = partnerProfile?.avatarBase64.orEmpty(),
                             showOnlineDot = true,
                             isOnline = isOnline,
                             contentDescription = partnerName
@@ -582,16 +589,61 @@ fun AppListScreen(
                 }
             } else {
                 apps.forEach { app ->
+                    val appIconBitmap = rememberAppIconBitmap(app.packageName, app.iconBase64)
                     CopuleCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(PinkMutedFill),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (appIconBitmap != null) {
+                                    Image(
+                                        bitmap = appIconBitmap,
+                                        contentDescription = app.name,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(38.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Apps,
+                                        contentDescription = app.name,
+                                        tint = PinkPrimary,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(app.name, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
-                                Text(app.packageName, style = MaterialTheme.typography.labelSmall, color = RoseLabel)
-                                Text("Version ${app.versionName}", style = MaterialTheme.typography.bodySmall, color = RoseMuted)
+                                Text(
+                                    text = app.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = app.packageName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = RoseLabel,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Version ${app.versionName.ifBlank { "1.0" }}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = RoseMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             Spacer(Modifier.width(8.dp))
                             StatusPill(

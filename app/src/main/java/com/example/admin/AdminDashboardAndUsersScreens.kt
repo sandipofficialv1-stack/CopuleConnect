@@ -171,7 +171,8 @@ fun AdminUsersManagementScreen(
     onSetModeration: (targetUid: String, newStatus: String, durationHours: Double, reason: String) -> Unit,
     onSeparateWalletAction: (targetUid: String, actionType: String, amount: Int, days: Int, reason: String) -> Unit,
     onSetAdminRole: (targetUid: String, makeSuperAdmin: Boolean) -> Unit,
-    onFeedback: (String) -> Unit
+    onFeedback: (String) -> Unit,
+    onSendUpdateAlert: (targetUid: String) -> Unit = {}
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var statusFilter by rememberSaveable { mutableStateOf("ALL") }
@@ -201,6 +202,7 @@ fun AdminUsersManagementScreen(
         val uid = row.user.userId.ifBlank { row.user.id }
         val status = row.wallet?.accountStatus ?: row.user.accountStatus
         val balance = row.wallet?.balance ?: row.user.lovePoints
+        val installedVersion = row.user.appVersion.ifBlank { row.wallet?.appVersion.orEmpty().ifBlank { "unknown" } }
         AlertDialog(
             onDismissRequest = { selectedUser = null },
             containerColor = AdminSurfaceNavy,
@@ -212,10 +214,20 @@ fun AdminUsersManagementScreen(
                     CopyableFieldRow("Firebase UID", uid, onFeedback)
                     CopyableFieldRow("Email", row.user.email.orEmpty(), onFeedback)
                     CopyableFieldRow("Connection Code", row.user.connectionCode, onFeedback)
+                    Text("App Version: v$installedVersion • Code ${row.user.versionCode}", style = MaterialTheme.typography.labelMedium, color = AdminCyanNeon)
                     Text("Current Balance: $balance LP • Status: $status • Active Links: ${row.activeConnectionCount}", style = MaterialTheme.typography.labelLarge, color = AdminGreenNeon)
                     row.activeSubscription?.let { sub ->
                         Text("Active Plan: ${sub.tierName} (Ends ${formatAdminTimestamp(sub.expiresAtMillis)})", style = MaterialTheme.typography.bodySmall, color = AdminCyanNeon)
                     }
+
+                    AdminNeonButton(
+                        text = "Send Update Alert to Device",
+                        onClick = {
+                            onSendUpdateAlert(uid)
+                            selectedUser = null
+                        },
+                        testTag = "admin_send_user_update_alert_btn"
+                    )
 
                     HorizontalDivider(color = AdminDivider)
                     AdminField(walletAmount, { walletAmount = it }, "Coin Amount", testTag = "admin_wallet_delta_input")
@@ -277,6 +289,7 @@ fun AdminUsersManagementScreen(
             val st = row.wallet?.accountStatus ?: row.user.accountStatus
             val uid = row.user.userId.ifBlank { row.user.id }
             val bal = row.wallet?.balance ?: row.user.lovePoints
+            val installedVer = row.user.appVersion.ifBlank { row.wallet?.appVersion.orEmpty().ifBlank { "unknown" } }
             val color = when (st) {
                 "ACTIVE" -> AdminGreenNeon
                 "SUSPENDED" -> AdminAmberNeon
@@ -288,12 +301,23 @@ fun AdminUsersManagementScreen(
                         Text("#${row.user.uidNumber ?: "---"} • ${row.user.displayName}", style = MaterialTheme.typography.titleSmall, color = AdminTextPrimary)
                         Text("${row.user.email.orEmpty()} • $uid", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = AdminTextMuted)
                     }
-                    AdminStatusBadge(st, color)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        AdminStatusBadge("v$installedVer", AdminCyanNeon)
+                        AdminStatusBadge(st, color)
+                    }
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("$bal LP • Links: ${row.activeConnectionCount}", style = MaterialTheme.typography.labelMedium, color = AdminGreenNeon)
                     Text("Code: ${row.user.connectionCode}", style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = AdminCyanNeon)
                 }
+                AdminOutlinedButton(
+                    text = "Send Update Notification (v$installedVer)",
+                    onClick = { onSendUpdateAlert(uid) },
+                    accentColor = AdminCyanNeon,
+                    textColor = AdminCyanNeon,
+                    modifier = Modifier.fillMaxWidth(),
+                    testTag = "admin_user_update_btn_$uid"
+                )
             }
         }
 

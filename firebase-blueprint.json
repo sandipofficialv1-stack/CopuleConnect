@@ -234,6 +234,9 @@
     "/supportTickets/{ticketId}/messages/{messageId}": {
       "description": "Two-way real-time chat thread inside a support ticket."
     },
+    "/bugReports/{bugId}": {
+      "description": "User-submitted Bug Finder reports and Super Admin Bug Fixer replies, statuses, and rewards."
+    },
     "/adminRoles/{uid}": {
       "description": "Zero-trust server-provisioned Super Admin role registry."
     },

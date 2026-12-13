@@ -5,6 +5,33 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
 
+const val MILLIS_PER_DAY = 86_400_000L
+const val COINS_PER_DAY = 30L
+const val MILLIS_PER_LOVE_POINT = MILLIS_PER_DAY / COINS_PER_DAY // 2_880_000L (48 minutes per coin)
+
+fun deductExpiryMillisForCoins(
+    currentExpiryMillis: Long,
+    coinsDeducted: Int,
+    newBalance: Int,
+    nowMillis: Long = System.currentTimeMillis()
+): Long {
+    if (newBalance <= 0) return 0L
+    if (coinsDeducted <= 0 || currentExpiryMillis <= 0L) return currentExpiryMillis.coerceAtLeast(0L)
+    val deductionMillis = coinsDeducted.toLong() * MILLIS_PER_LOVE_POINT
+    val adjusted = currentExpiryMillis - deductionMillis
+    return adjusted.coerceAtLeast(nowMillis.coerceAtLeast(0L))
+}
+
+fun creditExpiryMillisForCoins(
+    currentExpiryMillis: Long,
+    coinsAdded: Int,
+    nowMillis: Long = System.currentTimeMillis()
+): Long {
+    if (coinsAdded <= 0) return currentExpiryMillis.coerceAtLeast(0L)
+    val base = maxOf(nowMillis, currentExpiryMillis)
+    return base + coinsAdded.toLong() * MILLIS_PER_LOVE_POINT
+}
+
 sealed interface UiState<out T> {
     data object Loading : UiState<Nothing>
     data class Success<T>(val data: T) : UiState<T>
@@ -17,11 +44,14 @@ data class UserProfile(
     @DocumentId val id: String = "",
     val userId: String = "",
     val displayName: String = "",
+    val avatarBase64: String = "",
     val email: String? = null,
     val signInMethod: String = "google.com",
     val connectionCode: String = "",
     val uidNumber: Long? = null,
     val accountStatus: String = "ACTIVE",
+    val appVersion: String = "",
+    val versionCode: Long = 0L,
     val banReason: String = "",
     val banExpiresAtMillis: Long = 0L,
     val lovePoints: Int = 0,
@@ -101,7 +131,7 @@ data class UserProfile(
         } else {
             (nowMillis - referenceMs).coerceAtLeast(0L)
         }
-        val staleThresholdMs = if (screenOn) 55_000L else 120_000L
+        val staleThresholdMs = if (screenOn) 25_000L else 52_000L
         return ageMs > staleThresholdMs
     }
 }
@@ -184,7 +214,7 @@ data class PartnerEvent(
     val eventType: String = "NUDGE", // RING_START, RING_STOP, NUDGE, OPEN_LINK, SYSTEM
     val payloadText: String = "",
     val url: String? = null,
-    val respectDeviceMode: Boolean = false,
+    val respectDeviceMode: Boolean = true,
     val acknowledged: Boolean = false,
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
@@ -222,7 +252,8 @@ data class InstalledAppEntry(
     val name: String = "",
     val packageName: String = "",
     val versionName: String = "",
-    val systemApp: Boolean = false
+    val systemApp: Boolean = false,
+    val iconBase64: String = ""
 )
 
 @Keep
@@ -434,4 +465,5 @@ data class PendingUsageBuffer(
     val fileDeltaSec: Int = 0,
     val msgDeltaSec: Int = 0
 )
+
 

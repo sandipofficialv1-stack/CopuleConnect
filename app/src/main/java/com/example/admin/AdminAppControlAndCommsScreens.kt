@@ -28,6 +28,8 @@ import androidx.compose.ui.unit.dp
 import com.example.data.AdminNotificationEvent
 import com.example.data.AdminNotificationPrefs
 import com.example.data.AppBannerRecord
+import com.example.data.ApplicationSettingsConfig
+import com.example.data.BugReportRecord
 import com.example.data.NotificationCampaign
 import com.example.data.SupportTicketMessageRecord
 import com.example.data.SupportTicketRecord
@@ -376,3 +378,117 @@ fun AdminBannersAnnouncementsScreen(
         }
     }
 }
+
+// 25. BUG FIXER & REWARDS
+@Composable
+fun AdminBugFixerScreen(
+    bugReports: List<BugReportRecord>,
+    appSettings: ApplicationSettingsConfig,
+    onUpdateBugReport: (BugReportRecord, String, String, Int) -> Unit,
+    onSaveSettings: (ApplicationSettingsConfig) -> Unit,
+    onFeedback: (String) -> Unit
+) {
+    var statusFilter by rememberSaveable { mutableStateOf("ALL") }
+    var selectedBugId by rememberSaveable { mutableStateOf<String?>(null) }
+    var rewardBannerText by remember(appSettings.bugFinderRewardText) { mutableStateOf(appSettings.bugFinderRewardText) }
+    var rewardBannerCoins by remember(appSettings.bugFinderRewardCoins) { mutableStateOf(appSettings.bugFinderRewardCoins.toString()) }
+    var adminNote by rememberSaveable(selectedBugId) { mutableStateOf("") }
+    var targetStatus by rememberSaveable(selectedBugId) { mutableStateOf("FIXED") }
+    var grantCoinsText by remember(selectedBugId, appSettings.bugFinderRewardCoins) {
+        mutableStateOf(appSettings.bugFinderRewardCoins.toString())
+    }
+
+    val filtered = remember(bugReports, statusFilter) {
+        if (statusFilter == "ALL") bugReports else bugReports.filter { it.status.equals(statusFilter, ignoreCase = true) }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        AdminCard(borderColor = AdminGreenNeon.copy(alpha = 0.65f)) {
+            Text("Bug Finder Reward Configuration", style = MaterialTheme.typography.titleMedium, color = AdminGreenNeon)
+            AdminField(
+                value = rewardBannerText,
+                onValueChange = { rewardBannerText = it },
+                label = "Reward Banner Text (Shown in Main App)",
+                singleLine = false,
+                testTag = "admin_bug_reward_text_input"
+            )
+            AdminField(
+                value = rewardBannerCoins,
+                onValueChange = { rewardBannerCoins = it.filter(Char::isDigit) },
+                label = "Default Reward Love Points",
+                testTag = "admin_bug_reward_coins_input"
+            )
+            AdminNeonButton(
+                text = "Save Bug Finder Reward Text",
+                onClick = {
+                    onSaveSettings(
+                        appSettings.copy(
+                            bugFinderRewardText = rewardBannerText.trim(),
+                            bugFinderRewardCoins = rewardBannerCoins.toIntOrNull() ?: appSettings.bugFinderRewardCoins
+                        )
+                    )
+                },
+                testTag = "admin_save_bug_reward_btn"
+            )
+        }
+
+        AdminCard {
+            Text("Reported Bugs Queue (${filtered.size}/${bugReports.size})", style = MaterialTheme.typography.titleLarge, color = AdminTextPrimary)
+            AdminFilterChipsRow(listOf("ALL", "OPEN", "IN_REVIEW", "FIXED", "REJECTED"), statusFilter, { statusFilter = it })
+        }
+
+        if (filtered.isEmpty()) {
+            AdminCard { Text("No bug reports matching filter.", style = MaterialTheme.typography.bodyMedium, color = AdminTextMuted) }
+        } else {
+            filtered.forEach { bug ->
+                val expanded = selectedBugId == bug.id
+                val color = when (bug.status.uppercase()) {
+                    "FIXED" -> AdminGreenNeon
+                    "IN_REVIEW" -> AdminAmberNeon
+                    else -> AdminRedNeon
+                }
+                AdminCard(
+                    borderColor = if (expanded) AdminGreenNeon else color.copy(alpha = 0.6f),
+                    modifier = Modifier.clickable { selectedBugId = if (expanded) null else bug.id }
+                ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(bug.title, style = MaterialTheme.typography.titleSmall, color = AdminTextPrimary, modifier = Modifier.weight(1f))
+                        AdminStatusBadge(bug.status, color)
+                    }
+                    Text("UID #${bug.uidNumber ?: "---"} • ${bug.userEmail} • v${bug.appVersion.ifBlank { "?" }}", style = MaterialTheme.typography.labelSmall, color = AdminCyanNeon)
+                    Text(bug.description, style = MaterialTheme.typography.bodySmall, color = AdminTextPrimary)
+                    if (bug.rewardCoinsGranted > 0) {
+                        Text("Rewarded: +${bug.rewardCoinsGranted} LP", style = MaterialTheme.typography.labelSmall, color = AdminGreenNeon)
+                    }
+                    if (bug.adminNote.isNotBlank()) {
+                        Text("Admin Note: ${bug.adminNote}", style = MaterialTheme.typography.labelSmall, color = AdminAmberNeon)
+                    }
+
+                    if (expanded) {
+                        HorizontalDivider(color = AdminDivider)
+                        CopyableFieldRow("Reporter Firebase UID", bug.userId, onFeedback)
+                        AdminFilterChipsRow(listOf("IN_REVIEW", "FIXED", "REJECTED"), targetStatus, { targetStatus = it })
+                        AdminField(adminNote, { adminNote = it }, "Developer / Admin Response", singleLine = false, testTag = "admin_bug_note_input")
+                        AdminField(grantCoinsText, { grantCoinsText = it.filter(Char::isDigit) }, "Grant Love Points (0 = status only)", testTag = "admin_bug_grant_coins_input")
+                        AdminNeonButton(
+                            text = "Update Bug ($targetStatus) & Notify User",
+                            onClick = {
+                                val coins = grantCoinsText.toIntOrNull() ?: 0
+                                onUpdateBugReport(bug, targetStatus, adminNote, coins)
+                                selectedBugId = null
+                            },
+                            testTag = "admin_bug_update_btn"
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

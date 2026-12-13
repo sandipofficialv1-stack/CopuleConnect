@@ -29,7 +29,11 @@ data class WalletState(
     val dailyMessageClaimed: Boolean = false,
     val accountStatus: String = "ACTIVE",
     val migratedFromLocal: Boolean = false,
+    val appVersion: String = "",
+    val versionCode: Long = 0L,
     val fcmToken: String? = null,
+    val avatarBase64: String = "",
+    val avatarUpdatedAtMillis: Long = 0L,
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
 )
@@ -198,8 +202,8 @@ data class ApplicationSettingsConfig(
     val maintenanceEndsAtMillis: Long = 0L,
     val maintenanceDurationText: String = "",
     val minSupportedVersion: String = "1.0.0",
-    val recommendedVersion: String = "2.1.1",
-    val latestVersion: String = "2.1.1",
+    val recommendedVersion: String = "2.8.9",
+    val latestVersion: String = "2.8.9",
     val latestApkUrl: String = "",
     val mandatoryUpdate: Boolean = false,
     val githubVersionSyncEnabled: Boolean = true,
@@ -207,6 +211,8 @@ data class ApplicationSettingsConfig(
     val announcementEnabled: Boolean = false,
     val announcementTitle: String = "",
     val announcementMessage: String = "",
+    val bugFinderRewardText: String = "Find & report valid app bugs to earn bonus Love Points directly from Super Admin!",
+    val bugFinderRewardCoins: Int = 25,
     val walletRewardsEnabled: Boolean = true,
     val fileTransferEnabled: Boolean = true,
     val ringPartnerEnabled: Boolean = true,
@@ -263,6 +269,24 @@ data class SupportTicketMessageRecord(
     val senderName: String = "",
     val text: String = "",
     val createdAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class BugReportRecord(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val userEmail: String = "",
+    val uidNumber: Long? = null,
+    val appVersion: String = "",
+    val title: String = "",
+    val description: String = "",
+    val status: String = "OPEN", // OPEN, IN_REVIEW, FIXED, REJECTED
+    val adminNote: String = "",
+    val rewardCoinsGranted: Int = 0,
+    val reviewedBy: String? = null,
+    val createdAt: Timestamp? = null,
+    val updatedAt: Timestamp? = null
 )
 
 @Keep

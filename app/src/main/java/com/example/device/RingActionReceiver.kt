@@ -48,11 +48,16 @@ class RingActionReceiver : BroadcastReceiver() {
         val connectionId = intent.getStringExtra(EXTRA_CONNECTION_ID)?.takeIf { it.isNotBlank() } ?: return
         val eventId = intent.getStringExtra(EXTRA_EVENT_ID)?.takeIf { it.isNotBlank() } ?: return
         val senderUid = intent.getStringExtra(EXTRA_SENDER_UID)?.takeIf { it.isNotBlank() } ?: return
+        HandledEventsTracker.markHandled(appCtx, eventId)
         val currentUser = try {
             Firebase.auth.currentUser
         } catch (_: Throwable) {
             null
         } ?: return
+        try {
+            com.example.data.LocalChatStore.get(appCtx, currentUser.uid).markAllPendingRingsAcknowledged(connectionId)
+        } catch (_: Throwable) {
+        }
         val pendingResult = goAsync()
         val handler = CoroutineExceptionHandler { _, t ->
             if (t !is CancellationException) {

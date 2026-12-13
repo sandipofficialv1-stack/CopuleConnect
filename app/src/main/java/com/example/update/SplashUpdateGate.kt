@@ -56,6 +56,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -311,34 +313,38 @@ fun SplashUpdateGate(
         is UpdateGateState.Passed -> UpdateGateStage.CHECKING_INITIAL
     }
 
-    AnimatedContent(
-        targetState = stage,
-        transitionSpec = {
-            (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240))) togetherWith
-                (fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180)))
-        },
-        label = "splash_update_gate_transition"
-    ) { currentStage ->
-    when (currentStage) {
-        UpdateGateStage.CHECKING_INITIAL -> {
-            SplashSessionScreen(statusText = "Checking network & app version...")
-        }
-        UpdateGateStage.CHECKING_FOR_UPDATE -> {
-            val verLabel = latestCheckingForUpdate?.remoteVersion.orEmpty()
-            SplashSessionScreen(
-                statusText = if (verLabel.isNotBlank()) "Checking for update ($verLabel)..." else "Checking for update..."
-            )
-        }
-        else -> {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(BgDeep)
-                    .safeDrawingPadding()
-                    .tripleFingerDoubleTapGesture(onOpenSuperAdminLogin)
-                    .padding(horizontal = 20.dp, vertical = 24.dp),
-                contentAlignment = Alignment.Center
-            ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .tripleFingerDoubleTapGesture(onOpenSuperAdminLogin)
+    ) {
+        AnimatedContent(
+            targetState = stage,
+            transitionSpec = {
+                (fadeIn(tween(240)) + scaleIn(initialScale = 0.96f, animationSpec = tween(240))) togetherWith
+                    (fadeOut(tween(180)) + scaleOut(targetScale = 0.96f, animationSpec = tween(180)))
+            },
+            label = "splash_update_gate_transition"
+        ) { currentStage ->
+            when (currentStage) {
+                UpdateGateStage.CHECKING_INITIAL -> {
+                    SplashSessionScreen(statusText = "Checking network & app version...")
+                }
+                UpdateGateStage.CHECKING_FOR_UPDATE -> {
+                    val verLabel = latestCheckingForUpdate?.remoteVersion.orEmpty()
+                    SplashSessionScreen(
+                        statusText = if (verLabel.isNotBlank()) "Checking for update ($verLabel)..." else "Checking for update..."
+                    )
+                }
+                else -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(BgDeep)
+                            .safeDrawingPadding()
+                            .padding(horizontal = 20.dp, vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
                 Column(
                     modifier = Modifier
                         .widthIn(max = 520.dp)
@@ -766,5 +772,202 @@ fun SplashUpdateGate(
             }
         }
     }
+        }
     }
 }
+
+@Composable
+fun ManualUpdateDialog(
+    visible: Boolean,
+    onDismiss: () -> Unit,
+    onOpenSuperAdminLogin: () -> Unit = {}
+) {
+    if (!visible) return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var dialogState by remember { mutableStateOf<UpdateGateState>(UpdateGateState.CheckingInitial) }
+    var checkNonce by remember { mutableIntStateOf(0) }
+
+    fun recheck() {
+        dialogState = UpdateGateState.CheckingInitial
+        checkNonce++
+    }
+
+    LaunchedEffect(visible, checkNonce) {
+        if (!AppUpdateManager.isNetworkConnected(context)) {
+            dialogState = UpdateGateState.NoNetwork
+            return@LaunchedEffect
+        }
+        AppUpdateManager.fetchUpdateDecision(context) { label ->
+            dialogState = UpdateGateState.CheckingForUpdate(label)
+        }.onSuccess { decision ->
+            dialogState = when (decision) {
+                UpdateDecision.UpToDate -> UpdateGateState.Passed
+                is UpdateDecision.UpdateReady -> UpdateGateState.UpdateAvailable(
+                    info = decision.info,
+                    isMandatory = decision.isMandatory,
+                    releaseNotes = decision.releaseNotes
+                )
+            }
+        }.onFailure { err ->
+            dialogState = UpdateGateState.Error(
+                title = "Update Check Failed",
+                message = err.localizedMessage ?: "Unable to check for updates right now."
+            )
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, visible) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val cur = dialogState
+                if (cur is UpdateGateState.NeedsInstallPermission && AppUpdateManager.canInstallUnknownApps(context)) {
+                    val launched = AppUpdateManager.launchApkInstaller(context, cur.apkFile)
+                    dialogState = if (launched) UpdateGateState.Installing(cur.info, cur.apkFile)
+                    else UpdateGateState.Error("Installer Unavailable", "Please allow Unknown Apps and retry.")
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDeep.copy(alpha = 0.94f))
+                .tripleFingerDoubleTapGesture(onOpenSuperAdminLogin)
+                .safeDrawingPadding()
+                .padding(horizontal = 20.dp, vertical = 24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                when (val s = dialogState) {
+                    UpdateGateState.CheckingInitial, is UpdateGateState.CheckingForUpdate -> {
+                        CopuleCard {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                PremiumIconBadge(icon = Icons.Rounded.SystemUpdate, contentDescription = "Checking Update")
+                                Column {
+                                    Text("Checking for Updates...", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                                    Text("Installed: v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = RoseMuted)
+                                }
+                            }
+                            PremiumProgressBar(progress = 0.6f, height = 8.dp)
+                            OutlinedRoseButton(text = "Close", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    UpdateGateState.Passed -> {
+                        CopuleCard(borderColor = BorderBright) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                PremiumIconBadge(icon = Icons.Rounded.SystemUpdate, contentDescription = "Up to Date", tint = GreenActive)
+                                Column {
+                                    Text("You're Up to Date", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                                    Text("Installed version v${BuildConfig.VERSION_NAME} is the latest release.", style = MaterialTheme.typography.bodySmall, color = GreenActive)
+                                }
+                            }
+                            OutlinedRoseButton(text = "Recheck", icon = Icons.Rounded.Refresh, onClick = { recheck() }, modifier = Modifier.fillMaxWidth())
+                            GradientPinkButton(text = "Close", onClick = onDismiss)
+                        }
+                    }
+                    UpdateGateState.NoNetwork -> {
+                        CopuleCard(borderColor = RedPillBorder) {
+                            Text("No Internet Connection", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                            Text("Connect to Wi-Fi or Mobile Data to check & download updates.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            GradientPinkButton(text = "Retry", icon = Icons.Rounded.Refresh, onClick = { recheck() })
+                            OutlinedRoseButton(text = "Close", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    is UpdateGateState.UpdateAvailable -> {
+                        val info = s.info
+                        CopuleCard(borderColor = BorderBright) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Update Available", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                                StatusPill(text = info.remoteVersion, tone = PillTone.ROSE)
+                            }
+                            InfoKeyValueRow("File Name", info.fileName)
+                            InfoKeyValueRow("File Size", info.fileSizeFormatted, valueColor = PinkPrimary)
+                            InfoKeyValueRow("Current Version", "v${BuildConfig.VERSION_NAME}")
+                            InfoKeyValueRow("New Version", info.remoteVersion, valueColor = GreenActive)
+                            if (s.releaseNotes.isNotBlank()) {
+                                Text("What's New:", style = MaterialTheme.typography.labelMedium, color = PinkPrimary)
+                                Text(s.releaseNotes, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            }
+                            GradientPinkButton(
+                                text = "Update Now",
+                                icon = Icons.Rounded.SystemUpdate,
+                                onClick = {
+                                    scope.launch {
+                                        dialogState = UpdateGateState.Downloading(
+                                            info = info,
+                                            progress = DownloadProgress(0L, info.totalBytes, 0.02f, 0, "Starting...", "0 B", info.fileSizeFormatted)
+                                        )
+                                        AppUpdateManager.downloadApkWithProgress(context, info) { prog ->
+                                            dialogState = UpdateGateState.Downloading(info, prog)
+                                        }.onSuccess { apkFile ->
+                                            if (!AppUpdateManager.canInstallUnknownApps(context)) {
+                                                dialogState = UpdateGateState.NeedsInstallPermission(info, apkFile)
+                                                AppUpdateManager.openUnknownAppSourcesSettings(context)
+                                            } else if (AppUpdateManager.launchApkInstaller(context, apkFile)) {
+                                                dialogState = UpdateGateState.Installing(info, apkFile)
+                                            } else {
+                                                dialogState = UpdateGateState.Error("Installer Unavailable", "Unable to launch package installer.")
+                                            }
+                                        }.onFailure { err ->
+                                            dialogState = UpdateGateState.Error("Download Failed", err.localizedMessage ?: "Failed to download update.")
+                                        }
+                                    }
+                                },
+                                testTag = "manual_update_download_btn"
+                            )
+                            OutlinedRoseButton(text = "Update Later", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    is UpdateGateState.Downloading -> {
+                        CopuleCard {
+                            Text("Downloading ${s.info.remoteVersion}...", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            PremiumProgressBar(progress = s.progress.progress.coerceAtLeast(0.02f), height = 10.dp)
+                            Text("${s.progress.downloadedFormatted} / ${s.progress.totalFormatted} (${s.progress.percent}%) • ${s.progress.speedFormatted}", style = MaterialTheme.typography.bodySmall, color = GreenActive)
+                        }
+                    }
+                    is UpdateGateState.NeedsInstallPermission -> {
+                        CopuleCard {
+                            Text("Allow Unknown Apps Install", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            Text("Enable permission to install ${s.info.fileName}.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            GradientPinkButton(text = "Open Permission Settings", onClick = { AppUpdateManager.openUnknownAppSourcesSettings(context) })
+                            OutlinedRoseButton(text = "Close", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    is UpdateGateState.Installing -> {
+                        CopuleCard {
+                            Text("Ready to Install", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                            GradientPinkButton(text = "Install Update", onClick = { AppUpdateManager.launchApkInstaller(context, s.apkFile) })
+                            OutlinedRoseButton(text = "Close", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                    is UpdateGateState.Error, is UpdateGateState.OutOfDate -> {
+                        val title = (s as? UpdateGateState.Error)?.title ?: "Update Error"
+                        val msg = (s as? UpdateGateState.Error)?.message ?: "Please retry updating."
+                        CopuleCard(borderColor = RedPillBorder) {
+                            Text(title, style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            GradientPinkButton(text = "Retry", onClick = { recheck() })
+                            OutlinedRoseButton(text = "Close", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

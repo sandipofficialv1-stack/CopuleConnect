@@ -81,32 +81,78 @@ object PartnerOverlayManager {
         }
     }
 
-    fun showNudgeOverlay(context: Context, senderName: String, message: String) {
+    fun deliverIncomingNudge(
+        context: Context,
+        notificationHelper: PartnerNotificationHelper,
+        event: PartnerEvent,
+        senderDisplayName: String
+    ) {
         val appCtx = context.applicationContext
-        if (!Settings.canDrawOverlays(appCtx)) return
+        notificationHelper.pulseNudgeVibration()
+        if (AppForegroundTracker.isForeground) {
+            AppForegroundTracker.inAppNudgeEvents.tryEmit(event)
+            return
+        }
+        if (Settings.canDrawOverlays(appCtx)) {
+            showNudgeOverlay(
+                context = appCtx,
+                senderName = senderDisplayName,
+                message = event.payloadText,
+                onOverlayFailed = {
+                    notificationHelper.showNudgeNotificationFallback(
+                        eventId = event.id,
+                        senderName = senderDisplayName,
+                        messageText = event.payloadText
+                    )
+                }
+            )
+        } else {
+            notificationHelper.showNudgeNotificationFallback(
+                eventId = event.id,
+                senderName = senderDisplayName,
+                messageText = event.payloadText
+            )
+        }
+    }
+
+    fun showNudgeOverlay(
+        context: Context,
+        senderName: String,
+        message: String,
+        onOverlayFailed: (() -> Unit)? = null
+    ) {
+        val appCtx = context.applicationContext
+        if (!Settings.canDrawOverlays(appCtx)) {
+            onOverlayFailed?.invoke()
+            return
+        }
         mainHandler.post {
             dismissNudgeOverlayInternal(appCtx)
-            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return@post
-            val maxCardWidth = (appCtx.resources.displayMetrics.widthPixels * 0.84f).toInt()
+            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm == null) {
+                onOverlayFailed?.invoke()
+                return@post
+            }
+            val maxCardWidth = (appCtx.resources.displayMetrics.widthPixels * 0.86f).toInt()
             val container = LinearLayout(appCtx).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(appCtx, 24).toFloat()
-                    setColor(Color.parseColor("#EE1D0912"))
-                    setStroke(dp(appCtx, 1).coerceAtLeast(2), Color.parseColor("#F43F7B"))
+                    setColor(Color.parseColor("#F01D0912"))
+                    setStroke(dp(appCtx, 2).coerceAtLeast(3), Color.parseColor("#F43F7B"))
                 }
                 val padH = dp(appCtx, 20)
-                val padV = dp(appCtx, 12)
+                val padV = dp(appCtx, 13)
                 setPadding(padH, padV, padH, padV)
-                elevation = dp(appCtx, 10).toFloat()
+                elevation = dp(appCtx, 12).toFloat()
             }
 
             val titleTv = TextView(appCtx).apply {
                 text = "Nudge from $senderName"
                 setTextColor(Color.parseColor("#FF6B9D"))
-                textSize = 13f
+                textSize = 13.5f
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
                 maxWidth = maxCardWidth
@@ -115,10 +161,10 @@ object PartnerOverlayManager {
             val bodyTv = TextView(appCtx).apply {
                 text = message
                 setTextColor(Color.WHITE)
-                textSize = 14f
+                textSize = 14.5f
                 gravity = Gravity.CENTER
                 maxWidth = maxCardWidth
-                setPadding(0, dp(appCtx, 3), 0, 0)
+                setPadding(0, dp(appCtx, 4), 0, 0)
             }
             container.addView(titleTv)
             container.addView(bodyTv)
@@ -128,21 +174,32 @@ object PartnerOverlayManager {
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 overlayWindowType(),
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 x = 0
-                y = dp(appCtx, 72)
+                y = dp(appCtx, 80)
             }
 
             try {
+                container.alpha = 0f
+                container.translationY = dp(appCtx, 26).toFloat()
                 wm.addView(container, params)
                 nudgeView = container
+                container.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(220L)
+                    .start()
                 val runnable = Runnable { dismissNudgeOverlayInternal(appCtx) }
                 nudgeAutoDismissRunnable = runnable
                 mainHandler.postDelayed(runnable, 4500L)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
+                nudgeView = null
+                onOverlayFailed?.invoke()
             }
         }
     }
@@ -307,9 +364,14 @@ object PartnerOverlayManager {
         nudgeAutoDismissRunnable = null
         val view = nudgeView ?: return
         nudgeView = null
+        view.animate().cancel()
         try {
-            (appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(view)
+            (appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeViewImmediate(view)
         } catch (_: Exception) {
+            try {
+                (appCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.removeView(view)
+            } catch (_: Exception) {
+            }
         }
     }
 

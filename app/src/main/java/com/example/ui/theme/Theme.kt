@@ -8,34 +8,10 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
-
-private val CopuleDarkColorScheme = darkColorScheme(
-    primary = PinkPrimary,
-    onPrimary = BgDeep,
-    primaryContainer = PinkMutedFill,
-    onPrimaryContainer = TextPrimary,
-    secondary = PinkSecondary,
-    onSecondary = TextPrimary,
-    secondaryContainer = BgSurfaceElevated,
-    onSecondaryContainer = TextPrimary,
-    tertiary = PinkSoft,
-    onTertiary = BgDeep,
-    background = BgDeep,
-    onBackground = TextPrimary,
-    surface = BgSurface,
-    onSurface = TextPrimary,
-    surfaceVariant = BgSurfaceElevated,
-    onSurfaceVariant = RoseMuted,
-    outline = BorderRose,
-    outlineVariant = DividerWine,
-    error = RedAlert,
-    onError = BgDeep,
-    errorContainer = RedPillBg,
-    onErrorContainer = RedAlert
-)
 
 val CopuleShapes = Shapes(
     small = RoundedCornerShape(10.dp),
@@ -46,6 +22,34 @@ val CopuleShapes = Shapes(
 
 @Composable
 fun CopuleConnectTheme(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    AppAppearanceState.ensureInitialized(context)
+
+    val colorScheme = darkColorScheme(
+        primary = PinkPrimary,
+        onPrimary = BgDeep,
+        primaryContainer = PinkMutedFill,
+        onPrimaryContainer = TextPrimary,
+        secondary = PinkSecondary,
+        onSecondary = TextPrimary,
+        secondaryContainer = BgSurfaceElevated,
+        onSecondaryContainer = TextPrimary,
+        tertiary = PinkSoft,
+        onTertiary = BgDeep,
+        background = BgDeep,
+        onBackground = TextPrimary,
+        surface = BgSurface,
+        onSurface = TextPrimary,
+        surfaceVariant = BgSurfaceElevated,
+        onSurfaceVariant = RoseMuted,
+        outline = BorderRose,
+        outlineVariant = DividerWine,
+        error = RedAlert,
+        onError = BgDeep,
+        errorContainer = RedPillBg,
+        onErrorContainer = RedAlert
+    )
+
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
@@ -62,7 +66,7 @@ fun CopuleConnectTheme(content: @Composable () -> Unit) {
     }
 
     MaterialTheme(
-        colorScheme = CopuleDarkColorScheme,
+        colorScheme = colorScheme,
         typography = CopuleTypography,
         shapes = CopuleShapes,
         content = content

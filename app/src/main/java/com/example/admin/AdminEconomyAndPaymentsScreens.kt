@@ -267,17 +267,22 @@ fun AdminFreeRewardsScreen(
     }
 }
 
-// 11. PAYMENTS QUEUE (bKash / Nagad + Copy + Approve/Reject)
+// 11. PAYMENTS QUEUE (bKash / Nagad + Copy + Approve/Reject + Receiver Numbers Config)
 @Composable
 fun AdminPaymentsScreen(
     paymentRequests: List<PaymentRequestRecord>,
     appSettings: ApplicationSettingsConfig,
     onApprove: (PaymentRequestRecord, String) -> Unit,
     onReject: (PaymentRequestRecord, String) -> Unit,
-    onFeedback: (String) -> Unit
+    onFeedback: (String) -> Unit,
+    onSaveAppSettings: (ApplicationSettingsConfig) -> Unit = {}
 ) {
     var statusTab by rememberSaveable { mutableStateOf("PENDING") }
     var noteById by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+    var showNumberEditor by rememberSaveable { mutableStateOf(false) }
+    var bkashDraft by rememberSaveable(appSettings.bkashNumber) { mutableStateOf(appSettings.bkashNumber) }
+    var nagadDraft by rememberSaveable(appSettings.nagadNumber) { mutableStateOf(appSettings.nagadNumber) }
+    var instructionsDraft by rememberSaveable(appSettings.paymentInstructions) { mutableStateOf(appSettings.paymentInstructions) }
     val shown = remember(paymentRequests, statusTab) {
         if (statusTab == "ALL") paymentRequests else paymentRequests.filter { it.status == statusTab }
     }
@@ -290,8 +295,41 @@ fun AdminPaymentsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         AdminCard {
-            Text("bKash & Nagad Verification Queue (${shown.size})", style = MaterialTheme.typography.titleLarge, color = AdminTextPrimary)
-            Text("Receivers: bKash ${appSettings.bkashNumber} • Nagad ${appSettings.nagadNumber}", style = MaterialTheme.typography.labelSmall, color = AdminGreenNeon)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("bKash & Nagad Verification Queue (${shown.size})", style = MaterialTheme.typography.titleLarge, color = AdminTextPrimary)
+                    Text("Send Money Receivers: bKash ${appSettings.bkashNumber} • Nagad ${appSettings.nagadNumber}", style = MaterialTheme.typography.labelSmall, color = AdminGreenNeon)
+                }
+                AdminOutlinedButton(
+                    text = if (showNumberEditor) "Hide" else "Edit Numbers",
+                    onClick = { showNumberEditor = !showNumberEditor },
+                    accentColor = AdminCyanNeon,
+                    textColor = AdminCyanNeon
+                )
+            }
+            if (showNumberEditor) {
+                AdminField(bkashDraft, { bkashDraft = it }, "bKash Send Money Number")
+                AdminField(nagadDraft, { nagadDraft = it }, "Nagad Send Money Number")
+                AdminField(instructionsDraft, { instructionsDraft = it }, "Send Money Instructions", singleLine = false)
+                AdminNeonButton(
+                    text = "Save Receiver Numbers & Instructions",
+                    onClick = {
+                        onSaveAppSettings(
+                            appSettings.copy(
+                                bkashNumber = bkashDraft.trim(),
+                                nagadNumber = nagadDraft.trim(),
+                                paymentInstructions = instructionsDraft.trim()
+                            )
+                        )
+                        showNumberEditor = false
+                    },
+                    testTag = "admin_save_send_money_numbers_btn"
+                )
+            }
             AdminFilterChipsRow(listOf("PENDING", "APPROVED", "REJECTED", "ALL"), statusTab, { statusTab = it })
         }
 

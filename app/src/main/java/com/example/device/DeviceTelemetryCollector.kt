@@ -180,6 +180,14 @@ class DeviceTelemetryCollector(private val context: Context) {
         fun hasWorkingTransport(caps: NetworkCapabilities?): Boolean {
             if (caps == null) return false
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            ) {
+                return false
+            }
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                return false
+            }
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
@@ -511,11 +519,16 @@ class DeviceTelemetryCollector(private val context: Context) {
         )
     }
 
-    private fun encodeAppIconBase64(packageName: String): String {
-        appIconCache[packageName]?.let { return it }
+    private fun encodeAppIconBase64(
+        packageName: String,
+        size: Int = 36,
+        quality: Int = 62,
+        maxChars: Int = 3200
+    ): String {
+        val cacheKey = "${packageName}_$size"
+        appIconCache[cacheKey]?.let { return it }
         val encoded = try {
             val drawable = context.packageManager.getApplicationIcon(packageName)
-            val size = 36
             val bitmap = if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
                 Bitmap.createScaledBitmap(drawable.bitmap, size, size, true)
             } else {
@@ -532,14 +545,14 @@ class DeviceTelemetryCollector(private val context: Context) {
                 @Suppress("DEPRECATION")
                 Bitmap.CompressFormat.WEBP
             }
-            bitmap.compress(format, 65, baos)
+            bitmap.compress(format, quality, baos)
             val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-            if (b64.length <= 3200) b64 else ""
+            if (b64.length <= maxChars) b64 else ""
         } catch (_: Throwable) {
             ""
         }
-        if (appIconCache.size < 200) {
-            appIconCache[packageName] = encoded
+        if (appIconCache.size < 400) {
+            appIconCache[cacheKey] = encoded
         }
         return encoded
     }
@@ -708,11 +721,13 @@ class DeviceTelemetryCollector(private val context: Context) {
                     }
                     val flags = activityInfo.applicationInfo?.flags ?: 0
                     val isSys = (flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    val verName = pkgInfo?.versionName?.trim()?.takeIf { it.isNotBlank() } ?: "1.0"
                     InstalledAppEntry(
                         name = appName.take(60),
                         packageName = pkg,
-                        versionName = pkgInfo?.versionName ?: "1.0",
-                        systemApp = isSys
+                        versionName = verName,
+                        systemApp = isSys,
+                        iconBase64 = encodeAppIconBase64(pkg, size = 32, quality = 58, maxChars = 2400)
                     )
                 }
                 .sortedBy { it.name.lowercase(Locale.US) }

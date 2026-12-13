@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.AddLink
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Close
@@ -81,6 +82,8 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SupportAgent
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -104,6 +107,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
@@ -141,6 +145,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -157,15 +162,18 @@ import com.example.device.PartnerSyncService
 import com.example.ui.screens.formatShortDateTime
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.SplashSessionScreen
+import com.example.ui.auth.onGoogleSignInClicked
 import com.example.ui.auth.signOut
 import com.example.ui.components.CopuleCard
 import com.example.ui.components.GradientPinkButton
 import com.example.ui.components.OutlinedRoseButton
+import com.example.ui.components.ParticleAndTouchOverlay
 import com.example.ui.components.PremiumIconBadge
 import com.example.ui.screens.AccountAndSettingsScreen
 import com.example.ui.screens.AdminLoginScreen
 import com.example.ui.screens.AppListScreen
 import com.example.ui.screens.AppUsageScreen
+import com.example.ui.screens.BugFinderScreen
 import com.example.ui.screens.CallListScreen
 import com.example.ui.screens.CodeSharerModeCard
 import com.example.ui.screens.ConnectPartnerScreen
@@ -182,8 +190,10 @@ import com.example.ui.screens.NudgeScreen
 import com.example.ui.screens.OwnerConnectionScreen
 import com.example.ui.screens.PermissionsScreen
 import com.example.ui.screens.RingPartnerScreen
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SharingConnectionsScreen
 import com.example.ui.screens.tripleFingerDoubleTapGesture
+import com.example.ui.theme.AppAppearanceState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.ui.geometry.Offset
@@ -212,6 +222,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.CopuleConnectViewModel
 import com.example.update.AppUpdateManager
+import com.example.update.ManualUpdateDialog
 import com.example.update.SplashUpdateGate
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -257,7 +268,9 @@ private enum class CopuleDestination(
 
     PERMISSIONS("Permissions", Icons.Rounded.Shield, DrawerCategory.ACCOUNT_SYSTEM, "nav_permissions"),
     DEVELOPER_SUPPORT("Developer Support", Icons.Rounded.SupportAgent, DrawerCategory.ACCOUNT_SYSTEM, "nav_developer_support"),
+    BUG_FINDER("Bug Finder", Icons.Rounded.BugReport, DrawerCategory.ACCOUNT_SYSTEM, "nav_bug_finder"),
     ADMIN_LOGIN("Admin Login", Icons.Rounded.AdminPanelSettings, DrawerCategory.ACCOUNT_SYSTEM, "nav_admin_login"),
+    APP_SETTINGS("Settings", Icons.Rounded.Tune, DrawerCategory.ACCOUNT_SYSTEM, "nav_app_settings"),
     ACCOUNT_SETTINGS("Account & Settings", Icons.Rounded.Settings, DrawerCategory.ACCOUNT_SYSTEM, "nav_account_settings"),
 
     NOTIFICATIONS("Notifications", Icons.Rounded.Notifications, null, "nav_notifications")
@@ -307,7 +320,10 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             CopuleConnectTheme {
-                SplashUpdateGate {
+                ParticleAndTouchOverlay(
+                    enabled = AppAppearanceState.particleAnimationEnabled,
+                    accentColor = PinkPrimary
+                ) {
                     AppNavigation(
                         openMessagesTrigger = openMessagesCounter,
                         openConnectedPartnersTrigger = openConnectedPartnersCounter,
@@ -347,23 +363,169 @@ fun AppNavigation(
     onConsumeAdminDeepLink: () -> Unit = {},
     onConsumeUserDeepLink: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
     val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
-    val user = currentUser
-    if (user == null) {
-        AuthScreen(onAuthSuccess = {})
-    } else {
-        key(user.uid) {
-            CopuleConnectRoot(
-                currentUser = user,
-                openMessagesTrigger = openMessagesTrigger,
-                openConnectedPartnersTrigger = openConnectedPartnersTrigger,
-                pendingAdminSection = pendingAdminSection,
-                pendingAdminTargetId = pendingAdminTargetId,
-                pendingUserDestination = pendingUserDestination,
-                deepLinkNonce = deepLinkNonce,
-                onConsumeAdminDeepLink = onConsumeAdminDeepLink,
-                onConsumeUserDeepLink = onConsumeUserDeepLink
+    val superAdminViewModel: SuperAdminViewModel = viewModel(
+        key = "super_admin_global",
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY])
+                val databaseId = app.getString(R.string.firestore_database_id)
+                val db = FirebaseFirestore.getInstance(databaseId)
+                SuperAdminViewModel(db = db, appContext = app)
+            }
+        }
+    )
+
+    val superAdminAuthState by superAdminViewModel.authState.collectAsStateWithLifecycle()
+    val superAdminBusy by superAdminViewModel.isBusy.collectAsStateWithLifecycle()
+    val superAdminLoginError by superAdminViewModel.loginError.collectAsStateWithLifecycle()
+    var showSuperAdminLoginDialog by rememberSaveable { mutableStateOf(false) }
+    var showGoogleSignInForAdmin by rememberSaveable { mutableStateOf(false) }
+    var adminGoogleSignInError by remember { mutableStateOf<String?>(null) }
+
+    val openSuperAdminTrigger: () -> Unit = {
+        if (auth.currentUser == null) {
+            adminGoogleSignInError = null
+            showGoogleSignInForAdmin = true
+        } else {
+            superAdminViewModel.clearLoginError()
+            showSuperAdminLoginDialog = true
+        }
+    }
+
+    if (showGoogleSignInForAdmin) {
+        AlertDialog(
+            onDismissRequest = { showGoogleSignInForAdmin = false },
+            containerColor = BgSurfaceElevated,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = { Text("Super Admin Google Sign-In") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Sign in with your authorized Super Admin Google account first to verify your KeyAuth license key.")
+                    adminGoogleSignInError?.let { err ->
+                        Text(err, color = RedAlert, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onGoogleSignInClicked(
+                            context = context,
+                            credentialManager = credentialManager,
+                            onAuthSuccess = {
+                                showGoogleSignInForAdmin = false
+                                superAdminViewModel.clearLoginError()
+                                showSuperAdminLoginDialog = true
+                            },
+                            onAuthError = { err -> adminGoogleSignInError = err },
+                            scope = scope
+                        )
+                    }
+                ) {
+                    Text("Continue with Google", color = PinkPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGoogleSignInForAdmin = false }) {
+                    Text("Cancel", color = RoseMuted)
+                }
+            }
+        )
+    }
+
+    SuperAdminLoginDialog(
+        visible = showSuperAdminLoginDialog,
+        isBusy = superAdminBusy,
+        errorText = superAdminLoginError,
+        onDismiss = {
+            showSuperAdminLoginDialog = false
+            superAdminViewModel.clearLoginError()
+        },
+        onSubmit = { licenseKey ->
+            superAdminViewModel.loginSuperAdmin(licenseKey) {
+                showSuperAdminLoginDialog = false
+            }
+        }
+    )
+
+    when (val adminState = superAdminAuthState) {
+        SuperAdminAuthState.CheckingSession -> {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .tripleFingerDoubleTapGesture(openSuperAdminTrigger)
+            ) {
+                SplashSessionScreen(statusText = "Verifying session...")
+            }
+            return
+        }
+        is SuperAdminAuthState.SuperAdminActive -> {
+            SuperAdminRoot(
+                session = adminState.session,
+                adminViewModel = superAdminViewModel,
+                initialSectionName = pendingAdminSection,
+                initialTargetId = pendingAdminTargetId,
+                onConsumeInitialNavigation = onConsumeAdminDeepLink
             )
+            return
+        }
+        SuperAdminAuthState.NormalMode -> Unit
+    }
+
+    var bypassEmailVerifyUid by rememberSaveable { mutableStateOf<String?>(null) }
+    var emailVerifyRefreshNonce by rememberSaveable { mutableStateOf(0) }
+
+    SplashUpdateGate(onOpenSuperAdminLogin = openSuperAdminTrigger) {
+        val user = currentUser
+        LaunchedEffect(user?.uid) {
+            if (user == null) {
+                bypassEmailVerifyUid = null
+            }
+        }
+        val isUnverifiedPasswordUser = remember(user, emailVerifyRefreshNonce) {
+            user != null &&
+                !user.isEmailVerified &&
+                user.providerData.any { it.providerId == "password" }
+        }
+        val showAuthOrVerify = (user == null) || (isUnverifiedPasswordUser && bypassEmailVerifyUid != user?.uid)
+        if (showAuthOrVerify) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .tripleFingerDoubleTapGesture(openSuperAdminTrigger)
+            ) {
+                AuthScreen(
+                    forceVerifyCurrentUser = (user != null && isUnverifiedPasswordUser),
+                    onAuthSuccess = {
+                        emailVerifyRefreshNonce++
+                        val signedInUser = Firebase.auth.currentUser
+                        if (signedInUser != null) {
+                            bypassEmailVerifyUid = signedInUser.uid
+                        }
+                    }
+                )
+            }
+        } else {
+            val activeUser = checkNotNull(user)
+            key(activeUser.uid) {
+                CopuleConnectRoot(
+                    currentUser = activeUser,
+                    openMessagesTrigger = openMessagesTrigger,
+                    openConnectedPartnersTrigger = openConnectedPartnersTrigger,
+                    pendingAdminSection = pendingAdminSection,
+                    pendingAdminTargetId = pendingAdminTargetId,
+                    pendingUserDestination = pendingUserDestination,
+                    deepLinkNonce = deepLinkNonce,
+                    onConsumeAdminDeepLink = onConsumeAdminDeepLink,
+                    onConsumeUserDeepLink = onConsumeUserDeepLink,
+                    onOpenSuperAdminLogin = openSuperAdminTrigger
+                )
+            }
         }
     }
 }
@@ -379,7 +541,8 @@ private fun CopuleConnectRoot(
     pendingUserDestination: String? = null,
     deepLinkNonce: Int = 0,
     onConsumeAdminDeepLink: () -> Unit = {},
-    onConsumeUserDeepLink: () -> Unit = {}
+    onConsumeUserDeepLink: () -> Unit = {},
+    onOpenSuperAdminLogin: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -404,62 +567,54 @@ private fun CopuleConnectRoot(
         }
     )
 
-    val superAdminViewModel: SuperAdminViewModel = viewModel(
-        key = "super_admin_${currentUser.uid}",
-        factory = viewModelFactory {
-            initializer {
-                val app = checkNotNull(this[APPLICATION_KEY])
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
-                SuperAdminViewModel(db = db, appContext = app)
-            }
-        }
-    )
-
-    val superAdminAuthState by superAdminViewModel.authState.collectAsStateWithLifecycle()
-    val superAdminBusy by superAdminViewModel.isBusy.collectAsStateWithLifecycle()
-    val superAdminLoginError by superAdminViewModel.loginError.collectAsStateWithLifecycle()
-    var showSuperAdminLoginDialog by rememberSaveable { mutableStateOf(false) }
-
     val userProfileState by viewModel.userProfileState.collectAsStateWithLifecycle()
     val connectionsState by viewModel.connectionsState.collectAsStateWithLifecycle()
+    val isCodeSharerMode by viewModel.isCodeSharerMode.collectAsStateWithLifecycle()
     val activeConnection by viewModel.activeConnection.collectAsStateWithLifecycle()
     val partnerProfile by viewModel.partnerProfile.collectAsStateWithLifecycle()
     val partnerTelemetry by viewModel.partnerTelemetry.collectAsStateWithLifecycle()
     val messagesState by viewModel.messagesState.collectAsStateWithLifecycle()
     val partnerEvents by viewModel.partnerEvents.collectAsStateWithLifecycle()
     val localHeartbeat by viewModel.localHeartbeat.collectAsStateWithLifecycle()
-    val fileViewerState by viewModel.fileViewerState.collectAsStateWithLifecycle()
+    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
     val adminUnlocked by viewModel.adminUnlocked.collectAsStateWithLifecycle()
     val adminKeyAuthUsername by viewModel.adminKeyAuthUsername.collectAsStateWithLifecycle()
-    val isCodeSharerMode by viewModel.isCodeSharerMode.collectAsStateWithLifecycle()
     val ringCooldownSeconds by viewModel.ringCooldownSeconds.collectAsStateWithLifecycle()
     val isOutgoingRinging by viewModel.isOutgoingRinging.collectAsStateWithLifecycle()
     val ringStatusMessage by viewModel.ringStatusMessage.collectAsStateWithLifecycle()
     val incomingRingEvent by viewModel.incomingRingEvent.collectAsStateWithLifecycle()
     val activeNudgePopup by viewModel.activeNudgePopup.collectAsStateWithLifecycle()
-    val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
+    val fileViewerState by viewModel.fileViewerState.collectAsStateWithLifecycle()
     val profileSyncError by viewModel.profileSyncError.collectAsStateWithLifecycle()
     val claimingRewardKey by viewModel.claimingRewardKey.collectAsStateWithLifecycle()
     val pendingUsageBuffer by viewModel.pendingUsageBuffer.collectAsStateWithLifecycle()
     val appSettings by viewModel.appSettings.collectAsStateWithLifecycle()
     val upcomingFeatures by viewModel.upcomingFeatures.collectAsStateWithLifecycle()
     val dynamicPackages by viewModel.dynamicPackages.collectAsStateWithLifecycle()
+    val dynamicRewards by viewModel.dynamicRewards.collectAsStateWithLifecycle()
     val userNotifications by viewModel.userNotifications.collectAsStateWithLifecycle()
     val myPaymentRequests by viewModel.myPaymentRequests.collectAsStateWithLifecycle()
-    val mySupportTickets by viewModel.mySupportTickets.collectAsStateWithLifecycle()
     val appBanners by viewModel.appBanners.collectAsStateWithLifecycle()
     val mySubscriptions by viewModel.mySubscriptions.collectAsStateWithLifecycle()
+    val mySupportTickets by viewModel.mySupportTickets.collectAsStateWithLifecycle()
     val selectedSupportTicketId by viewModel.selectedSupportTicketId.collectAsStateWithLifecycle()
     val activeTicketMessages by viewModel.activeTicketMessages.collectAsStateWithLifecycle()
     val dismissedBannerIds by viewModel.dismissedBannerIds.collectAsStateWithLifecycle()
+    val myRewardClaims by viewModel.myRewardClaims.collectAsStateWithLifecycle()
+    val myBugReports by viewModel.myBugReports.collectAsStateWithLifecycle()
+    val partnerProfilesMap by viewModel.partnerProfilesMap.collectAsStateWithLifecycle()
+    val isEmailVerified by viewModel.isEmailVerified.collectAsStateWithLifecycle()
+    var showManualUpdateDialog by rememberSaveable { mutableStateOf(false) }
 
     var currentDestination by rememberSaveable { mutableStateOf(CopuleDestination.HOME_DASHBOARD) }
     val navHistory = remember { mutableStateListOf<CopuleDestination>() }
     var openRewardsByDefault by rememberSaveable { mutableStateOf(false) }
     var isNavigatingBack by rememberSaveable { mutableStateOf(false) }
 
-    fun navigateTo(dest: CopuleDestination, openRewardsTab: Boolean = false) {
+    fun navigateTo(
+        dest: CopuleDestination,
+        openRewardsTab: Boolean = false
+    ) {
         if (dest == CopuleDestination.ACCOUNT_SETTINGS) {
             openRewardsByDefault = openRewardsTab
         }
@@ -498,6 +653,8 @@ private fun CopuleConnectRoot(
             "MESSAGES" -> navigateTo(CopuleDestination.MESSAGES)
             "NOTIFICATIONS" -> navigateTo(CopuleDestination.NOTIFICATIONS)
             "DEVELOPER_SUPPORT", "SUPPORT" -> navigateTo(CopuleDestination.DEVELOPER_SUPPORT)
+            "BUG_FINDER", "BUG_FIXER" -> navigateTo(CopuleDestination.BUG_FINDER)
+            "APP_UPDATE" -> showManualUpdateDialog = true
             "ACCOUNT_SETTINGS", "SUBSCRIPTIONS", "PAYMENTS" -> navigateTo(CopuleDestination.ACCOUNT_SETTINGS)
             else -> navigateTo(CopuleDestination.HOME_DASHBOARD)
         }
@@ -560,7 +717,7 @@ private fun CopuleConnectRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Continuous lifecycle-aware usage tracker for Daily Tasks (App >2h, File Manager 5m, Messages >1h)
+    // Lifecycle-aware usage tracker for Daily Tasks (runs ONLY while visible in foreground for zero background battery drain)
     val latestDestination by rememberUpdatedState(currentDestination)
     LaunchedEffect(lifecycleOwner, viewModel) {
         var pendingAppSec = 0
@@ -568,37 +725,46 @@ private fun CopuleConnectRoot(
         var pendingMsgSec = 0
         var wasInFileManager = false
         var wasInMessages = false
-        while (true) {
-            delay(1_000L)
-            val isStarted = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
-            val dest = latestDestination
-            val inFileManager = dest == CopuleDestination.FILE_MANAGER
-            val inMessages = dest == CopuleDestination.MESSAGES
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                while (true) {
+                    delay(1_000L)
+                    val dest = latestDestination
+                    val inFileManager = dest == CopuleDestination.FILE_MANAGER
+                    val inMessages = dest == CopuleDestination.MESSAGES
 
-            if (isStarted) {
-                pendingAppSec += 1
-                if (inFileManager) pendingFileSec += 1
-                if (inMessages) pendingMsgSec += 1
+                    pendingAppSec += 1
+                    if (inFileManager) pendingFileSec += 1
+                    if (inMessages) pendingMsgSec += 1
+
+                    val leftTrackedScreen = (wasInFileManager && !inFileManager) || (wasInMessages && !inMessages)
+                    if (pendingAppSec >= 5 || (leftTrackedScreen && pendingAppSec > 0)) {
+                        viewModel.recordUsageDelta(
+                            appDeltaSec = pendingAppSec,
+                            fileDeltaSec = pendingFileSec,
+                            msgDeltaSec = pendingMsgSec,
+                            forceSync = leftTrackedScreen
+                        )
+                        pendingAppSec = 0
+                        pendingFileSec = 0
+                        pendingMsgSec = 0
+                    }
+                    wasInFileManager = inFileManager
+                    wasInMessages = inMessages
+                }
+            } finally {
+                if (pendingAppSec > 0) {
+                    viewModel.recordUsageDelta(
+                        appDeltaSec = pendingAppSec,
+                        fileDeltaSec = pendingFileSec,
+                        msgDeltaSec = pendingMsgSec,
+                        forceSync = true
+                    )
+                    pendingAppSec = 0
+                    pendingFileSec = 0
+                    pendingMsgSec = 0
+                }
             }
-
-            val leftTrackedScreen = (wasInFileManager && !inFileManager) || (wasInMessages && !inMessages)
-            val shouldPushToBuffer = (pendingAppSec >= 5) ||
-                (!isStarted && pendingAppSec > 0) ||
-                (leftTrackedScreen && pendingAppSec > 0)
-
-            if (shouldPushToBuffer) {
-                viewModel.recordUsageDelta(
-                    appDeltaSec = pendingAppSec,
-                    fileDeltaSec = pendingFileSec,
-                    msgDeltaSec = pendingMsgSec,
-                    forceSync = !isStarted || leftTrackedScreen
-                )
-                pendingAppSec = 0
-                pendingFileSec = 0
-                pendingMsgSec = 0
-            }
-            wasInFileManager = inFileManager
-            wasInMessages = inMessages
         }
     }
 
@@ -617,38 +783,11 @@ private fun CopuleConnectRoot(
         }
     }
 
-    SuperAdminLoginDialog(
-        visible = showSuperAdminLoginDialog,
-        isBusy = superAdminBusy,
-        errorText = superAdminLoginError,
-        onDismiss = {
-            showSuperAdminLoginDialog = false
-            superAdminViewModel.clearLoginError()
-        },
-        onSubmit = { licenseKey ->
-            superAdminViewModel.loginSuperAdmin(licenseKey) {
-                showSuperAdminLoginDialog = false
-            }
-        }
+    ManualUpdateDialog(
+        visible = showManualUpdateDialog,
+        onDismiss = { showManualUpdateDialog = false },
+        onOpenSuperAdminLogin = onOpenSuperAdminLogin
     )
-
-    when (val adminState = superAdminAuthState) {
-        SuperAdminAuthState.CheckingSession -> {
-            SplashSessionScreen(statusText = "Verifying session...")
-            return
-        }
-        is SuperAdminAuthState.SuperAdminActive -> {
-            SuperAdminRoot(
-                session = adminState.session,
-                adminViewModel = superAdminViewModel,
-                initialSectionName = pendingAdminSection,
-                initialTargetId = pendingAdminTargetId,
-                onConsumeInitialNavigation = onConsumeAdminDeepLink
-            )
-            return
-        }
-        SuperAdminAuthState.NormalMode -> Unit
-    }
 
     val profileState = userProfileState
     if (profileState is UiState.Loading) {
@@ -686,18 +825,14 @@ private fun CopuleConnectRoot(
             modifier = Modifier
                 .fillMaxSize()
                 .background(BgDeep)
+                .tripleFingerDoubleTapGesture(onOpenSuperAdminLogin)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(24.dp)
                 .testTag("maintenance_mode_gate"),
             contentAlignment = Alignment.Center
         ) {
-            CopuleCard(
-                modifier = Modifier.tripleFingerDoubleTapGesture {
-                    superAdminViewModel.clearLoginError()
-                    showSuperAdminLoginDialog = true
-                }
-            ) {
+            CopuleCard {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -832,18 +967,14 @@ private fun CopuleConnectRoot(
             modifier = Modifier
                 .fillMaxSize()
                 .background(BgDeep)
+                .tripleFingerDoubleTapGesture(onOpenSuperAdminLogin)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .padding(24.dp)
                 .testTag("mandatory_update_gate"),
             contentAlignment = Alignment.Center
         ) {
-            CopuleCard(
-                modifier = Modifier.tripleFingerDoubleTapGesture {
-                    superAdminViewModel.clearLoginError()
-                    showSuperAdminLoginDialog = true
-                }
-            ) {
+            CopuleCard {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -867,12 +998,17 @@ private fun CopuleConnectRoot(
                         color = TextSecondary,
                         textAlign = TextAlign.Center
                     )
-                    if (appSettings.latestApkUrl.isNotBlank()) {
-                        GradientPinkButton(
-                            text = "Download Update",
-                            onClick = { viewModel.openSafeUrl(appSettings.latestApkUrl) }
-                        )
-                    }
+                    GradientPinkButton(
+                        text = "Update Now",
+                        icon = Icons.Rounded.SystemUpdate,
+                        onClick = {
+                            if (appSettings.latestApkUrl.isNotBlank()) {
+                                viewModel.openSafeUrl(appSettings.latestApkUrl)
+                            } else {
+                                showManualUpdateDialog = true
+                            }
+                        }
+                    )
                     OutlinedRoseButton(
                         text = "Sign Out",
                         onClick = handleSignOut
@@ -887,11 +1023,14 @@ private fun CopuleConnectRoot(
     val activeSharingCount = connections.count { it.initiatorUid == currentUser.uid && it.isActive() }
     val partnerHeaderName = activeConnection?.partnerDisplayNameFor(currentUser.uid)
     val unreadNotificationsCount = partnerEvents.count {
-        it.targetUid == currentUser.uid && !it.acknowledged
+        it.targetUid == currentUser.uid &&
+            !it.acknowledged &&
+            it.eventType !in setOf("RING_START", "RING_STOP", "NUDGE", "OPEN_LINK")
     } + userNotifications.count { !it.read }
 
     var expandedCategory by rememberSaveable { mutableStateOf<DrawerCategory?>(DrawerCategory.CONNECTIONS) }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -1056,18 +1195,36 @@ private fun CopuleConnectRoot(
                                 actionIconContentColor = TextPrimary
                             ),
                             navigationIcon = {
-                                if (currentDestination != CopuleDestination.HOME_DASHBOARD) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (currentDestination != CopuleDestination.HOME_DASHBOARD) {
+                                        IconButton(
+                                            onClick = { navigateBack() },
+                                            modifier = Modifier.testTag("topbar_back_btn")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                                contentDescription = "Back"
+                                            )
+                                        }
+                                    }
                                     IconButton(
-                                        onClick = { navigateBack() },
-                                        modifier = Modifier.testTag("topbar_back_btn")
+                                        onClick = {
+                                            if (currentDestination != CopuleDestination.APP_SETTINGS) {
+                                                navigateTo(CopuleDestination.APP_SETTINGS)
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("topbar_settings_btn")
                                     ) {
                                         Icon(
-                                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                            contentDescription = "Back"
+                                            imageVector = Icons.Rounded.Settings,
+                                            contentDescription = "Settings",
+                                            tint = if (currentDestination == CopuleDestination.APP_SETTINGS) {
+                                                PinkPrimary
+                                            } else {
+                                                TextPrimary
+                                            }
                                         )
                                     }
-                                } else {
-                                    Spacer(Modifier.width(48.dp))
                                 }
                             },
                             title = {
@@ -1097,6 +1254,16 @@ private fun CopuleConnectRoot(
                                 }
                             },
                             actions = {
+                                IconButton(
+                                    onClick = { showManualUpdateDialog = true },
+                                    modifier = Modifier.testTag("topbar_update_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SystemUpdate,
+                                        contentDescription = "Check App Update",
+                                        tint = PinkPrimary
+                                    )
+                                }
                                 IconButton(
                                     onClick = { navigateTo(CopuleDestination.NOTIFICATIONS) },
                                     modifier = Modifier.testTag("topbar_notifications_btn")
@@ -1299,7 +1466,10 @@ private fun CopuleConnectRoot(
                                 CopuleDestination.PERMISSIONS,
                                 CopuleDestination.ADMIN_LOGIN,
                                 CopuleDestination.DEVELOPER_SUPPORT,
-                                CopuleDestination.ACCOUNT_SETTINGS
+                                CopuleDestination.BUG_FINDER,
+                                CopuleDestination.APP_SETTINGS,
+                                CopuleDestination.ACCOUNT_SETTINGS,
+                                CopuleDestination.NOTIFICATIONS
                             )
 
                             val isBlockedInSharer = isCodeSharerMode && !allowedInSharerMode
@@ -1358,12 +1528,14 @@ private fun CopuleConnectRoot(
                                     appBanners = appBanners,
                                     dismissedBannerIds = dismissedBannerIds,
                                     onDismissBanner = viewModel::dismissBanner,
-                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) }
+                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) },
+                                    myPaymentRequests = myPaymentRequests
                                 )
 
                                 CopuleDestination.CONNECTED_PARTNERS -> ConnectedPartnersScreen(
                                     connections = connections,
                                     partnerProfile = partnerProfile,
+                                    partnerProfilesMap = partnerProfilesMap,
                                     currentUserId = currentUser.uid,
                                     isCodeSharerMode = isCodeSharerMode,
                                     adminUnlocked = adminUnlocked,
@@ -1386,6 +1558,7 @@ private fun CopuleConnectRoot(
                                 CopuleDestination.OWNER_CONNECTION -> OwnerConnectionScreen(
                                     myProfile = myProfile,
                                     connections = connections,
+                                    partnerProfilesMap = partnerProfilesMap,
                                     currentUserId = currentUser.uid,
                                     isAdminUnlocked = adminUnlocked,
                                     onOpenChat = { conn ->
@@ -1402,6 +1575,7 @@ private fun CopuleConnectRoot(
 
                                 CopuleDestination.SHARING_CONNECTIONS -> SharingConnectionsScreen(
                                     connections = connections,
+                                    partnerProfilesMap = partnerProfilesMap,
                                     currentUserId = currentUser.uid,
                                     isAdminUnlocked = adminUnlocked,
                                     onNavigateConnectPartner = openConnectPartner,
@@ -1545,6 +1719,10 @@ private fun CopuleConnectRoot(
                                     eventHistory = partnerEvents
                                 )
 
+                                CopuleDestination.APP_SETTINGS -> SettingsScreen(
+                                    onFeedback = viewModel::notifyMessage
+                                )
+
                                 CopuleDestination.PERMISSIONS -> PermissionsScreen(
                                     localHeartbeat = localHeartbeat,
                                     onRefreshPermissions = { viewModel.refreshPermissionsAndHeartbeat(syncToCloud = false) },
@@ -1563,10 +1741,14 @@ private fun CopuleConnectRoot(
                                     onSelectTicket = viewModel::selectSupportTicket,
                                     onSendTicketReply = viewModel::sendSupportTicketMessage,
                                     onToggleTicketClosed = viewModel::toggleSupportTicketClosed,
-                                    onOpenSuperAdminLogin = {
-                                        superAdminViewModel.clearLoginError()
-                                        showSuperAdminLoginDialog = true
-                                    }
+                                    onOpenSuperAdminLogin = onOpenSuperAdminLogin
+                                )
+
+                                CopuleDestination.BUG_FINDER -> BugFinderScreen(
+                                    appSettings = appSettings,
+                                    myBugReports = myBugReports,
+                                    isBusy = isBusy,
+                                    onSubmitBugReport = viewModel::submitBugReport
                                 )
 
                                 CopuleDestination.ADMIN_LOGIN -> AdminLoginScreen(
@@ -1582,10 +1764,7 @@ private fun CopuleConnectRoot(
                                         }
                                     },
                                     onLockAdmin = viewModel::lockAdmin,
-                                    onTripleFingerSuperAdmin = {
-                                        superAdminViewModel.clearLoginError()
-                                        showSuperAdminLoginDialog = true
-                                    }
+                                    onTripleFingerSuperAdmin = onOpenSuperAdminLogin
                                 )
 
                                 CopuleDestination.ACCOUNT_SETTINGS -> AccountAndSettingsScreen(
@@ -1614,7 +1793,20 @@ private fun CopuleConnectRoot(
                                     appSettings = appSettings,
                                     appBanners = appBanners,
                                     mySubscriptions = mySubscriptions,
-                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) }
+                                    onOpenUrl = { url -> viewModel.openSafeUrl(url) },
+                                    dynamicRewards = dynamicRewards,
+                                    myRewardClaims = myRewardClaims,
+                                    onClaimDynamicReward = viewModel::claimDynamicReward,
+                                    onPaymentSubmitted = {
+                                        navHistory.clear()
+                                        currentDestination = CopuleDestination.HOME_DASHBOARD
+                                    },
+                                    isPasswordAccount = viewModel.isPasswordAccount,
+                                    isEmailVerified = isEmailVerified,
+                                    onSendEmailVerification = viewModel::sendEmailVerification,
+                                    onVerifyEmailCodeOrLink = viewModel::verifyEmailWithCodeOrLink,
+                                    onRefreshEmailVerification = viewModel::refreshEmailVerificationStatus,
+                                    onUpdateProfileIdentity = viewModel::updateMyProfileIdentity
                                 )
 
                                 CopuleDestination.NOTIFICATIONS -> NotificationsScreen(
@@ -1645,67 +1837,69 @@ private fun CopuleConnectRoot(
                             contentAlignment = Alignment.Center
                         ) {
                             activeNudgePopup?.let { nudge ->
-                                Surface(
-                                    shape = RoundedCornerShape(28.dp),
-                                    color = BgSurfaceElevated,
-                                    border = BorderStroke(1.5.dp, PinkPrimary),
-                                    shadowElevation = 10.dp,
-                                    modifier = Modifier
-                                        .clickable { viewModel.dismissNudgePopup() }
-                                        .testTag("nudge_popup_overlay")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                key(nudge.id) {
+                                    Surface(
+                                        shape = RoundedCornerShape(28.dp),
+                                        color = BgSurfaceElevated,
+                                        border = BorderStroke(1.5.dp, PinkPrimary),
+                                        shadowElevation = 10.dp,
+                                        modifier = Modifier
+                                            .clickable { viewModel.dismissNudgePopup() }
+                                            .testTag("nudge_popup_overlay")
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .clip(CircleShape)
-                                                .background(PinkMutedFill),
-                                            contentAlignment = Alignment.Center
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.TouchApp,
-                                                contentDescription = null,
-                                                tint = PinkPrimary,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                        Column(
-                                            modifier = Modifier.weight(1f, fill = false),
-                                            horizontalAlignment = Alignment.CenterHorizontally
-                                        ) {
-                                            val nudgeSenderName = connections
-                                                .firstOrNull { it.id == nudge.connectionId }
-                                                ?.partnerDisplayNameFor(currentUser.uid)
-                                                ?: nudge.senderName
-                                            Text(
-                                                text = "Nudge from $nudgeSenderName",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = PinkPrimary,
-                                                textAlign = TextAlign.Center
-                                            )
-                                            Text(
-                                                text = nudge.payloadText,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = TextPrimary,
-                                                textAlign = TextAlign.Center,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { viewModel.dismissNudgePopup() },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Rounded.Close,
-                                                contentDescription = "Dismiss nudge",
-                                                tint = RoseMuted,
-                                                modifier = Modifier.size(16.dp)
-                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .background(PinkMutedFill),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.TouchApp,
+                                                    contentDescription = null,
+                                                    tint = PinkPrimary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                            Column(
+                                                modifier = Modifier.weight(1f, fill = false),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                val nudgeSenderName = connections
+                                                    .firstOrNull { it.id == nudge.connectionId }
+                                                    ?.partnerDisplayNameFor(currentUser.uid)
+                                                    ?: nudge.senderName
+                                                Text(
+                                                    text = "Nudge from $nudgeSenderName",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = PinkPrimary,
+                                                    textAlign = TextAlign.Center
+                                                )
+                                                Text(
+                                                    text = nudge.payloadText,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = TextPrimary,
+                                                    textAlign = TextAlign.Center,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = { viewModel.dismissNudgePopup() },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.Close,
+                                                    contentDescription = "Dismiss nudge",
+                                                    tint = RoseMuted,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1777,6 +1971,7 @@ private fun CopuleConnectRoot(
                 }
             }
         }
+    }
     }
 }
 

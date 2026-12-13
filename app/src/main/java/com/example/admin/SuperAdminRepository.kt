@@ -13,6 +13,7 @@ import com.example.data.AdminSessionRecord
 import com.example.data.AppBannerRecord
 import com.example.data.ApplicationSettingsConfig
 import com.example.data.BackupRecord
+import com.example.data.BugReportRecord
 import com.example.data.DailyAnalyticsRecord
 import com.example.data.DynamicRewardRule
 import com.example.data.DynamicSubscriptionPackage
@@ -108,6 +109,7 @@ class SuperAdminRepository internal constructor(
     private val upcomingCol get() = requiredDb.collection("upcomingFeatures")
     private val bannersCol get() = requiredDb.collection("appBanners")
     private val supportCol get() = requiredDb.collection("supportTickets")
+    private val bugReportsCol get() = requiredDb.collection("bugReports")
     private val errorLogsCol get() = requiredDb.collection("errorLogs")
     private val adminRolesCol get() = requiredDb.collection("adminRoles")
     private val adminSessionsCol get() = requiredDb.collection("adminSessions")
@@ -331,6 +333,11 @@ class SuperAdminRepository internal constructor(
                 .limit(200)
         ) { it.toObject(SupportTicketMessageRecord::class.java) }
 
+    fun observeBugReports(limitCount: Long = 150L): Flow<List<BugReportRecord>> =
+        observeQuery(bugReportsCol.orderBy("createdAt", Query.Direction.DESCENDING).limit(limitCount)) {
+            it.toObject(BugReportRecord::class.java)
+        }
+
     fun observeAdminNotifications(limitCount: Long = 150L): Flow<List<AdminNotificationEvent>> =
         observeQuery(adminNotifsCol.orderBy("createdAtMillis", Query.Direction.DESCENDING).limit(limitCount)) {
             it.toObject(AdminNotificationEvent::class.java)
@@ -452,6 +459,30 @@ class SuperAdminRepository internal constructor(
                         "createdAt" to FieldValue.serverTimestamp()
                     )
                 )
+                val notifTitle = if (newStatus == "ACTIVE") {
+                    "Account Reactivated"
+                } else {
+                    "Account Status: $newStatus"
+                }
+                val notifBody = if (newStatus == "ACTIVE") {
+                    "Your CoupleConnect account status has been restored to ACTIVE."
+                } else {
+                    val durText = if (newStatus == "SUSPENDED" && durationHours > 0) " (${durationHours}h)" else ""
+                    "Account $newStatus$durText: ${cleanReason.ifBlank { "Updated by Super Admin" }}"
+                }
+                batch.set(
+                    userNotifsCol.document(),
+                    mapOf(
+                        "userId" to targetUid,
+                        "title" to notifTitle,
+                        "body" to notifBody,
+                        "type" to "ACCOUNT",
+                        "read" to false,
+                        "readAtMillis" to 0L,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
                 batch.commit().await()
                 writeAuditLog(adminUid, adminUsername, "USER_MODERATION_$newStatus", "USER", targetUid, "status=$newStatus hours=$durationHours")
                 JSONObject().put("status", newStatus)
@@ -516,8 +547,15 @@ class SuperAdminRepository internal constructor(
                 WalletState(userId = targetUid)
             }
             val newBalance = (current.balance + coinDelta).coerceAtLeast(0)
+            val actualDebit = (current.balance - newBalance).coerceAtLeast(0)
             val baseExp = if (current.lovePointsExpiresAtMillis > now) current.lovePointsExpiresAtMillis else now
             val newExp = when {
+                coinDelta < 0 -> com.example.data.deductExpiryMillisForCoins(
+                    currentExpiryMillis = current.lovePointsExpiresAtMillis,
+                    coinsDeducted = actualDebit,
+                    newBalance = newBalance,
+                    nowMillis = now
+                )
                 extraValidityDays > 0 && coinDelta > 0 -> baseExp + extraValidityDays * 86_400_000L
                 coinDelta > 0 -> baseExp + 7 * 86_400_000L
                 else -> current.lovePointsExpiresAtMillis
@@ -533,6 +571,7 @@ class SuperAdminRepository internal constructor(
                 SetOptions.merge()
             )
             val appliedDelta = newBalance - current.balance
+            val cleanReason = reason.ifBlank { "$actionType by $adminUsername" }
             tx.set(
                 walletTxCol.document(),
                 mapOf(
@@ -541,10 +580,28 @@ class SuperAdminRepository internal constructor(
                     "balanceBefore" to current.balance,
                     "balanceAfter" to newBalance,
                     "source" to "SUPER_ADMIN_$actionType",
-                    "reason" to reason.ifBlank { "$actionType by $adminUsername" },
+                    "reason" to cleanReason,
                     "idempotencyKey" to "admin_${targetUid}_${now}",
                     "adminId" to adminUid,
                     "createdAt" to FieldValue.serverTimestamp()
+                )
+            )
+            val walletTitle = when (actionType.uppercase()) {
+                "DEBIT" -> "Love Points Deducted (${appliedDelta} LP)"
+                "GIFT" -> "Love Points Gift (+${appliedDelta} LP)"
+                else -> "Love Points Credited (+${appliedDelta} LP)"
+            }
+            tx.set(
+                userNotifsCol.document(),
+                mapOf(
+                    "userId" to targetUid,
+                    "title" to walletTitle,
+                    "body" to "$cleanReason • New balance: $newBalance LP",
+                    "type" to "WALLET",
+                    "read" to false,
+                    "readAtMillis" to 0L,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
             current.copy(balance = newBalance, lovePointsExpiresAtMillis = newExp)
@@ -586,6 +643,19 @@ class SuperAdminRepository internal constructor(
                         batch.set(doc.reference, mapOf("status" to "REVOKED", "updatedAt" to FieldValue.serverTimestamp()), SetOptions.merge())
                     }
                     batch.set(walletsCol.document(targetUid), mapOf("lovePointsExpiresAtMillis" to 0L, "updatedAt" to FieldValue.serverTimestamp()), SetOptions.merge())
+                    batch.set(
+                        userNotifsCol.document(),
+                        mapOf(
+                            "userId" to targetUid,
+                            "title" to "Membership Revoked",
+                            "body" to reason.ifBlank { "Your active subscription membership was revoked by Super Admin." },
+                            "type" to "SUBSCRIPTION",
+                            "read" to false,
+                            "readAtMillis" to 0L,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
                     batch.commit().await()
                 } else {
                     requiredDb.runTransaction { tx ->
@@ -609,6 +679,19 @@ class SuperAdminRepository internal constructor(
                             "lovePointsGranted" to bonusCoins,
                             "updatedAt" to FieldValue.serverTimestamp()
                         ), SetOptions.merge())
+                        tx.set(
+                            userNotifsCol.document(),
+                            mapOf(
+                                "userId" to targetUid,
+                                "title" to "Premium Active: $tierName",
+                                "body" to "Membership $action (${durationDays.coerceAtLeast(1)}d, +${bonusCoins.coerceAtLeast(0)} LP) is now active on your profile!",
+                                "type" to "SUBSCRIPTION",
+                                "read" to false,
+                                "readAtMillis" to 0L,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        )
                     }.await()
                 }
                 writeAuditLog(adminUid, adminUid, "MEMBERSHIP_$action", "SUBSCRIPTION", targetUid, "$tierName (${durationDays}d)")
@@ -938,6 +1021,8 @@ class SuperAdminRepository internal constructor(
                 "announcementEnabled" to settings.announcementEnabled,
                 "announcementTitle" to settings.announcementTitle.trim(),
                 "announcementMessage" to settings.announcementMessage.trim(),
+                "bugFinderRewardText" to settings.bugFinderRewardText.trim(),
+                "bugFinderRewardCoins" to settings.bugFinderRewardCoins.coerceIn(0, 5000),
                 "walletRewardsEnabled" to settings.walletRewardsEnabled,
                 "fileTransferEnabled" to settings.fileTransferEnabled,
                 "ringPartnerEnabled" to settings.ringPartnerEnabled,
@@ -1237,6 +1322,112 @@ class SuperAdminRepository internal constructor(
             ).await()
         }
         writeAuditLog(adminUid, adminUsername, if (makeSuperAdmin) "GRANT_SUPER_ADMIN" else "REVOKE_SUPER_ADMIN", "adminRoles", targetUid, "active=$makeSuperAdmin")
+    }
+
+    suspend fun sendUserUpdateNotification(
+        targetUid: String,
+        targetVersion: String,
+        adminUid: String,
+        adminUsername: String
+    ): Result<Unit> = runCatching {
+        val cleanVer = targetVersion.trim().ifBlank { "latest" }
+        userNotifsCol.document().set(
+            mapOf(
+                "userId" to targetUid,
+                "title" to "App Update Available ($cleanVer)",
+                "body" to "Super Admin recommends updating CopuleConnect to $cleanVer. Tap here or the top-right update icon to update now.",
+                "type" to "APP_UPDATE",
+                "read" to false,
+                "readAtMillis" to 0L,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+        writeAuditLog(adminUid, adminUsername, "USER_UPDATE_ALERT", "USER", targetUid, "Sent update notification ($cleanVer)")
+    }
+
+    suspend fun updateBugReportAndReward(
+        bug: BugReportRecord,
+        newStatus: String,
+        adminNote: String,
+        grantCoins: Int,
+        adminUid: String,
+        adminUsername: String
+    ): Result<Unit> = runCatching {
+        val now = System.currentTimeMillis()
+        val cleanStatus = newStatus.trim().uppercase(Locale.US).ifBlank { "IN_REVIEW" }
+        val cleanNote = adminNote.trim()
+        val cleanGrant = grantCoins.coerceIn(0, 5000)
+        requiredDb.runTransaction { tx ->
+            val bRef = bugReportsCol.document(bug.id)
+            val bSnap = tx.get(bRef)
+            val prevGranted = (bSnap.getLong("rewardCoinsGranted") ?: bug.rewardCoinsGranted.toLong()).toInt()
+            val wRef = walletsCol.document(bug.userId)
+            val wSnap = tx.get(wRef)
+            val prevBal = (wSnap.getLong("balance") ?: 0L).toInt()
+            val prevExp = wSnap.getLong("lovePointsExpiresAtMillis") ?: 0L
+
+            tx.set(
+                bRef,
+                mapOf(
+                    "status" to cleanStatus,
+                    "adminNote" to cleanNote,
+                    "reviewedBy" to adminUid,
+                    "rewardCoinsGranted" to (prevGranted + cleanGrant),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ),
+                SetOptions.merge()
+            )
+
+            if (cleanGrant > 0) {
+                val baseExp = if (prevExp > now) prevExp else now
+                val newExp = baseExp + 7 * 86_400_000L
+                val nextBal = prevBal + cleanGrant
+                tx.set(
+                    wRef,
+                    mapOf(
+                        "userId" to bug.userId,
+                        "balance" to nextBal,
+                        "lovePointsExpiresAtMillis" to newExp,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                )
+                tx.set(
+                    walletTxCol.document(),
+                    mapOf(
+                        "userId" to bug.userId,
+                        "delta" to cleanGrant,
+                        "balanceBefore" to prevBal,
+                        "balanceAfter" to nextBal,
+                        "source" to "BUG_REWARD",
+                        "reason" to "Bug Fixer reward: ${bug.title}",
+                        "idempotencyKey" to "bug_${bug.id}_$now",
+                        "adminId" to adminUid,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+
+            val notifBody = buildString {
+                if (cleanGrant > 0) append("+$cleanGrant Love Points rewarded! ")
+                append(cleanNote.ifBlank { "Status updated to $cleanStatus." })
+            }
+            tx.set(
+                userNotifsCol.document(),
+                mapOf(
+                    "userId" to bug.userId,
+                    "title" to "Bug Fixer ($cleanStatus): ${bug.title}",
+                    "body" to notifBody,
+                    "type" to "BUG_FIXER",
+                    "read" to false,
+                    "readAtMillis" to 0L,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+        }.await()
+        writeAuditLog(adminUid, adminUsername, "BUG_REPORT_REVIEW", "BUG_REPORT", bug.id, "status=$cleanStatus grant=$cleanGrant")
     }
 
     suspend fun computeAndSaveDailyAnalytics(

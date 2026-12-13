@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean geometric folder + document sheet -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M32,37h17l4,5h23c2.2,0 4,1.8 4,4v23c0,2.2 -1.8,4 -4,4H32c-2.2,0 -4,-1.8 -4,-4V41c0,-2.2 1.8,-4 4,-4z" />
+    <path
+        android:fillColor="#FEF3C7"
+        android:pathData="M35,45h38v6H35z" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M32,48h44c2.2,0 4,1.8 4,4v17c0,2.2 -1.8,4 -4,4H32c-2.2,0 -4,-1.8 -4,-4V52c0,-2.2 1.8,-4 4,-4z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,57h24v3H42zM42,63h16v3H42z" />
+</vector>

@@ -13,6 +13,7 @@ import com.example.data.AdminSessionRecord
 import com.example.data.AppBannerRecord
 import com.example.data.ApplicationSettingsConfig
 import com.example.data.BackupRecord
+import com.example.data.BugReportRecord
 import com.example.data.DailyAnalyticsRecord
 import com.example.data.DynamicRewardRule
 import com.example.data.DynamicSubscriptionPackage
@@ -196,6 +197,10 @@ class SuperAdminViewModel internal constructor(
     ) { sess, ticketId -> sess to ticketId }.flatMapLatest { (sess, ticketId) ->
         if (sess == null || repository == null || ticketId.isNullOrBlank()) flowOf(emptyList())
         else repository.observeTicketMessages(ticketId)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val bugReports: StateFlow<List<BugReportRecord>> = activeSessionFlow.flatMapLatest { sess ->
+        if (sess == null || repository == null) flowOf(emptyList()) else repository.observeBugReports()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val adminNotifications: StateFlow<List<AdminNotificationEvent>> = activeSessionFlow.flatMapLatest { sess ->
@@ -606,6 +611,27 @@ class SuperAdminViewModel internal constructor(
                 }
             }
             .onFailure { _toastEvents.tryEmit(it.localizedMessage ?: "Failed to revoke session.") }
+    }
+
+    fun sendUserUpdateNotification(targetUid: String) = withActiveAdmin { sess, repo ->
+        val targetVersion = "v" + appSettings.value.latestVersion.ifBlank { "2.8.9" }
+        repo.sendUserUpdateNotification(targetUid, targetVersion, sess.adminUid, sess.keyAuthUsername)
+            .onSuccess { _toastEvents.tryEmit("Update alert ($targetVersion) sent to user!") }
+            .onFailure { _toastEvents.tryEmit(it.localizedMessage ?: "Failed to send update alert.") }
+    }
+
+    fun updateBugReport(
+        bug: BugReportRecord,
+        newStatus: String,
+        adminNote: String,
+        grantCoins: Int
+    ) = withActiveAdmin { sess, repo ->
+        repo.updateBugReportAndReward(bug, newStatus, adminNote, grantCoins, sess.adminUid, sess.keyAuthUsername)
+            .onSuccess {
+                val rewardSuffix = if (grantCoins > 0) " (+$grantCoins LP)" else ""
+                _toastEvents.tryEmit("Bug report updated ($newStatus)$rewardSuffix")
+            }
+            .onFailure { _toastEvents.tryEmit(it.localizedMessage ?: "Failed to update bug report.") }
     }
 
     fun refreshDailyAnalytics() = withActiveAdmin { sess, repo ->

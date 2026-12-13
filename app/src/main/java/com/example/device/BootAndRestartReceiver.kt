@@ -21,9 +21,12 @@ class BootAndRestartReceiver : BroadcastReceiver() {
         }
         try {
             if (action == Intent.ACTION_BOOT_COMPLETED ||
+                action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
                 action == Intent.ACTION_USER_UNLOCKED ||
                 action == Intent.ACTION_MY_PACKAGE_REPLACED ||
                 action == "android.intent.action.QUICKBOOT_POWERON" ||
+                action == "com.htc.intent.action.QUICKBOOT_POWERON" ||
+                action == Intent.ACTION_REBOOT ||
                 action == ACTION_RESTART_SYNC_SERVICE
             ) {
                 val signedIn = try {
@@ -31,7 +34,7 @@ class BootAndRestartReceiver : BroadcastReceiver() {
                 } catch (_: Throwable) {
                     false
                 }
-                if (signedIn && !PartnerSyncService.isExplicitlyStopped()) {
+                if (signedIn && !PartnerSyncService.isExplicitlyStopped(context)) {
                     SyncWatchdogJobService.schedule(context)
                     PartnerSyncService.start(context)
                 }

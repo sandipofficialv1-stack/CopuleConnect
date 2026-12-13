@@ -15,9 +15,9 @@ import org.junit.Test
 class SuperAdminLogicUnitTest {
 
     @Test
-    fun all24SuperAdminSections_areRegisteredAndUnique() {
-        assertEquals(24, SuperAdminSection.entries.size)
-        assertEquals(24, SuperAdminSection.entries.map { it.name }.toSet().size)
+    fun all25SuperAdminSections_areRegisteredAndUnique() {
+        assertEquals(25, SuperAdminSection.entries.size)
+        assertEquals(25, SuperAdminSection.entries.map { it.name }.toSet().size)
     }
 
     @Test

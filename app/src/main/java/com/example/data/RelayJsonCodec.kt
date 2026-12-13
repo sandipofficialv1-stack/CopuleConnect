@@ -16,9 +16,16 @@ object RelayJsonCodec {
         usedAppsCount: Int,
         permissionsMap: Map<String, Boolean>,
         rewards: LocalRewardsState,
+        displayName: String = "",
         nowMs: Long = System.currentTimeMillis()
     ): String {
         val obj = JSONObject()
+        if (displayName.isNotBlank()) {
+            obj.put("displayName", displayName.trim().take(80))
+        }
+        if (rewards.avatarBase64.isNotBlank()) {
+            obj.put("avatarBase64", rewards.avatarBase64)
+        }
         obj.put("deviceName", deviceName.take(100))
         obj.put("deviceModel", deviceModel.take(120))
         obj.put("androidVersion", androidVersion.take(60))
@@ -46,7 +53,8 @@ object RelayJsonCodec {
         partnerUid: String,
         displayName: String,
         json: String,
-        serverUpdatedAt: Timestamp?
+        serverUpdatedAt: Timestamp?,
+        hasCustomNickname: Boolean = false
     ): UserProfile? {
         return try {
             val obj = JSONObject(json)
@@ -59,11 +67,18 @@ object RelayJsonCodec {
                     permsMap[key] = permObj.optBoolean(key, false)
                 }
             }
+            val jsonDisplayName = obj.optString("displayName", "").trim()
+            val resolvedName = if (hasCustomNickname) {
+                displayName
+            } else {
+                jsonDisplayName.ifBlank { displayName }
+            }
             val nowMs = System.currentTimeMillis()
             UserProfile(
                 id = partnerUid,
                 userId = partnerUid,
-                displayName = displayName,
+                displayName = resolvedName,
+                avatarBase64 = obj.optString("avatarBase64", ""),
                 deviceName = obj.optString("deviceName", ""),
                 deviceModel = obj.optString("deviceModel", ""),
                 androidVersion = obj.optString("androidVersion", ""),
@@ -117,6 +132,7 @@ object RelayJsonCodec {
                         put("packageName", app.packageName)
                         put("versionName", app.versionName)
                         put("systemApp", app.systemApp)
+                        if (app.iconBase64.isNotBlank()) put("iconBase64", app.iconBase64)
                     }
                 )
             }
@@ -203,8 +219,9 @@ object RelayJsonCodec {
                         InstalledAppEntry(
                             name = item.optString("name"),
                             packageName = item.optString("packageName"),
-                            versionName = item.optString("versionName", "1.0"),
-                            systemApp = item.optBoolean("systemApp", false)
+                            versionName = item.optString("versionName", "1.0").ifBlank { "1.0" },
+                            systemApp = item.optBoolean("systemApp", false),
+                            iconBase64 = item.optString("iconBase64", "")
                         )
                     )
                 }

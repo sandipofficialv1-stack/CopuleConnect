@@ -89,6 +89,10 @@ service cloud.firestore {
              isValidConnectionCode(data.connectionCode) &&
              (!('uidNumber' in data) || data.uidNumber == null || (data.uidNumber is int && data.uidNumber >= 100000)) &&
              (!('accountStatus' in data) || data.accountStatus in ['ACTIVE', 'SUSPENDED', 'BANNED']) &&
+             (!('appVersion' in data) || data.appVersion == null || (data.appVersion is string && data.appVersion.size() <= 40)) &&
+             (!('versionCode' in data) || data.versionCode == null || (data.versionCode is int && data.versionCode >= 0)) &&
+             (!('banReason' in data) || data.banReason == null || (data.banReason is string && data.banReason.size() <= 300)) &&
+             (!('banExpiresAtMillis' in data) || data.banExpiresAtMillis == null || (data.banExpiresAtMillis is int && data.banExpiresAtMillis >= 0)) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -350,7 +354,7 @@ service cloud.firestore {
                        request.auth.uid == userId &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'connectionCode', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'uidNumber', 'accountStatus', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'uidNumber', 'accountStatus', 'appVersion', 'versionCode', 'createdAt', 'updatedAt']) &&
                        (!('accountStatus' in incoming()) || incoming().accountStatus == 'ACTIVE') &&
                        isValidMinimalUserProfile(incoming());
 
@@ -359,13 +363,15 @@ service cloud.firestore {
           request.auth.uid == userId &&
           incoming().userId == request.auth.uid &&
           incoming().keys().hasAll(['userId', 'displayName', 'connectionCode', 'createdAt', 'updatedAt']) &&
-          incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'uidNumber', 'accountStatus', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'displayName', 'email', 'connectionCode', 'uidNumber', 'accountStatus', 'appVersion', 'versionCode', 'banReason', 'banExpiresAtMillis', 'createdAt', 'updatedAt']) &&
           isValidMinimalUserProfile(incoming()) &&
           (!('createdAt' in existing()) || !(existing().createdAt is timestamp) || incoming().createdAt == existing().createdAt) &&
           (!('connectionCode' in existing()) || !isValidModernConnectionCode(existing().connectionCode) || incoming().connectionCode == existing().connectionCode) &&
           (!('uidNumber' in existing()) || existing().uidNumber == null || (incoming().uidNumber == existing().uidNumber)) &&
           (!('accountStatus' in existing()) || incoming().accountStatus == existing().accountStatus) &&
-          (!('accountStatus' in incoming()) || ('accountStatus' in existing() && incoming().accountStatus == existing().accountStatus) || (!('accountStatus' in existing()) && incoming().accountStatus == 'ACTIVE'))
+          (!('accountStatus' in incoming()) || ('accountStatus' in existing() && incoming().accountStatus == existing().accountStatus) || (!('accountStatus' in existing()) && incoming().accountStatus == 'ACTIVE')) &&
+          (!('banReason' in incoming()) || ('banReason' in existing() && incoming().banReason == existing().banReason)) &&
+          (!('banExpiresAtMillis' in incoming()) || ('banExpiresAtMillis' in existing() && incoming().banExpiresAtMillis == existing().banExpiresAtMillis))
         ) ||
         (
           isVerifiedSuperAdmin() &&
@@ -417,8 +423,10 @@ service cloud.firestore {
           (!('accountStatus' in existing()) || existing().accountStatus == 'ACTIVE') &&
           (!('accountStatus' in incoming()) || incoming().accountStatus == existing().accountStatus) &&
           incoming().balance is int && incoming().balance >= 0 &&
-          incoming().balance >= existing().balance &&
-          (incoming().balance - existing().balance) <= 500 &&
+          (
+            (incoming().balance >= existing().balance && (incoming().balance - existing().balance) <= 500) ||
+            (incoming().balance < existing().balance && (existing().balance - incoming().balance) <= 100)
+          ) &&
           isValidTimestamp(incoming().updatedAt)
         )
       );
@@ -442,9 +450,12 @@ service cloud.firestore {
                          isVerifiedSuperAdmin() ||
                          (
                            incoming().userId == request.auth.uid &&
-                           incoming().delta >= 0 &&
-                           incoming().delta <= 50000 &&
-                           incoming().balanceAfter == (incoming().balanceBefore + incoming().delta)
+                           incoming().balanceAfter >= 0 &&
+                           incoming().balanceAfter == (incoming().balanceBefore + incoming().delta) &&
+                           (
+                             (incoming().delta >= 0 && incoming().delta <= 50000) ||
+                             (incoming().delta >= -100 && incoming().delta < 0 && incoming().source in ['MESSAGE_COST', 'HOURLY_PARTNER_USAGE'])
+                           )
                          )
                        );
       allow update, delete: if false;
@@ -611,11 +622,31 @@ service cloud.firestore {
                          (
                            (isVerifiedSuperAdmin() && incoming().senderRole in ['ADMIN', 'SUPER_ADMIN']) ||
                            (incoming().senderRole == 'USER' &&
-                            exists(/databases/$(database)/documents/supportTickets/$(ticketId)) &&
-                            get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid)
+                            existsAfter(/databases/$(database)/documents/supportTickets/$(ticketId)) &&
+                            getAfter(/databases/$(database)/documents/supportTickets/$(ticketId)).data.userId == request.auth.uid)
                          );
         allow update, delete: if false;
       }
+    }
+
+    match /bugReports/{bugId} {
+      allow get, list: if isSignedIn() && (
+        (resource != null && existing().userId == request.auth.uid) ||
+        isVerifiedSuperAdmin()
+      );
+      allow create: if isSignedIn() &&
+                       isValidId(bugId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'OPEN' &&
+                       incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 140 &&
+                       incoming().description is string && incoming().description.size() >= 1 && incoming().description.size() <= 2000 &&
+                       (!('rewardCoinsGranted' in incoming()) || incoming().rewardCoinsGranted == 0) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow update: if isVerifiedSuperAdmin() &&
+                       incoming().status in ['OPEN', 'IN_REVIEW', 'FIXED', 'REJECTED'] &&
+                       isValidTimestamp(incoming().updatedAt);
+      allow delete: if isVerifiedSuperAdmin();
     }
 
     match /analyticsDaily/{dayKey} {

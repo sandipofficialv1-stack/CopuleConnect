@@ -33,7 +33,9 @@ data class LocalRewardsState(
     val dailyAppUseSeconds: Int = 0,
     val dailyAppUseClaimed: Boolean = false,
     val dailyMessageSeconds: Int = 0,
-    val dailyMessageClaimed: Boolean = false
+    val dailyMessageClaimed: Boolean = false,
+    val avatarBase64: String = "",
+    val avatarUpdatedAtMillis: Long = 0L
 ) {
     fun hasActiveLovePoints(nowMillis: Long = System.currentTimeMillis()): Boolean {
         return lovePoints > 0 && lovePointsExpiresAtMillis > nowMillis
@@ -89,7 +91,9 @@ class LocalRewardsStore private constructor(
             dailyAppUseSeconds = if (sameDay) prefs.getInt("dailyAppUseSeconds", 0).coerceAtLeast(0) else 0,
             dailyAppUseClaimed = sameDay && prefs.getBoolean("dailyAppUseClaimed", false),
             dailyMessageSeconds = if (sameDay) prefs.getInt("dailyMessageSeconds", 0).coerceAtLeast(0) else 0,
-            dailyMessageClaimed = sameDay && prefs.getBoolean("dailyMessageClaimed", false)
+            dailyMessageClaimed = sameDay && prefs.getBoolean("dailyMessageClaimed", false),
+            avatarBase64 = prefs.getString("avatarBase64", "") ?: "",
+            avatarUpdatedAtMillis = prefs.getLong("avatarUpdatedAtMillis", 0L).coerceAtLeast(0L)
         )
         if (!sameDay) {
             writeStateLocked(raw)
@@ -116,6 +120,8 @@ class LocalRewardsStore private constructor(
             .putBoolean("dailyAppUseClaimed", next.dailyAppUseClaimed)
             .putInt("dailyMessageSeconds", next.dailyMessageSeconds.coerceAtLeast(0))
             .putBoolean("dailyMessageClaimed", next.dailyMessageClaimed)
+            .putString("avatarBase64", next.avatarBase64)
+            .putLong("avatarUpdatedAtMillis", next.avatarUpdatedAtMillis.coerceAtLeast(0L))
             .apply()
         _state.value = next
     }
@@ -297,6 +303,18 @@ class LocalRewardsStore private constructor(
         val cur = readStateLocked()
         val today = cur.dailyResetDay
         val sameDay = wallet.dailyResetDay == today
+        val resolvedAvatar: String
+        val resolvedAvatarAt: Long
+        if (wallet.avatarUpdatedAtMillis > cur.avatarUpdatedAtMillis) {
+            resolvedAvatar = wallet.avatarBase64
+            resolvedAvatarAt = wallet.avatarUpdatedAtMillis
+        } else if (cur.avatarBase64.isNotBlank() || cur.avatarUpdatedAtMillis > 0L) {
+            resolvedAvatar = cur.avatarBase64
+            resolvedAvatarAt = cur.avatarUpdatedAtMillis
+        } else {
+            resolvedAvatar = wallet.avatarBase64
+            resolvedAvatarAt = wallet.avatarUpdatedAtMillis
+        }
         val next = cur.copy(
             lovePoints = wallet.balance.coerceIn(0, 1_000_000),
             lovePointsExpiresAtMillis = wallet.lovePointsExpiresAtMillis.coerceAtLeast(0L),
@@ -313,10 +331,115 @@ class LocalRewardsStore private constructor(
             dailyAppUseSeconds = maxOf(cur.dailyAppUseSeconds, if (sameDay) wallet.dailyAppUseSeconds else 0),
             dailyAppUseClaimed = cur.dailyAppUseClaimed || (sameDay && wallet.dailyAppUseClaimed),
             dailyMessageSeconds = maxOf(cur.dailyMessageSeconds, if (sameDay) wallet.dailyMessageSeconds else 0),
-            dailyMessageClaimed = cur.dailyMessageClaimed || (sameDay && wallet.dailyMessageClaimed)
+            dailyMessageClaimed = cur.dailyMessageClaimed || (sameDay && wallet.dailyMessageClaimed),
+            avatarBase64 = resolvedAvatar,
+            avatarUpdatedAtMillis = resolvedAvatarAt
         )
         writeStateLocked(next)
         prefs.edit().putBoolean("server_wallet_migrated", true).apply()
+    }
+
+    suspend fun updateAvatar(base64: String, updatedAtMillis: Long = System.currentTimeMillis()) = mutex.withLock {
+        val cur = readStateLocked()
+        writeStateLocked(
+            cur.copy(
+                avatarBase64 = base64,
+                avatarUpdatedAtMillis = updatedAtMillis.coerceAtLeast(0L)
+            )
+        )
+    }
+
+    suspend fun debitPoints(points: Int): Result<Unit> = mutex.withLock {
+        if (points <= 0) return@withLock Result.success(Unit)
+        val cur = readStateLocked()
+        if (cur.lovePoints < points) {
+            return@withLock Result.failure(IllegalStateException("Insufficient Love Points ($points required)."))
+        }
+        val nextPoints = (cur.lovePoints - points).coerceAtLeast(0)
+        val nextExpiry = deductExpiryMillisForCoins(
+            currentExpiryMillis = cur.lovePointsExpiresAtMillis,
+            coinsDeducted = points,
+            newBalance = nextPoints
+        )
+        writeStateLocked(
+            cur.copy(
+                lovePoints = nextPoints,
+                lovePointsExpiresAtMillis = nextExpiry
+            )
+        )
+        Result.success(Unit)
+    }
+
+    suspend fun refundPointsLocally(points: Int) = mutex.withLock {
+        if (points <= 0) return@withLock
+        val cur = readStateLocked()
+        val nextPoints = (cur.lovePoints + points).coerceIn(0, 100_000)
+        val nextExpiry = creditExpiryMillisForCoins(
+            currentExpiryMillis = cur.lovePointsExpiresAtMillis,
+            coinsAdded = points
+        )
+        writeStateLocked(
+            cur.copy(
+                lovePoints = nextPoints,
+                lovePointsExpiresAtMillis = nextExpiry
+            )
+        )
+    }
+
+    /**
+     * Spreads 30 Love Points / 24 hours across hourly ticks (1, 1, 1, 2 = 5 LP per 4h = 30 LP/24h)
+     * whenever the user has at least 1 active partner connection. Resets cleanly when disconnected.
+     */
+    suspend fun settleHourlyPartnerBilling(
+        hasActivePartner: Boolean,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int = mutex.withLock {
+        if (!hasActivePartner) {
+            if (prefs.getLong("hourlyBillingLastAtMillis", 0L) != 0L) {
+                prefs.edit().putLong("hourlyBillingLastAtMillis", 0L).apply()
+            }
+            return@withLock 0
+        }
+        val lastAt = prefs.getLong("hourlyBillingLastAtMillis", 0L)
+        if (lastAt <= 0L) {
+            prefs.edit().putLong("hourlyBillingLastAtMillis", nowMillis).apply()
+            return@withLock 0
+        }
+        val elapsedHours = ((nowMillis - lastAt) / 3_600_000L).toInt()
+        if (elapsedHours <= 0) {
+            return@withLock 0
+        }
+        val hoursToBill = elapsedHours.coerceAtMost(48)
+        var stepIdx = prefs.getInt("hourlyBillingStepIndex", 0).coerceIn(0, 23)
+        var totalCost = 0
+        repeat(hoursToBill) {
+            totalCost += if (stepIdx % 4 == 3) 2 else 1
+            stepIdx = (stepIdx + 1) % 24
+        }
+        val advancedLastAt = lastAt + elapsedHours * 3_600_000L
+        prefs.edit()
+            .putLong("hourlyBillingLastAtMillis", advancedLastAt)
+            .putInt("hourlyBillingStepIndex", stepIdx)
+            .apply()
+
+        val cur = readStateLocked()
+        val actualDebit = minOf(totalCost, cur.lovePoints).coerceAtLeast(0)
+        if (actualDebit > 0) {
+            val nextPoints = (cur.lovePoints - actualDebit).coerceAtLeast(0)
+            val nextExpiry = deductExpiryMillisForCoins(
+                currentExpiryMillis = cur.lovePointsExpiresAtMillis,
+                coinsDeducted = actualDebit,
+                newBalance = nextPoints,
+                nowMillis = nowMillis
+            )
+            writeStateLocked(
+                cur.copy(
+                    lovePoints = nextPoints,
+                    lovePointsExpiresAtMillis = nextExpiry
+                )
+            )
+        }
+        actualDebit
     }
 
     fun isServerWalletMigrated(): Boolean = prefs.getBoolean("server_wallet_migrated", false)
@@ -331,7 +454,13 @@ class LocalChatStore private constructor(
     private val uid: String
 ) {
     companion object {
+        const val MESSAGE_TTL_MS: Long = 86_400_000L // 24 hours fixed disappearing chat window
         private val instances = ConcurrentHashMap<String, LocalChatStore>()
+
+        fun isMessageExpired(msg: PartnerMessage, nowMs: Long = System.currentTimeMillis()): Boolean {
+            val createdMs = msg.createdAt?.toDate()?.time ?: return false
+            return createdMs > 0L && (nowMs - createdMs) >= MESSAGE_TTL_MS
+        }
 
         fun get(context: Context, uid: String): LocalChatStore {
             return instances.getOrPut(uid) {
@@ -353,23 +482,36 @@ class LocalChatStore private constructor(
 
     fun loadMessages(connectionId: String): List<PartnerMessage> {
         synchronized(lock) {
+            val nowMs = System.currentTimeMillis()
             val existing = _messagesByConn.value[connectionId]
-            if (existing != null) return existing
+            if (existing != null) {
+                val fresh = existing.filterNot { isMessageExpired(it, nowMs) }
+                if (fresh.size != existing.size) {
+                    saveMessagesLocked(connectionId, fresh)
+                }
+                return fresh
+            }
             val raw = prefs.getString("msgs_$connectionId", null) ?: return emptyList()
-            val list = parseMessages(raw)
-            _messagesByConn.update { it + (connectionId to list) }
-            return list
+            val parsed = parseMessages(raw)
+            val fresh = parsed.filterNot { isMessageExpired(it, nowMs) }
+            if (fresh.size != parsed.size) {
+                saveMessagesLocked(connectionId, fresh)
+            } else {
+                _messagesByConn.update { it + (connectionId to fresh) }
+            }
+            return fresh
         }
     }
 
     fun upsertMessages(connectionId: String, incoming: List<PartnerMessage>) {
         if (incoming.isEmpty()) return
         synchronized(lock) {
+            val nowMs = System.currentTimeMillis()
             val current = loadMessages(connectionId)
             val byId = LinkedHashMap<String, PartnerMessage>()
-            current.forEach { if (it.id.isNotBlank()) byId[it.id] = it }
+            current.forEach { if (it.id.isNotBlank() && !isMessageExpired(it, nowMs)) byId[it.id] = it }
             incoming.forEach { msg ->
-                if (msg.id.isBlank()) return@forEach
+                if (msg.id.isBlank() || isMessageExpired(msg, nowMs)) return@forEach
                 val prev = byId[msg.id]
                 val merged = if (prev != null) {
                     msg.copy(
@@ -384,9 +526,39 @@ class LocalChatStore private constructor(
                 byId[msg.id] = merged
             }
             val sorted = byId.values
-                .sortedBy { it.createdAt?.toDate()?.time ?: System.currentTimeMillis() }
+                .filterNot { isMessageExpired(it, nowMs) }
+                .sortedBy { it.createdAt?.toDate()?.time ?: nowMs }
                 .takeLast(250)
             saveMessagesLocked(connectionId, sorted)
+        }
+    }
+
+    fun pruneExpiredMessages(
+        connectionId: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        synchronized(lock) {
+            val targetIds = if (!connectionId.isNullOrBlank()) {
+                listOf(connectionId)
+            } else {
+                val fromPrefs = prefs.all.keys
+                    .filter { it.startsWith("msgs_") }
+                    .map { it.removePrefix("msgs_") }
+                (_messagesByConn.value.keys + fromPrefs).distinct()
+            }
+            var totalRemoved = 0
+            for (cid in targetIds) {
+                val raw = prefs.getString("msgs_$cid", null)
+                val baseList = _messagesByConn.value[cid] ?: if (raw != null) parseMessages(raw) else emptyList()
+                if (baseList.isEmpty()) continue
+                val fresh = baseList.filterNot { isMessageExpired(it, nowMs) }
+                val removed = baseList.size - fresh.size
+                if (removed > 0) {
+                    totalRemoved += removed
+                    saveMessagesLocked(cid, fresh)
+                }
+            }
+            return totalRemoved
         }
     }
 
@@ -478,7 +650,13 @@ class LocalChatStore private constructor(
             current.forEach { if (it.id.isNotBlank()) byId[it.id] = it }
             incoming.forEach { evt ->
                 if (evt.id.isNotBlank()) {
-                    byId[evt.id] = evt
+                    val prev = byId[evt.id]
+                    val merged = if (prev != null && prev.acknowledged && !evt.acknowledged) {
+                        evt.copy(acknowledged = true)
+                    } else {
+                        evt
+                    }
+                    byId[evt.id] = merged
                 }
             }
             val sorted = byId.values
@@ -502,6 +680,20 @@ class LocalChatStore private constructor(
         }
     }
 
+    fun markAllPendingRingsAcknowledged(connectionId: String) {
+        synchronized(lock) {
+            val current = loadEvents(connectionId)
+            var changed = false
+            val updated = current.map { evt ->
+                if ((evt.eventType == "RING_START" || evt.eventType == "RING_STOP") && !evt.acknowledged) {
+                    changed = true
+                    evt.copy(acknowledged = true)
+                } else evt
+            }
+            if (changed) saveEventsLocked(connectionId, updated)
+        }
+    }
+
     private fun saveEventsLocked(connectionId: String, list: List<PartnerEvent>) {
         val arr = JSONArray()
         list.forEach { e ->
@@ -515,6 +707,7 @@ class LocalChatStore private constructor(
             obj.put("eventType", e.eventType)
             obj.put("payloadText", e.payloadText)
             if (!e.url.isNullOrBlank()) obj.put("url", e.url)
+            obj.put("respectDeviceMode", e.respectDeviceMode)
             obj.put("acknowledged", e.acknowledged)
             obj.put("createdMs", e.createdAt?.toDate()?.time ?: System.currentTimeMillis())
             arr.put(obj)

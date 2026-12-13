@@ -17,6 +17,7 @@ import com.example.BuildConfig
 import com.example.MainActivity
 import com.example.R
 import com.example.admin.SecureAdminSessionStore
+import com.example.data.UserNotificationRecord
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -53,6 +54,7 @@ object CoupleConnectFcmManager {
             ).apply {
                 description = "Account updates, payment confirmations, announcements, and support ticket replies"
                 enableVibration(true)
+                enableLights(true)
             }
             nm.createNotificationChannel(adminChannel)
             nm.createNotificationChannel(userChannel)
@@ -217,6 +219,66 @@ object CoupleConnectFcmManager {
 
         runCatching {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        }
+    }
+
+    private fun destinationForNotificationType(type: String): String {
+        return when (type.uppercase()) {
+            "PAYMENT", "WALLET", "SUBSCRIPTION", "ACCOUNT" -> "ACCOUNT_SETTINGS"
+            "SUPPORT" -> "DEVELOPER_SUPPORT"
+            "BUG_FIXER", "BUG_FINDER" -> "BUG_FINDER"
+            "APP_UPDATE" -> "APP_UPDATE"
+            else -> "NOTIFICATIONS"
+        }
+    }
+
+    @Synchronized
+    fun maybeShowUserAlertNotifications(
+        context: Context,
+        uid: String,
+        notifications: List<UserNotificationRecord>
+    ) {
+        if (uid.isBlank() || notifications.isEmpty()) return
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences("copule_user_alert_seen_$uid", Context.MODE_PRIVATE)
+        val seeded = prefs.getBoolean("seeded", false)
+        val seen = prefs.getStringSet("seen_ids", emptySet()).orEmpty().toMutableSet()
+        val nowMs = System.currentTimeMillis()
+        val recentCutoffMs = nowMs - 15 * 60_000L
+
+        var changed = false
+        notifications.sortedBy { it.createdAt?.toDate()?.time ?: nowMs }.forEach { notif ->
+            if (notif.id.isBlank()) return@forEach
+            if (notif.id in seen) return@forEach
+            val createdMs = notif.createdAt?.toDate()?.time ?: nowMs
+            seen.add(notif.id)
+            changed = true
+            val shouldNotify = if (!seeded) {
+                !notif.read && createdMs >= recentCutoffMs
+            } else {
+                !notif.read
+            }
+            if (shouldNotify) {
+                showSystemNotification(
+                    context = appCtx,
+                    notificationId = ("user_${notif.id}").hashCode(),
+                    channelId = CHANNEL_USER_UPDATES,
+                    title = notif.title.ifBlank { "CopuleConnect Alert" },
+                    body = notif.body.ifBlank { "Tap to view your latest CopuleConnect update." },
+                    publicTitle = notif.title.ifBlank { "CopuleConnect Update" },
+                    publicBody = notif.body.ifBlank { "Open CopuleConnect to view your latest update." },
+                    lockScreenSafe = false,
+                    userDestination = destinationForNotificationType(notif.type),
+                    highPriority = true
+                )
+            }
+        }
+        if (!seeded || changed) {
+            val trimmedSeen = if (seen.size > 400) seen.toList().takeLast(250).toSet() else seen
+            prefs.edit()
+                .putBoolean("seeded", true)
+                .putStringSet("seen_ids", trimmedSeen)
+                .apply()
         }
     }
 }

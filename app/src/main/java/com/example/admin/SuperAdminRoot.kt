@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.CardGiftcard
@@ -119,7 +120,8 @@ enum class SuperAdminSection(val title: String, val icon: ImageVector) {
     BACKUP_RECOVERY("21. Backup & Recovery", Icons.Rounded.Backup),
     ADMIN_SECURITY("22. Security & Roles", Icons.Rounded.Security),
     SYSTEM_SETTINGS("23. System Settings", Icons.Rounded.Settings),
-    ADMIN_PROFILE("24. Operator Profile", Icons.Rounded.AccountCircle)
+    ADMIN_PROFILE("24. Operator Profile", Icons.Rounded.AccountCircle),
+    BUG_FIXER("25. Bug Fixer & Rewards", Icons.Rounded.BugReport)
 }
 
 @Composable
@@ -222,6 +224,8 @@ fun SuperAdminRoot(
     val analyticsRange by adminViewModel.analyticsRange.collectAsStateWithLifecycle()
     val walletTransactions by adminViewModel.walletTransactions.collectAsStateWithLifecycle()
     val userSubscriptions by adminViewModel.userSubscriptions.collectAsStateWithLifecycle()
+    val bugReports by adminViewModel.bugReports.collectAsStateWithLifecycle()
+    val openBugCount = bugReports.count { it.status == "OPEN" }
 
     var currentSection by rememberSaveable { mutableStateOf(SuperAdminSection.OVERVIEW) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -319,6 +323,8 @@ fun SuperAdminRoot(
                                     }
                                     if (sec == SuperAdminSection.ADMIN_NOTIFICATIONS && unreadAdminCount > 0) {
                                         AdminStatusBadge(unreadAdminCount.toString(), AdminRedNeon)
+                                    } else if (sec == SuperAdminSection.BUG_FIXER && openBugCount > 0) {
+                                        AdminStatusBadge(openBugCount.toString(), AdminAmberNeon)
                                     }
                                 }
                             }
@@ -391,7 +397,7 @@ fun SuperAdminRoot(
                     val feedback: (String) -> Unit = adminViewModel::emitFeedback
                     when (currentSection) {
                         SuperAdminSection.OVERVIEW -> AdminOverviewScreen(managedUsers, connections, paymentRequests, supportTickets, appSettings, dailyAnalytics, analyticsRange, adminViewModel::setAnalyticsRange, { currentSection = it }, adminViewModel::refreshDailyAnalytics)
-                        SuperAdminSection.USERS -> AdminUsersManagementScreen(managedUsers, adminViewModel::setUserModeration, adminViewModel::separateWalletAction, adminViewModel::setAdminRole, feedback)
+                        SuperAdminSection.USERS -> AdminUsersManagementScreen(managedUsers, adminViewModel::setUserModeration, adminViewModel::separateWalletAction, adminViewModel::setAdminRole, feedback, adminViewModel::sendUserUpdateNotification)
                         SuperAdminSection.UID_CENTER -> AdminUidCenterScreen(managedUsers, feedback) { currentSection = SuperAdminSection.USERS }
                         SuperAdminSection.USER_ACTIVITY -> AdminUserActivityScreen(userActivityLogs, managedUsers, feedback)
                         SuperAdminSection.CONNECTIONS -> AdminConnectionsMonitorScreen(connections, adminViewModel::forceDisconnect, adminViewModel::resetCodeLock, feedback)
@@ -400,7 +406,7 @@ fun SuperAdminRoot(
                         SuperAdminSection.SUPPORT_TICKETS -> AdminSupportTicketsScreen(supportTickets, selectedTicketId, selectedTicketMessages, adminViewModel::selectTicket, adminViewModel::sendAdminTicketMessage, adminViewModel::updateTicketLifecycle, feedback)
                         SuperAdminSection.SUBSCRIPTIONS -> AdminSubscriptionsScreen(packages, adminViewModel::upsertPackage, adminViewModel::deletePackage) { currentSection = SuperAdminSection.ANNOUNCEMENTS }
                         SuperAdminSection.FREE_REWARDS -> AdminFreeRewardsScreen(rewards, rewardClaims, adminViewModel::upsertReward, adminViewModel::deleteReward)
-                        SuperAdminSection.PAYMENTS -> AdminPaymentsScreen(paymentRequests, appSettings, adminViewModel::approvePayment, adminViewModel::rejectPayment, feedback)
+                        SuperAdminSection.PAYMENTS -> AdminPaymentsScreen(paymentRequests, appSettings, adminViewModel::approvePayment, adminViewModel::rejectPayment, feedback, adminViewModel::saveAppSettings)
                         SuperAdminSection.COIN_WALLET -> AdminCoinWalletScreen(managedUsers, walletTransactions, adminViewModel::separateWalletAction, feedback)
                         SuperAdminSection.MEMBERSHIPS -> AdminMembershipsScreen(managedUsers, userSubscriptions, packages, adminViewModel::manageUserMembership, feedback)
                         SuperAdminSection.ANNOUNCEMENTS -> AdminBannersAnnouncementsScreen(appBanners, adminViewModel::upsertBanner, adminViewModel::deleteBanner)
@@ -414,6 +420,7 @@ fun SuperAdminRoot(
                         SuperAdminSection.ADMIN_SECURITY -> AdminSecurityRolesScreen(session.sessionId, adminRoles, adminSessions, adminDevices, adminViewModel::setAdminRole, adminViewModel::revokeAdminSession, feedback)
                         SuperAdminSection.SYSTEM_SETTINGS -> AdminSystemSettingsScreen(appSettings, adminViewModel::refreshDailyAnalytics, adminViewModel::syncGithubVersionConfig, adminViewModel::sendTestAdminNotification) { currentSection = it }
                         SuperAdminSection.ADMIN_PROFILE -> AdminProfileScreen(session, adminDevices, adminViewModel::logoutSuperAdmin, feedback)
+                        SuperAdminSection.BUG_FIXER -> AdminBugFixerScreen(bugReports, appSettings, adminViewModel::updateBugReport, adminViewModel::saveAppSettings, feedback)
                     }
                 }
             }

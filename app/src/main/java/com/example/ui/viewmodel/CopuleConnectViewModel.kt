@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AppBannerRecord
 import com.example.data.ApplicationSettingsConfig
+import com.example.data.BugReportRecord
 import com.example.data.ConnectionLog
 import com.example.data.CopuleConnectRepository
 import com.example.data.DailyTaskReward
@@ -20,6 +21,7 @@ import com.example.data.PartnerMessage
 import com.example.data.PaymentRequestRecord
 import com.example.data.PendingUsageBuffer
 import com.example.data.RelayJsonCodec
+import com.example.data.RewardClaimRecord
 import com.example.data.SharedFileEntry
 import com.example.data.SubscriptionTier
 import com.example.data.SupportTicketMessageRecord
@@ -40,13 +42,18 @@ import com.example.device.KeyAuthClient
 import com.example.device.PartnerNotificationHelper
 import com.example.device.PartnerOverlayManager
 import com.example.device.PartnerSyncService
+import com.example.ui.components.extractEmailOobCode
+import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.auth.userProfileChangeRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,13 +62,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
@@ -156,6 +166,14 @@ class CopuleConnectViewModel internal constructor(
         (walletRepo?.observeMySupportTickets(authSession.uid) ?: flowOf(emptyList()))
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val myRewardClaims: StateFlow<List<RewardClaimRecord>> =
+        (walletRepo?.observeMyRewardClaims(authSession.uid) ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val myBugReports: StateFlow<List<BugReportRecord>> =
+        (walletRepo?.observeMyBugReports(authSession.uid) ?: flowOf(emptyList()))
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     private val _selectedSupportTicketId = MutableStateFlow<String?>(null)
     val selectedSupportTicketId: StateFlow<String?> = _selectedSupportTicketId.asStateFlow()
 
@@ -240,6 +258,15 @@ class CopuleConnectViewModel internal constructor(
     val claimingRewardKey: StateFlow<String?> = _claimingRewardKey.asStateFlow()
 
     private val _lastEnsureLocalSyncMs = MutableStateFlow(System.currentTimeMillis())
+    private val _localDisplayNameOverride = MutableStateFlow<String?>(null)
+
+    val isPasswordAccount: Boolean = "password" in authSession.providerIds
+    private val _isEmailVerified = MutableStateFlow(
+        runCatching { Firebase.auth.currentUser?.isEmailVerified }.getOrNull() ?: !isPasswordAccount
+    )
+    val isEmailVerified: StateFlow<Boolean> = _isEmailVerified.asStateFlow()
+
+    val partnerProfilesMap: StateFlow<Map<String, UserProfile>> = LivePartnerStateHub.partnerProfiles
 
     // Kept empty for screen-signature compatibility; live counters are persisted in LocalRewardsStore.
     val pendingUsageBuffer: StateFlow<PendingUsageBuffer> =
@@ -268,12 +295,16 @@ class CopuleConnectViewModel internal constructor(
         repository.observeUserProfile(authSession.uid),
         rewardsStore.state,
         _localHeartbeat,
-        _lastEnsureLocalSyncMs
-    ) { baseProfile, rewards, hb, lastSyncMs ->
+        _lastEnsureLocalSyncMs,
+        _localDisplayNameOverride
+    ) { baseProfile, rewards, hb, lastSyncMs, nameOverride ->
         if (baseProfile == null) {
             null
         } else {
+            val effectiveName = nameOverride?.takeIf { it.isNotBlank() } ?: baseProfile.displayName
             baseProfile.copy(
+                displayName = effectiveName,
+                avatarBase64 = rewards.avatarBase64,
                 email = baseProfile.email?.takeIf { it.isNotBlank() } ?: authSession.email,
                 signInMethod = resolveSignInMethod(),
                 lovePoints = rewards.lovePoints,
@@ -375,14 +406,20 @@ class CopuleConnectViewModel internal constructor(
                         if (msgs.isNotEmpty()) {
                             chatStore.upsertMessages(conn.id, msgs)
                         }
+                        chatStore.pruneExpiredMessages(conn.id)
                         msgs
                     }
                     .catch { emit(emptyList()) }
                 combine(localFlow, remoteFlow) { local, remote ->
+                    val nowMs = System.currentTimeMillis()
                     val merged = LinkedHashMap<String, PartnerMessage>()
-                    local.forEach { if (it.id.isNotBlank()) merged[it.id] = it }
+                    local.forEach {
+                        if (it.id.isNotBlank() && !LocalChatStore.isMessageExpired(it, nowMs)) {
+                            merged[it.id] = it
+                        }
+                    }
                     remote.forEach { msg ->
-                        if (msg.id.isNotBlank()) {
+                        if (msg.id.isNotBlank() && !LocalChatStore.isMessageExpired(msg, nowMs)) {
                             val prev = merged[msg.id]
                             merged[msg.id] = if (prev != null) {
                                 msg.copy(
@@ -473,6 +510,8 @@ class CopuleConnectViewModel internal constructor(
                         lastAutoRequestedConnId = null
                         return@collect
                     }
+                    chatStore.pruneExpiredMessages(conn.id)
+                    launch { repository.cleanupExpiredMessages(conn.id) }
                     if (conn.id != lastAutoRequestedConnId) {
                         lastAutoRequestedConnId = conn.id
                         requestPartnerTelemetry("presence", force = true)
@@ -487,6 +526,24 @@ class CopuleConnectViewModel internal constructor(
             }
         }
 
+        if (injectedProfileEnsureJob == null) {
+            viewModelScope.launch {
+                while (true) {
+                    try {
+                        chatStore.pruneExpiredMessages()
+                        val conns = (connectionsState.value as? UiState.Success)?.data.orEmpty()
+                        conns.filter { it.isActive() }.forEach { conn ->
+                            repository.cleanupExpiredMessages(conn.id)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
+                    delay(15 * 60_000L)
+                }
+            }
+        }
+
         if (walletRepo != null && injectedProfileEnsureJob == null) {
             viewModelScope.launch {
                 try {
@@ -498,6 +555,44 @@ class CopuleConnectViewModel internal constructor(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
+                }
+            }
+
+            viewModelScope.launch {
+                try {
+                    userNotifications.collect { notifs ->
+                        if (startBackgroundService && notifs.isNotEmpty()) {
+                            CoupleConnectFcmManager.maybeShowUserAlertNotifications(appContext, authSession.uid, notifs)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+
+            viewModelScope.launch {
+                while (true) {
+                    delay(5 * 60_000L)
+                    try {
+                        val hasActive = (connectionsState.value as? UiState.Success)?.data?.any { it.isActive() } == true
+                        val debited = rewardsStore.settleHourlyPartnerBilling(hasActivePartner = hasActive)
+                        if (debited > 0) {
+                            val bucket = System.currentTimeMillis() / 3_600_000L
+                            walletRepo.debitLovePoints(
+                                uid = authSession.uid,
+                                amount = debited,
+                                source = "HOURLY_PARTNER_USAGE",
+                                reason = "Active connected partner hourly usage (30 LP/day)",
+                                idempotencyKey = "hr_${authSession.uid}_$bucket"
+                            )?.onSuccess { updated ->
+                                rewardsStore.syncFromRemoteWallet(updated)
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
@@ -526,23 +621,49 @@ class CopuleConnectViewModel internal constructor(
                         _incomingRingEvent.value = null
                     }
 
+                    val nowRingMs = System.currentTimeMillis()
+                    val latestStopMsByConn = HashMap<String, Long>()
+                    for (e in eventsList) {
+                        if (e.targetUid == authSession.uid && e.eventType == "RING_STOP") {
+                            val ts = e.createdAt?.toDate()?.time ?: 0L
+                            val prev = latestStopMsByConn[e.connectionId] ?: 0L
+                            if (ts > prev) latestStopMsByConn[e.connectionId] = ts
+                        }
+                    }
+
                     val newestForMe = eventsList
                         .filter { it.targetUid == authSession.uid && !it.acknowledged && !handledEventIds.contains(it.id) }
                     for (evt in newestForMe) {
                         handledEventIds.add(evt.id)
-                        val isFreshNotification = HandledEventsTracker.markIfNew(evt.id)
+                        val isFreshNotification = HandledEventsTracker.markIfNew(appContext, evt.id)
                         when (evt.eventType) {
                             "NUDGE" -> {
                                 if (isFreshNotification) {
-                                    notificationHelper.pulseNudgeVibration()
-                                    showInAppNudgePopup(evt)
+                                    val senderDisplayName = ((connectionsState.value as? UiState.Success)?.data
+                                        ?.firstOrNull { it.id == evt.connectionId }
+                                        ?.partnerDisplayNameFor(authSession.uid))
+                                        ?: evt.senderName
+                                    PartnerOverlayManager.deliverIncomingNudge(
+                                        context = appContext,
+                                        notificationHelper = notificationHelper,
+                                        event = evt,
+                                        senderDisplayName = senderDisplayName
+                                    )
                                 }
                                 chatStore.markEventAcknowledged(evt.connectionId, evt.id)
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                             "RING_START" -> {
-                                _incomingRingEvent.value = evt
-                                if (isFreshNotification) {
+                                val evtMs = evt.createdAt?.toDate()?.time ?: 0L
+                                val stopMs = latestStopMsByConn[evt.connectionId] ?: 0L
+                                val isStaleOrStopped = (evtMs > 0L && (nowRingMs - evtMs) > 120_000L) ||
+                                    (evtMs > 0L && stopMs > 0L && evtMs <= stopMs)
+                                if (!isFreshNotification || isStaleOrStopped) {
+                                    HandledEventsTracker.markHandled(appContext, evt.id)
+                                    chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                    repository.acknowledgeEvent(evt.connectionId, evt.id)
+                                } else {
+                                    _incomingRingEvent.value = evt
                                     val senderDisplayName = ((connectionsState.value as? UiState.Success)?.data
                                         ?.firstOrNull { it.id == evt.connectionId }
                                         ?.partnerDisplayNameFor(authSession.uid))
@@ -555,12 +676,12 @@ class CopuleConnectViewModel internal constructor(
                                         senderName = senderDisplayName,
                                         respectDeviceMode = evt.respectDeviceMode
                                     )
-                                }
-                                incomingRingTimeoutJob?.cancel()
-                                incomingRingTimeoutJob = launch {
-                                    delay(120_000L)
-                                    if (_incomingRingEvent.value?.id == evt.id) {
-                                        stopIncomingRing(autoStopped = true)
+                                    incomingRingTimeoutJob?.cancel()
+                                    incomingRingTimeoutJob = launch {
+                                        delay(120_000L)
+                                        if (_incomingRingEvent.value?.id == evt.id) {
+                                            stopIncomingRing(autoStopped = true)
+                                        }
                                     }
                                 }
                             }
@@ -584,6 +705,7 @@ class CopuleConnectViewModel internal constructor(
                                 notificationHelper.cancelRingNotification()
                                 PartnerOverlayManager.dismissRingOverlay(appContext)
                                 _incomingRingEvent.value = null
+                                chatStore.markAllPendingRingsAcknowledged(evt.connectionId)
                                 chatStore.markEventAcknowledged(evt.connectionId, evt.id)
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
@@ -746,6 +868,9 @@ class CopuleConnectViewModel internal constructor(
                     }
                     if (conn.ownerUid == authSession.uid && conn.initiatorUid != authSession.uid) {
                         val presence = withContext(ioDispatcher) { collector.collectLivePresence() }
+                        val myName = (userProfileState.value as? UiState.Success)?.data?.displayName
+                            ?.ifBlank { authSession.displayName.orEmpty() }
+                            ?: authSession.displayName.orEmpty()
                         repository.sendPresenceRelay(
                             connection = conn,
                             presence = presence,
@@ -755,7 +880,8 @@ class CopuleConnectViewModel internal constructor(
                             totalScreenTimeMinutes = hb.totalScreenTimeMinutes,
                             usedAppsCount = hb.usedAppsCount,
                             permissionsMap = hb.permissionsGrantedMap,
-                            rewards = rewardsStore.state.value
+                            rewards = rewardsStore.state.value,
+                            displayName = myName
                         )
                     }
                 }
@@ -1098,15 +1224,38 @@ class CopuleConnectViewModel internal constructor(
     }
 
     fun sendMessage(text: String) {
+        val messageCost = 7
         val conn = activeConnection.value ?: return
         val profile = (userProfileState.value as? UiState.Success)?.data ?: return
+        val rewardsState = rewardsStore.state.value
+        if (!rewardsState.hasActiveLovePoints() || rewardsState.lovePoints < messageCost) {
+            _events.tryEmit("Insufficient Love Points: $messageCost Love Points required per message.")
+            return
+        }
         val myName = profile.displayName.ifBlank { authSession.displayName ?: "Partner" }
         viewModelScope.launch {
+            val localDebit = rewardsStore.debitPoints(messageCost)
+            if (localDebit.isFailure) {
+                _events.tryEmit("Insufficient Love Points: $messageCost Love Points required per message.")
+                return@launch
+            }
             repository.sendMessage(conn, myName, text)
                 .onSuccess { sentMsg ->
                     chatStore.upsertMessages(conn.id, listOf(sentMsg))
+                    walletRepo?.debitLovePoints(
+                        uid = authSession.uid,
+                        amount = messageCost,
+                        source = "MESSAGE_COST",
+                        reason = "Sent message to ${conn.partnerDisplayNameFor(authSession.uid)}",
+                        idempotencyKey = "msg_${sentMsg.id}"
+                    )?.onSuccess { updated ->
+                        rewardsStore.syncFromRemoteWallet(updated)
+                    }
                 }
-                .onFailure { _events.tryEmit(it.localizedMessage ?: "Failed to send message.") }
+                .onFailure { err ->
+                    rewardsStore.refundPointsLocally(messageCost)
+                    _events.tryEmit(err.localizedMessage ?: "Failed to send message.")
+                }
         }
     }
 
@@ -1131,13 +1280,20 @@ class CopuleConnectViewModel internal constructor(
         }
     }
 
-    fun triggerRingPartner(respectPartnerMode: Boolean = false) {
+    fun triggerRingPartner(respectPartnerMode: Boolean = true) {
         if (_ringCooldownSeconds.value > 0 || _isOutgoingRinging.value) return
         val conn = activeConnection.value ?: return
         val profile = (userProfileState.value as? UiState.Success)?.data ?: return
+        val partnerDisplay = conn.partnerDisplayNameFor(authSession.uid)
+        val partner = partnerProfile.value
+        val isPartnerDisconnected = partner == null || partner.isNetworkDisconnected(System.currentTimeMillis(), profile)
+        if (isPartnerDisconnected) {
+            _ringStatusMessage.value = "Cannot ring $partnerDisplay while their network is disconnected."
+            _events.tryEmit("$partnerDisplay's network is disconnected. Ring Partner requires an active connection.")
+            return
+        }
         val myName = profile.displayName.ifBlank { authSession.displayName ?: "Partner" }
         val targetUid = conn.partnerUidFor(authSession.uid)
-        val partnerDisplay = conn.partnerDisplayNameFor(authSession.uid)
         viewModelScope.launch {
             _isOutgoingRinging.value = true
             _ringStatusMessage.value = if (respectPartnerMode) {
@@ -1207,6 +1363,7 @@ class CopuleConnectViewModel internal constructor(
         val evt = _incomingRingEvent.value
         _incomingRingEvent.value = null
         if (evt != null) {
+            HandledEventsTracker.markHandled(appContext, evt.id)
             val profile = (userProfileState.value as? UiState.Success)?.data
             val myName = profile?.displayName?.ifBlank { authSession.displayName ?: "Partner" } ?: "Partner"
             val reason = if (autoStopped) {
@@ -1214,6 +1371,7 @@ class CopuleConnectViewModel internal constructor(
             } else {
                 "Stopped by partner"
             }
+            chatStore.markAllPendingRingsAcknowledged(evt.connectionId)
             chatStore.markEventAcknowledged(evt.connectionId, evt.id)
             viewModelScope.launch {
                 repository.acknowledgeEvent(evt.connectionId, evt.id)
@@ -1546,6 +1704,11 @@ class CopuleConnectViewModel internal constructor(
             _events.tryEmit("Please enter transaction ID / reference.")
             return
         }
+        val cleanPhone = senderPhone.trim()
+        if (cleanPhone.length < 6) {
+            _events.tryEmit("Please enter your sender $cleanMethod phone number.")
+            return
+        }
         val profile = (userProfileState.value as? UiState.Success)?.data
         viewModelScope.launch {
             _isBusy.value = true
@@ -1657,9 +1820,198 @@ class CopuleConnectViewModel internal constructor(
         }
     }
 
+    fun claimDynamicReward(rule: DynamicRewardRule) {
+        val repo = walletRepo ?: return
+        if (_claimingRewardKey.value != null) return
+        val key = "dyn_${rule.rewardKey.ifBlank { rule.id }}"
+        val dayKey = if (rule.repeatableDaily) LocalRewardsStore.todayKey() else "once"
+        viewModelScope.launch {
+            _claimingRewardKey.value = key
+            try {
+                repo.claimRewardTransaction(
+                    uid = authSession.uid,
+                    rewardKey = key,
+                    dayKey = dayKey,
+                    coins = rule.coins.coerceIn(1, 500),
+                    expiryDays = rule.expiryDays.coerceIn(1, 365),
+                    walletFlagField = null
+                ).onSuccess { updated ->
+                    rewardsStore.syncFromRemoteWallet(updated)
+                    _events.tryEmit("Claimed +${rule.coins} Love Points (${rule.title})!")
+                }.onFailure { err ->
+                    _events.tryEmit(err.localizedMessage ?: "Reward already claimed.")
+                }
+            } finally {
+                _claimingRewardKey.value = null
+            }
+        }
+    }
+
+    fun submitBugReport(title: String, description: String) {
+        val repo = walletRepo ?: return
+        val profile = (userProfileState.value as? UiState.Success)?.data
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                repo.submitBugReport(
+                    uid = authSession.uid,
+                    userEmail = authSession.email ?: profile?.email.orEmpty(),
+                    uidNumber = profile?.uidNumber,
+                    title = title,
+                    description = description
+                ).onSuccess {
+                    _events.tryEmit("Bug report submitted to Super Admin Bug Fixer!")
+                }.onFailure { err ->
+                    _events.tryEmit(err.localizedMessage ?: "Failed to submit bug report.")
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
     fun markNotificationRead(notifId: String) {
         viewModelScope.launch {
             walletRepo?.markNotificationRead(notifId)
+        }
+    }
+
+    fun refreshEmailVerificationStatus() {
+        val user = Firebase.auth.currentUser ?: return
+        viewModelScope.launch {
+            runCatching { user.reload().await() }
+            val verified = Firebase.auth.currentUser?.isEmailVerified == true
+            _isEmailVerified.value = verified
+            if (verified) {
+                _events.tryEmit("Email verified successfully!")
+            } else {
+                _events.tryEmit("Email not verified yet. Open the link in your inbox or paste the code.")
+            }
+        }
+    }
+
+    fun sendEmailVerification() {
+        val user = Firebase.auth.currentUser ?: run {
+            _events.tryEmit("Not signed in.")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                user.sendEmailVerification().await()
+                _events.tryEmit("Verification link sent to ${user.email ?: "your email"}.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(e.localizedMessage ?: "Failed to send verification link.")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun verifyEmailWithCodeOrLink(rawInput: String) {
+        val user = Firebase.auth.currentUser ?: run {
+            _events.tryEmit("Not signed in.")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val oobCode = extractEmailOobCode(rawInput)
+                if (oobCode.isNotEmpty()) {
+                    Firebase.auth.applyActionCode(oobCode).await()
+                }
+                user.reload().await()
+                val verified = Firebase.auth.currentUser?.isEmailVerified == true
+                _isEmailVerified.value = verified
+                if (verified) {
+                    _events.tryEmit("Email verified permanently!")
+                } else {
+                    _events.tryEmit("Still unverified. Click the email link or paste a valid oobCode / URL.")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(e.localizedMessage ?: "Invalid or expired verification code.")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun updateMyProfileIdentity(
+        newName: String,
+        newAvatarBase64: String?,
+        removePhoto: Boolean
+    ) {
+        val cleanName = newName.trim().take(80)
+        if (cleanName.length < 2) {
+            _events.tryEmit("Display name must be at least 2 characters.")
+            return
+        }
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val nowMs = System.currentTimeMillis()
+                _localDisplayNameOverride.value = cleanName
+
+                Firebase.auth.currentUser?.let { fbUser ->
+                    runCatching {
+                        fbUser.updateProfile(
+                            userProfileChangeRequest { displayName = cleanName }
+                        ).await()
+                    }
+                }
+
+                if (removePhoto) {
+                    rewardsStore.updateAvatar("", nowMs)
+                    walletRepo?.updateWalletAvatar(authSession.uid, "", nowMs)
+                } else if (newAvatarBase64 != null) {
+                    rewardsStore.updateAvatar(newAvatarBase64, nowMs)
+                    walletRepo?.updateWalletAvatar(authSession.uid, newAvatarBase64, nowMs)
+                }
+
+                repository.updateUserIdentity(authSession.uid, cleanName)
+                    .onFailure { err ->
+                        _events.tryEmit(err.localizedMessage ?: "Updated locally; server name sync pending.")
+                    }
+
+                // Push updated profile photo + displayName to ALL active connected partners immediately
+                val hb = _localHeartbeat.value
+                val presence = withContext(ioDispatcher) { collector.collectLivePresence() }
+                val rewardsNow = rewardsStore.state.value
+                val activeConns = (connectionsState.value as? UiState.Success)?.data
+                    .orEmpty()
+                    .filter { it.isActive() }
+                for (conn in activeConns) {
+                    runCatching {
+                        repository.sendPresenceRelay(
+                            connection = conn,
+                            presence = presence,
+                            deviceName = hb.deviceName,
+                            deviceModel = hb.deviceModel,
+                            androidVersion = hb.androidVersion,
+                            totalScreenTimeMinutes = hb.totalScreenTimeMinutes,
+                            usedAppsCount = hb.usedAppsCount,
+                            permissionsMap = hb.permissionsGrantedMap,
+                            rewards = rewardsNow,
+                            displayName = cleanName
+                        )
+                    }
+                }
+
+                if (isSharingToPartner.value && startBackgroundService) {
+                    runCatching { PartnerSyncService.restoreLiveNotification(appContext) }
+                }
+                _events.tryEmit("Profile updated and synced to partners!")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _events.tryEmit(e.localizedMessage ?: "Failed to update profile.")
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 

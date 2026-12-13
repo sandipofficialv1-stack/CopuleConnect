@@ -925,6 +925,13 @@ test("Super Admin controls require verified adminRoles (QdWOPI7DOtR8ZHfv59Ws289M
   await assertFails(
     superAdminDb.collection("adminRoles").doc(ALICE_UID).delete()
   );
+  // Revoke ALICE_UID SUPER_ADMIN role and verify access is revoked
+  await assertSucceeds(
+    superAdminDb.collection("adminRoles").doc(ALICE_UID).update({
+      role: "SUPER_ADMIN",
+      active: false,
+    })
+  );
   await assertSucceeds(
     superAdminDb.collection("adminSessions").doc("sess_client_issued").set({
       adminUid: configuredSuperAdminUid,
@@ -943,7 +950,7 @@ test("Super Admin controls require verified adminRoles (QdWOPI7DOtR8ZHfv59Ws289M
     })
   );
 
-  // Verified Super Admin (QdWOPI7DOtR8ZHfv59Ws289MJFx1) can read own adminRoles doc and adminSessions
+  // Verified Super Admin (QdWOPI7DOtR8ZHfv59Ws289MJFx1) can read own adminRoles doc and adminSessions; revoked Alice cannot
   await assertSucceeds(superAdminDb.collection("adminRoles").doc(configuredSuperAdminUid).get());
   await assertSucceeds(superAdminDb.collection("adminSessions").doc("sess_server_issued_1").get());
   await assertFails(aliceDb.collection("adminSessions").doc("sess_server_issued_1").get());
@@ -1193,6 +1200,202 @@ test("Payments enforce bKash/Nagad only; 2-way support messages, adminDevices, a
   );
   await assertFails(superAdminDb.collection("backupRecords").doc("bkp_1").delete());
 });
+
+test("v2.4.7: Support ticket single-batch create, owner wallet debits, user version tracking, and Bug Finder / Bug Fixer rules", async () => {
+  const configuredSuperAdminUid = "QdWOPI7DOtR8ZHfv59Ws289MJFx1";
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const superAdminDb = testEnv.authenticatedContext(configuredSuperAdminUid).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("adminRoles").doc(configuredSuperAdminUid).set({
+      role: "SUPER_ADMIN",
+      active: true,
+      createdAt: pastDate(),
+    });
+    await db.collection("users").doc(ALICE_UID).set({
+      ...buildMinimalUserDoc(ALICE_UID, ALICE_CODE),
+      accountStatus: "ACTIVE",
+      appVersion: "2.4.6",
+      versionCode: 9,
+    });
+    await db.collection("wallets").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      balance: 200,
+      lovePointsExpiresAtMillis: Date.now() + 86400000,
+      accountStatus: "ACTIVE",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    });
+  });
+
+  // 1. Single-batch Support Ticket + initial message creation succeeds (existsAfter/getAfter fix)
+  const tktBatch = aliceDb.batch();
+  const tktRef = aliceDb.collection("supportTickets").doc("tkt_batch_v247");
+  tktBatch.set(tktRef, {
+    userId: ALICE_UID,
+    userEmail: "alice_uid_101@gmail.com",
+    uidNumber: null,
+    category: "GENERAL",
+    subject: "Sync question",
+    message: "How does hourly cost work?",
+    status: "OPEN",
+    adminReply: "",
+    lastSenderRole: "USER",
+    closedAtMillis: 0,
+    expiresAtMillis: 0,
+    reopenedAtMillis: 0,
+    createdAt: pastDate(500),
+    updatedAt: pastDate(500),
+  });
+  tktBatch.set(tktRef.collection("messages").doc("msg_init_1"), {
+    senderUid: ALICE_UID,
+    senderRole: "USER",
+    senderName: "alice_uid_101",
+    text: "How does hourly cost work?",
+    createdAt: pastDate(500),
+  });
+  await assertSucceeds(tktBatch.commit());
+
+  // Unrelated Bob cannot batch-inject a USER message onto Alice's new ticket
+  const badTktBatch = bobDb.batch();
+  badTktBatch.set(bobDb.collection("supportTickets").doc("tkt_bob_hijack"), {
+    userId: ALICE_UID,
+    subject: "Spoof",
+    message: "Spoof",
+    status: "OPEN",
+    createdAt: pastDate(400),
+    updatedAt: pastDate(400),
+  });
+  badTktBatch.set(bobDb.collection("supportTickets").doc("tkt_bob_hijack").collection("messages").doc("msg_1"), {
+    senderUid: BOB_UID,
+    senderRole: "USER",
+    text: "Hijack",
+    createdAt: pastDate(400),
+  });
+  await assertFails(badTktBatch.commit());
+
+  // 2. Owner can update appVersion and versionCode on /users/{uid}, but cannot tamper with ban/status
+  const userSnap = await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).get());
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      email: "alice_uid_101@gmail.com",
+      connectionCode: ALICE_CODE,
+      appVersion: "2.4.7",
+      versionCode: 10,
+      accountStatus: "ACTIVE",
+      createdAt: userSnap.data().createdAt,
+      updatedAt: pastDate(300),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      connectionCode: ALICE_CODE,
+      accountStatus: "SUSPENDED",
+      createdAt: userSnap.data().createdAt,
+      updatedAt: pastDate(250),
+    })
+  );
+
+  // 3. Owner bounded wallet debit for MESSAGE_COST (-5 LP) and HOURLY_PARTNER_USAGE (-1/-2 LP)
+  await assertSucceeds(
+    aliceDb.collection("wallets").doc(ALICE_UID).update({
+      userId: ALICE_UID,
+      balance: 195,
+      updatedAt: pastDate(200),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("walletTransactions").doc("tx_msg_cost_1").set({
+      userId: ALICE_UID,
+      delta: -5,
+      balanceBefore: 200,
+      balanceAfter: 195,
+      source: "MESSAGE_COST",
+      reason: "Sent message to partner",
+      idempotencyKey: "msg_1",
+      createdAt: pastDate(200),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("walletTransactions").doc("tx_hourly_1").set({
+      userId: ALICE_UID,
+      delta: -1,
+      balanceBefore: 195,
+      balanceAfter: 194,
+      source: "HOURLY_PARTNER_USAGE",
+      reason: "Hourly active partner fee (30 LP/day)",
+      idempotencyKey: "hourly_1",
+      createdAt: pastDate(180),
+    })
+  );
+  // Over-debit (> 100) or non-allowlisted source fails
+  await assertFails(
+    aliceDb.collection("wallets").doc(ALICE_UID).update({
+      userId: ALICE_UID,
+      balance: 90,
+      updatedAt: pastDate(150),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("walletTransactions").doc("tx_bad_debit_1").set({
+      userId: ALICE_UID,
+      delta: -5,
+      balanceBefore: 54,
+      balanceAfter: 49,
+      source: "CLIENT_FORGED_DEBIT",
+      reason: "Spoof",
+      idempotencyKey: "bad_1",
+      createdAt: pastDate(150),
+    })
+  );
+
+  // 4. Bug Reports: owner submits OPEN with 0 coins; cannot spoof status/reward; Super Admin updates & lists
+  await assertSucceeds(
+    aliceDb.collection("bugReports").doc("bug_alice_1").set({
+      userId: ALICE_UID,
+      userEmail: "alice_uid_101@gmail.com",
+      uidNumber: null,
+      appVersion: "2.4.7",
+      title: "Ring icon overlap on small screen",
+      description: "On compact display, the label wraps slightly.",
+      status: "OPEN",
+      adminNote: "",
+      rewardCoinsGranted: 0,
+      createdAt: pastDate(120),
+      updatedAt: pastDate(120),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("bugReports").doc("bug_spoof_reward").set({
+      userId: ALICE_UID,
+      appVersion: "2.4.7",
+      title: "Fake bug",
+      description: "Give me coins",
+      status: "FIXED",
+      rewardCoinsGranted: 500,
+      createdAt: pastDate(100),
+      updatedAt: pastDate(100),
+    })
+  );
+  await assertFails(bobDb.collection("bugReports").where("userId", "==", ALICE_UID).get());
+  await assertSucceeds(aliceDb.collection("bugReports").where("userId", "==", ALICE_UID).get());
+  await assertSucceeds(
+    superAdminDb.collection("bugReports").doc("bug_alice_1").update({
+      status: "FIXED",
+      adminNote: "Fixed in v2.4.8",
+      rewardCoinsGranted: 25,
+      updatedAt: pastDate(50),
+    })
+  );
+});
+
+
 
 
 

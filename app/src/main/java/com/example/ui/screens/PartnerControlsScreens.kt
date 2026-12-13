@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
+import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.provider.Settings
 import android.text.format.Formatter
 import android.widget.MediaController
 import android.widget.VideoView
@@ -69,11 +72,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -86,6 +91,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -116,6 +124,7 @@ import com.example.ui.components.InsufficientLovePointsGate
 import com.example.ui.components.NoPartnerConnectedCard
 import com.example.ui.components.OutlinedRoseButton
 import com.example.ui.components.PillTone
+import com.example.ui.components.PremiumAvatarCircle
 import com.example.ui.components.PremiumIconBadge
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.BgDeep
@@ -127,12 +136,15 @@ import com.example.ui.theme.DividerWine
 import com.example.ui.theme.PinkMutedFill
 import com.example.ui.theme.PinkPrimary
 import com.example.ui.theme.RedAlert
+import com.example.ui.theme.RedPillBg
+import com.example.ui.theme.RedPillBorder
 import com.example.ui.theme.RoseLabel
 import com.example.ui.theme.RoseMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.FileViewerState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -1437,7 +1449,19 @@ fun RingPartnerScreen(
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
     val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
-    var respectPartnerMode by rememberSaveable { mutableStateOf(false) }
+    var respectPartnerMode by rememberSaveable { mutableStateOf(true) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(activeConnection?.id, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(4_000L)
+                nowMs = System.currentTimeMillis()
+            }
+        }
+    }
+    val isPartnerDisconnected = activeConnection != null &&
+        (partnerProfile == null || partnerProfile.isNetworkDisconnected(nowMs, myProfile))
     val ringHistory = remember(eventHistory, activeConnection?.id) {
         eventHistory.filter { evt ->
             (activeConnection == null || evt.connectionId == activeConnection.id) &&
@@ -1472,10 +1496,15 @@ fun RingPartnerScreen(
                     StatusPill(
                         text = when {
                             isRinging -> "Ringing..."
+                            isPartnerDisconnected -> "Disconnected"
                             cooldownSeconds > 0 -> "Cooldown ${cooldownSeconds}s"
                             else -> "Ready"
                         },
-                        tone = if (isRinging) PillTone.AMBER else if (cooldownSeconds > 0) PillTone.RED else PillTone.GREEN
+                        tone = when {
+                            isRinging -> PillTone.AMBER
+                            isPartnerDisconnected || cooldownSeconds > 0 -> PillTone.RED
+                            else -> PillTone.GREEN
+                        }
                     )
                 }
 
@@ -1545,6 +1574,14 @@ fun RingPartnerScreen(
                     )
                 }
 
+                if (isPartnerDisconnected && !isRinging) {
+                    Text(
+                        text = "${partnerName ?: "Partner"}'s network is currently disconnected. Ring Partner becomes available as soon as they reconnect.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RedAlert
+                    )
+                }
+
                 if (isRinging) {
                     OutlinedRoseButton(
                         text = "Stop Ring",
@@ -1556,8 +1593,14 @@ fun RingPartnerScreen(
                     )
                 } else {
                     GradientPinkButton(
-                        text = if (partnerName != null) "Ring $partnerName Now" else "Ring Partner Now",
-                        enabled = activeConnection != null && cooldownSeconds == 0,
+                        text = if (isPartnerDisconnected) {
+                            "Partner Network Disconnected"
+                        } else if (partnerName != null) {
+                            "Ring $partnerName Now"
+                        } else {
+                            "Ring Partner Now"
+                        },
+                        enabled = activeConnection != null && cooldownSeconds == 0 && !isPartnerDisconnected,
                         onClick = { onTriggerRing(respectPartnerMode) },
                         testTag = "ring_partner_now_btn"
                     )
@@ -1636,6 +1679,44 @@ fun NudgeScreen(
                 )
             }
 
+            val context = LocalContext.current
+            if (!Settings.canDrawOverlays(context)) {
+                CopuleCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Display Over Other Apps",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Enable Display over other apps on this device so incoming Nudges float over any app without needing notification banners.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                    OutlinedRoseButton(
+                        text = "Allow Floating Nudge Overlay",
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}")
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        },
+                        testTag = "nudge_enable_overlay_btn"
+                    )
+                }
+            }
+
             PartnerActionHistoryCard(
                 title = "Nudge History",
                 emptyText = "Sent and received nudge messages appear here.",
@@ -1662,6 +1743,8 @@ fun MessagesScreen(
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    val myCoins = myProfile?.lovePoints ?: 0
+    val hasEnoughCoinsForMsg = myCoins >= 7
     var draft by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
     val imeVisible = WindowInsets.isImeVisible
@@ -1703,6 +1786,51 @@ fun MessagesScreen(
             .fillMaxSize()
             .imePadding()
     ) {
+        Surface(
+            color = if (hasEnoughCoinsForMsg) BgSurface else RedPillBg,
+            border = BorderStroke(1.dp, if (hasEnoughCoinsForMsg) BorderRose else RedPillBorder),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PremiumAvatarCircle(
+                    size = 38.dp,
+                    avatarBase64 = partnerProfile?.avatarBase64.orEmpty(),
+                    showOnlineDot = true,
+                    isOnline = partnerProfile?.onlineStatus == "ONLINE",
+                    contentDescription = partnerName
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = if (hasEnoughCoinsForMsg) {
+                            "7 Love Points / message • Balance: $myCoins LP"
+                        } else {
+                            "Need 7 LP to send messages (Balance: $myCoins LP)"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (hasEnoughCoinsForMsg) TextSecondary else RedAlert
+                    )
+                    Text(
+                        text = "Private disappearing space: chats auto-delete after 24 hours",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PinkPrimary.copy(alpha = 0.88f)
+                    )
+                }
+                if (!hasEnoughCoinsForMsg) {
+                    TextButton(onClick = onOpenRewards, modifier = Modifier.testTag("messages_get_rewards_btn")) {
+                        Text("Earn LP", color = PinkPrimary, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
         if (messages.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -1719,7 +1847,7 @@ fun MessagesScreen(
                         modifier = Modifier.align(Alignment.CenterHorizontally)
                     )
                     Text(
-                        text = "Start a direct conversation with $partnerName.",
+                        text = "Start a private conversation with $partnerName. Messages automatically disappear from both devices and servers after 24 hours.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = RoseMuted,
                         modifier = Modifier.align(Alignment.CenterHorizontally)
@@ -1816,22 +1944,22 @@ fun MessagesScreen(
             IconButton(
                 onClick = {
                     val trimmed = draft.trim()
-                    if (trimmed.isNotEmpty()) {
+                    if (trimmed.isNotEmpty() && hasEnoughCoinsForMsg) {
                         onSendMessage(trimmed)
                         draft = ""
                     }
                 },
-                enabled = draft.isNotBlank(),
+                enabled = draft.isNotBlank() && hasEnoughCoinsForMsg,
                 modifier = Modifier
                     .size(48.dp)
                     .clip(CircleShape)
-                    .background(if (draft.isNotBlank()) PinkPrimary else BgSurfaceElevated)
+                    .background(if (draft.isNotBlank() && hasEnoughCoinsForMsg) PinkPrimary else BgSurfaceElevated)
                     .testTag("send_message_btn")
             ) {
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.Send,
                     contentDescription = "Send Message",
-                    tint = if (draft.isNotBlank()) Color.White else RoseMuted,
+                    tint = if (draft.isNotBlank() && hasEnoughCoinsForMsg) Color.White else RoseMuted,
                     modifier = Modifier.size(20.dp)
                 )
             }

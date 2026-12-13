@@ -8,8 +8,10 @@ import androidx.core.app.RemoteInput
 import com.example.R
 import com.example.data.CopuleConnectRepository
 import com.example.data.LocalChatStore
+import com.example.data.LocalRewardsStore
 import com.example.data.PartnerConnection
 import com.example.data.PartnerMessage
+import com.example.data.WalletAndRewardsRepository
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -23,6 +25,7 @@ import kotlinx.coroutines.tasks.await
 
 class MessageReplyReceiver : BroadcastReceiver() {
     companion object {
+        private const val QUICK_REPLY_COST_LP = 7
         const val ACTION_DIRECT_REPLY = "com.sandip.copuleconnect.ACTION_DIRECT_REPLY_MESSAGE"
         const val KEY_TEXT_REPLY = "key_copule_message_reply"
         const val EXTRA_CONNECTION_ID = "extra_connection_id"
@@ -63,7 +66,21 @@ class MessageReplyReceiver : BroadcastReceiver() {
                 val dbId = appCtx.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(dbId)
                 val repo = CopuleConnectRepository(db)
+                val walletRepo = WalletAndRewardsRepository(db) { currentUser.uid }
+                val rewardsStore = LocalRewardsStore.get(appCtx, currentUser.uid)
                 val chatStore = LocalChatStore.get(appCtx, currentUser.uid)
+                chatStore.pruneExpiredMessages(connectionId)
+
+                val rewards = rewardsStore.state.value
+                if (!rewards.hasActiveLovePoints() || rewards.lovePoints < QUICK_REPLY_COST_LP) {
+                    PartnerNotificationHelper(appCtx).showNotification(
+                        title = "Message Not Sent ($partnerName)",
+                        body = "Need $QUICK_REPLY_COST_LP Love Points to send messages (Balance: ${rewards.lovePoints} LP).",
+                        channelId = PartnerNotificationHelper.CHANNEL_MESSAGES,
+                        id = notificationId
+                    )
+                    return@launch
+                }
 
                 val myName = try {
                     db.collection("users").document(currentUser.uid).get().await()
@@ -82,7 +99,6 @@ class MessageReplyReceiver : BroadcastReceiver() {
                     memberUids = memberUids
                 )
 
-                // Save & mark unread incoming messages as read since the user replied
                 val unreadSnap = db.collection("connections").document(connectionId)
                     .collection("messages")
                     .whereArrayContains("memberUids", currentUser.uid)
@@ -103,9 +119,35 @@ class MessageReplyReceiver : BroadcastReceiver() {
                     }
                 }
 
-                repo.sendMessage(activeConn, myName, replyText).onSuccess { sent ->
-                    chatStore.upsertMessages(connectionId, listOf(sent))
+                val localDebit = rewardsStore.debitPoints(QUICK_REPLY_COST_LP)
+                if (localDebit.isFailure) {
+                    PartnerNotificationHelper(appCtx).showNotification(
+                        title = "Message Not Sent ($partnerName)",
+                        body = "Insufficient Love Points ($QUICK_REPLY_COST_LP LP required per message).",
+                        channelId = PartnerNotificationHelper.CHANNEL_MESSAGES,
+                        id = notificationId
+                    )
+                    return@launch
                 }
+
+                repo.sendMessage(activeConn, myName, replyText)
+                    .onSuccess { sent ->
+                        chatStore.upsertMessages(connectionId, listOf(sent))
+                        walletRepo.debitLovePoints(
+                            uid = currentUser.uid,
+                            amount = QUICK_REPLY_COST_LP,
+                            source = "MESSAGE_COST",
+                            reason = "Quick reply to $partnerName",
+                            idempotencyKey = "msg_${sent.id}"
+                        ).onSuccess { updated ->
+                            rewardsStore.syncFromRemoteWallet(updated)
+                        }
+                    }
+                    .onFailure {
+                        rewardsStore.refundPointsLocally(QUICK_REPLY_COST_LP)
+                    }
+
+                repo.cleanupExpiredMessages(connectionId)
 
                 try {
                     NotificationManagerCompat.from(appCtx).cancel(notificationId)

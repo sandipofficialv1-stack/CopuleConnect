@@ -16,8 +16,8 @@ android {
     applicationId = "com.sandip.copuleconnect"
     minSdk = 24
     targetSdk = 36
-    versionCode = 9
-    versionName = "2.1.3"
+    versionCode = 14
+    versionName = "2.8.9"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -114,6 +114,7 @@ dependencies {
   implementation(libs.androidx.credentials)
   implementation(libs.androidx.credentials.play.services)
   implementation(libs.googleid)
+  implementation(libs.facebook.login)
   // implementation(libs.firebase.appcheck.recaptcha)
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)

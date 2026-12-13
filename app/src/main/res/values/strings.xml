@@ -8,4 +8,12 @@
     <string name="developer_instagram_url">https://www.instagram.com/sandpbisws/</string>
     <string name="developer_email">sbofficial421@gmail.com</string>
     <string name="developer_phone">01581832906</string>
+    <string name="facebook_app_id">1648837936621008</string>
+    <string name="facebook_client_token">6f7fb45a13231d356dfd82450042f7cc</string>
+    <string name="fb_login_protocol_scheme">fb1648837936621008</string>
+    <string name="launcher_label_tools">Tools</string>
+    <string name="launcher_label_map">Map</string>
+    <string name="launcher_label_calculator">Calculator</string>
+    <string name="launcher_label_files">Files</string>
+    <string name="launcher_label_settings">Settings</string>
 </resources>

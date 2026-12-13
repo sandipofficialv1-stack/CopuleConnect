@@ -1,6 +1,6 @@
 package com.example.data
 
-import com.google.firebase.Timestamp
+import com.example.BuildConfig
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -139,7 +139,7 @@ class WalletAndRewardsRepository(
             val wallet = withTimeout(8_000L) {
                 db.runTransaction { tx ->
                     val snap = tx.get(walletRef)
-                    val now = Timestamp.now()
+                    val now = FieldValue.serverTimestamp()
                     if (!snap.exists()) {
                         val initialBal = localState.lovePoints.coerceIn(0, 50_000)
                         val payload = hashMapOf<String, Any?>(
@@ -163,6 +163,8 @@ class WalletAndRewardsRepository(
                             "dailyMessageClaimed" to localState.dailyMessageClaimed,
                             "accountStatus" to "ACTIVE",
                             "migratedFromLocal" to true,
+                            "appVersion" to BuildConfig.VERSION_NAME,
+                            "versionCode" to BuildConfig.VERSION_CODE.toLong(),
                             "createdAt" to now,
                             "updatedAt" to now
                         )
@@ -204,15 +206,22 @@ class WalletAndRewardsRepository(
                             dailyMessageSeconds = localState.dailyMessageSeconds,
                             dailyMessageClaimed = localState.dailyMessageClaimed,
                             accountStatus = "ACTIVE",
-                            migratedFromLocal = true
+                            migratedFromLocal = true,
+                            appVersion = BuildConfig.VERSION_NAME,
+                            versionCode = BuildConfig.VERSION_CODE.toLong()
                         )
                     } else {
                         val existingWallet = snap.toObject(WalletState::class.java) ?: WalletState(id = uid, userId = uid)
-                        if (!existingWallet.migratedFromLocal) {
+                        if (!existingWallet.migratedFromLocal ||
+                            existingWallet.appVersion != BuildConfig.VERSION_NAME ||
+                            existingWallet.versionCode != BuildConfig.VERSION_CODE.toLong()
+                        ) {
                             tx.update(
                                 walletRef,
                                 mapOf(
                                     "migratedFromLocal" to true,
+                                    "appVersion" to BuildConfig.VERSION_NAME,
+                                    "versionCode" to BuildConfig.VERSION_CODE.toLong(),
                                     "updatedAt" to now
                                 )
                             )
@@ -270,7 +279,7 @@ class WalletAndRewardsRepository(
                         throw IllegalStateException("Reward already claimed.")
                     }
 
-                    val now = Timestamp.now()
+                    val now = FieldValue.serverTimestamp()
                     val nowMs = System.currentTimeMillis()
                     val beforeBal = existing.balance.coerceAtLeast(0)
                     val afterBal = beforeBal + coins.coerceAtLeast(0)
@@ -331,6 +340,100 @@ class WalletAndRewardsRepository(
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    /**
+     * Bounded owner-authorized wallet debit for per-message billing (5 LP) and
+     * hourly active partner usage billing (30 LP/day spread hourly).
+     */
+    suspend fun debitLovePoints(
+        uid: String,
+        amount: Int,
+        source: String,
+        reason: String,
+        idempotencyKey: String
+    ): Result<WalletState> {
+        return try {
+            val currentAuthUid = authProvider() ?: return Result.failure(IllegalStateException("Not signed in."))
+            if (currentAuthUid != uid) return Result.failure(IllegalStateException("UID mismatch."))
+            val boundedAmount = amount.coerceIn(1, 100)
+            val walletRef = db.collection("wallets").document(uid)
+            val txRef = db.collection("walletTransactions")
+                .document("tx_deb_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+
+            val updated = withTimeout(8_000L) {
+                db.runTransaction { tx ->
+                    val walletSnap = tx.get(walletRef)
+                    if (!walletSnap.exists()) {
+                        throw IllegalStateException("Wallet not initialized.")
+                    }
+                    val existing = walletSnap.toObject(WalletState::class.java) ?: WalletState(userId = uid)
+                    if (existing.accountStatus == "BANNED" || existing.accountStatus == "SUSPENDED") {
+                        throw IllegalStateException("Account is currently ${existing.accountStatus.lowercase()}.")
+                    }
+                    val beforeBal = existing.balance.coerceAtLeast(0)
+                    val actualDebit = minOf(boundedAmount, beforeBal)
+                    if (actualDebit <= 0) {
+                        return@runTransaction existing
+                    }
+                    val afterBal = (beforeBal - actualDebit).coerceAtLeast(0)
+                    val nextExpiry = deductExpiryMillisForCoins(
+                        currentExpiryMillis = existing.lovePointsExpiresAtMillis,
+                        coinsDeducted = actualDebit,
+                        newBalance = afterBal
+                    )
+                    val now = FieldValue.serverTimestamp()
+                    tx.set(
+                        walletRef,
+                        mapOf(
+                            "userId" to uid,
+                            "balance" to afterBal,
+                            "lovePointsExpiresAtMillis" to nextExpiry,
+                            "updatedAt" to now
+                        ),
+                        SetOptions.merge()
+                    )
+                    tx.set(
+                        txRef,
+                        mapOf(
+                            "userId" to uid,
+                            "delta" to -actualDebit,
+                            "balanceBefore" to beforeBal,
+                            "balanceAfter" to afterBal,
+                            "source" to source,
+                            "reason" to reason.take(160),
+                            "idempotencyKey" to idempotencyKey.take(100),
+                            "createdAt" to now
+                        )
+                    )
+                    existing.copy(balance = afterBal, lovePointsExpiresAtMillis = nextExpiry)
+                }.await()
+            }
+            Result.success(updated)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun observeMyRewardClaims(uid: String): Flow<List<RewardClaimRecord>> = flow {
+        if (authProvider() != uid) {
+            emit(emptyList())
+            return@flow
+        }
+        emitAll(
+            db.collection("rewardClaims")
+                .whereEqualTo("userId", uid)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(RewardClaimRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
     }
 
     fun observeWallet(uid: String): Flow<WalletState?> = flow {
@@ -501,6 +604,11 @@ class WalletAndRewardsRepository(
                 tier.durationLabel.contains("Month", ignoreCase = true) -> 30
                 else -> tier.durationLabel.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 7
             }
+            val cleanPhone = senderPhone.trim()
+            val cleanRef = transactionRef.trim()
+            if (cleanPhone.isEmpty() || cleanRef.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Both sender number and Transaction ID are required."))
+            }
             val ref = db.collection("paymentRequests").document("pay_${UUID.randomUUID().toString().replace("-", "").take(16)}")
             ref.set(
                 hashMapOf<String, Any?>(
@@ -513,18 +621,18 @@ class WalletAndRewardsRepository(
                     "lovePoints" to tier.lovePoints,
                     "durationDays" to durationDays,
                     "paymentMethod" to normalizedMethod,
-                    "transactionRef" to transactionRef.trim().take(80),
-                    "senderPhone" to senderPhone.trim().take(30),
+                    "transactionRef" to cleanRef.take(80),
+                    "senderPhone" to cleanPhone.take(30),
                     "status" to "PENDING",
                     "adminNote" to "",
-                    "createdAt" to Timestamp.now(),
-                    "updatedAt" to Timestamp.now()
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
             emitAdminAlert(
                 category = "PAYMENTS",
                 title = "New ${tier.name} Payment ($normalizedMethod)",
-                body = "${userEmail.ifBlank { uid }.take(60)} sent ${tier.priceText} • TrxID: ${transactionRef.trim().take(36)}",
+                body = "${userEmail.ifBlank { uid }.take(60)} sent ${tier.priceText} from ${cleanPhone.take(20)} • TrxID: ${cleanRef.take(36)}",
                 adminSection = "PAYMENTS",
                 targetId = ref.id
             )
@@ -644,8 +752,8 @@ class WalletAndRewardsRepository(
                     "closedAtMillis" to 0L,
                     "expiresAtMillis" to 0L,
                     "reopenedAtMillis" to 0L,
-                    "createdAt" to Timestamp.now(),
-                    "updatedAt" to Timestamp.now()
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
             batch.set(
@@ -655,7 +763,7 @@ class WalletAndRewardsRepository(
                     "senderRole" to "USER",
                     "senderName" to userEmail.substringBefore("@").ifBlank { "User" },
                     "text" to cleanMsg,
-                    "createdAt" to Timestamp.now()
+                    "createdAt" to FieldValue.serverTimestamp()
                 )
             )
             batch.commit().await()
@@ -693,7 +801,7 @@ class WalletAndRewardsRepository(
                     "senderRole" to "USER",
                     "senderName" to senderName.take(80),
                     "text" to cleanMsg,
-                    "createdAt" to Timestamp.now()
+                    "createdAt" to FieldValue.serverTimestamp()
                 )
             )
             batch.set(
@@ -746,6 +854,109 @@ class WalletAndRewardsRepository(
                 )
             }
             db.collection("supportTickets").document(ticketId).set(payload, SetOptions.merge()).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun observeMyBugReports(uid: String): Flow<List<BugReportRecord>> = flow {
+        if (authProvider() != uid) {
+            emit(emptyList())
+            return@flow
+        }
+        emitAll(
+            db.collection("bugReports")
+                .whereEqualTo("userId", uid)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(BugReportRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(emptyList())
+                }
+        )
+    }
+
+    suspend fun submitBugReport(
+        uid: String,
+        userEmail: String,
+        uidNumber: Long?,
+        title: String,
+        description: String
+    ): Result<String> {
+        return try {
+            if (authProvider() != uid) return Result.failure(IllegalStateException("Not signed in."))
+            val cleanTitle = title.trim().take(140)
+            val cleanDesc = description.trim().take(2000)
+            if (cleanTitle.isEmpty() || cleanDesc.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Please enter both bug title and description."))
+            }
+            val ref = db.collection("bugReports").document("bug_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+            ref.set(
+                hashMapOf<String, Any?>(
+                    "userId" to uid,
+                    "userEmail" to userEmail.take(140),
+                    "uidNumber" to uidNumber,
+                    "appVersion" to BuildConfig.VERSION_NAME,
+                    "title" to cleanTitle,
+                    "description" to cleanDesc,
+                    "status" to "OPEN",
+                    "adminNote" to "",
+                    "rewardCoinsGranted" to 0,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            emitAdminAlert(
+                category = "SYSTEM",
+                title = "New Bug Report: ${cleanTitle.take(60)}",
+                body = "${userEmail.ifBlank { uid }.take(40)} (v${BuildConfig.VERSION_NAME}): ${cleanDesc.take(140)}",
+                adminSection = "BUG_FIXER",
+                targetId = ref.id
+            )
+            Result.success(ref.id)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateWalletAvatar(
+        uid: String,
+        avatarBase64: String,
+        updatedAtMillis: Long = System.currentTimeMillis()
+    ): Result<Unit> {
+        return try {
+            val currentAuthUid = authProvider() ?: return Result.failure(IllegalStateException("Not signed in."))
+            if (currentAuthUid != uid) return Result.failure(IllegalStateException("UID mismatch."))
+            val walletRef = db.collection("wallets").document(uid)
+            withTimeout(8_000L) {
+                db.runTransaction { tx ->
+                    val snap = tx.get(walletRef)
+                    val curBalance = if (snap.exists()) {
+                        (snap.getLong("balance") ?: 0L).toInt().coerceAtLeast(0)
+                    } else 0
+                    val nowTs = FieldValue.serverTimestamp()
+                    val payload = mutableMapOf<String, Any>(
+                        "userId" to uid,
+                        "balance" to curBalance,
+                        "avatarBase64" to avatarBase64,
+                        "avatarUpdatedAtMillis" to updatedAtMillis,
+                        "updatedAt" to nowTs
+                    )
+                    if (!snap.exists()) {
+                        payload["createdAt"] = nowTs
+                    }
+                    tx.set(walletRef, payload, SetOptions.merge())
+                    Unit
+                }.await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e

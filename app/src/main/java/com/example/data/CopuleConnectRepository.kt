@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import android.util.Log
+import com.example.BuildConfig
 import com.example.R
 import com.example.device.AppForegroundTracker
 import com.example.device.HeartbeatSnapshot
@@ -30,7 +31,9 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.security.SecureRandom
+import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 object ConnectionLog {
     const val TAG = "CoupleConnectConnection"
@@ -450,6 +453,8 @@ class CopuleConnectRepository private constructor(
                     "displayName" to safeName,
                     "email" to safeEmail,
                     "connectionCode" to code,
+                    "appVersion" to BuildConfig.VERSION_NAME,
+                    "versionCode" to BuildConfig.VERSION_CODE.toLong(),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
@@ -491,7 +496,8 @@ class CopuleConnectRepository private constructor(
                 val raw = snap.data
                 val minimalKeys = setOf(
                     "userId", "displayName", "email", "connectionCode",
-                    "uidNumber", "accountStatus", "createdAt", "updatedAt"
+                    "uidNumber", "accountStatus", "appVersion", "versionCode",
+                    "banReason", "banExpiresAtMillis", "createdAt", "updatedAt"
                 )
                 val hasLegacyExtraFields = raw.keys.any { it !in minimalKeys }
                 if (hasLegacyExtraFields) {
@@ -503,6 +509,10 @@ class CopuleConnectRepository private constructor(
                 val existingCode = (raw["connectionCode"] as? String).orEmpty()
                 val existingUidNumber = (raw["uidNumber"] as? Number)?.toLong()?.takeIf { it >= 100_000L }
                 val existingAccountStatus = (raw["accountStatus"] as? String)?.takeIf { it.isNotBlank() } ?: "ACTIVE"
+                val existingAppVersion = (raw["appVersion"] as? String).orEmpty()
+                val existingVersionCode = (raw["versionCode"] as? Number)?.toLong() ?: 0L
+                val existingBanReason = raw["banReason"] as? String
+                val existingBanExpires = (raw["banExpiresAtMillis"] as? Number)?.toLong()
                 val existingCreatedAt = raw["createdAt"] as? Timestamp
 
                 val effectiveCode = existingCode.takeIf { codeRegex.matches(it) } ?: generateConnectionCode()
@@ -514,6 +524,8 @@ class CopuleConnectRepository private constructor(
                     existingDisplayName != effectiveDisplayName ||
                     existingEmail != effectiveEmail ||
                     existingCode != effectiveCode ||
+                    existingAppVersion != BuildConfig.VERSION_NAME ||
+                    existingVersionCode != BuildConfig.VERSION_CODE.toLong() ||
                     existingCreatedAt == null
 
                 val codeSnap = withBoundedTimeout(
@@ -551,11 +563,15 @@ class CopuleConnectRepository private constructor(
                             "displayName" to effectiveDisplayName,
                             "email" to effectiveEmail,
                             "connectionCode" to effectiveCode,
+                            "appVersion" to BuildConfig.VERSION_NAME,
+                            "versionCode" to BuildConfig.VERSION_CODE.toLong(),
                             "createdAt" to (existingCreatedAt ?: FieldValue.serverTimestamp()),
                             "updatedAt" to FieldValue.serverTimestamp()
                         ).apply {
                             if (existingUidNumber != null) put("uidNumber", existingUidNumber)
                             if (raw.containsKey("accountStatus")) put("accountStatus", existingAccountStatus)
+                            if (raw.containsKey("banReason")) put("banReason", existingBanReason)
+                            if (raw.containsKey("banExpiresAtMillis")) put("banExpiresAtMillis", existingBanExpires)
                         }
                     } else null
 
@@ -656,11 +672,14 @@ class CopuleConnectRepository private constructor(
             id = uid,
             userId = uid,
             displayName = displayName,
+            avatarBase64 = rewards.avatarBase64,
             email = email,
             signInMethod = signInMethod,
             connectionCode = connectionCode,
             uidNumber = uidNumber,
             accountStatus = accountStatus,
+            appVersion = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE.toLong(),
             lovePoints = rewards.lovePoints,
             lovePointsExpiresAtMillis = rewards.lovePointsExpiresAtMillis,
             starterClaimed = rewards.starterClaimed,
@@ -1189,6 +1208,93 @@ class CopuleConnectRepository private constructor(
         }
     }
 
+    suspend fun updateUserIdentity(
+        uid: String,
+        newDisplayName: String
+    ): Result<Unit> {
+        return try {
+            val currentAuthUid = requireUserId()
+            if (currentAuthUid != uid) {
+                return Result.failure(IllegalStateException("UID mismatch."))
+            }
+            val cleanName = newDisplayName.trim().take(80)
+            if (cleanName.length < 2) {
+                return Result.failure(IllegalArgumentException("Name must be at least 2 characters."))
+            }
+            val firestore = requireFirestore()
+            val userSnap = firestore.collection("users").document(uid).get().await()
+            val connCode = userSnap.getString("connectionCode")?.trim().orEmpty()
+            val existingCreatedAt = userSnap.getTimestamp("createdAt")
+            val existingEmail = userSnap.getString("email")
+            val existingUidNum = userSnap.getLong("uidNumber")
+            val existingStatus = userSnap.getString("accountStatus") ?: "ACTIVE"
+
+            val userUpdates = mutableMapOf<String, Any?>(
+                "userId" to uid,
+                "displayName" to cleanName,
+                "connectionCode" to connCode,
+                "accountStatus" to existingStatus,
+                "appVersion" to BuildConfig.VERSION_NAME,
+                "versionCode" to BuildConfig.VERSION_CODE.toLong(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            if (!existingEmail.isNullOrBlank()) userUpdates["email"] = existingEmail
+            if (existingUidNum != null) userUpdates["uidNumber"] = existingUidNum
+            userUpdates["createdAt"] = existingCreatedAt ?: FieldValue.serverTimestamp()
+
+            if (userSnap.exists()) {
+                firestore.collection("users").document(uid).update(userUpdates.filterValues { it != null }).await()
+            }
+
+            if (connCode.isNotBlank()) {
+                runCatching {
+                    val codeRef = firestore.collection("connectionCodes").document(connCode)
+                    val codeSnap = codeRef.get().await()
+                    if (codeSnap.exists() && codeSnap.getString("ownerUid") == uid) {
+                        val codePayload = mutableMapOf<String, Any?>(
+                            "code" to connCode,
+                            "ownerUid" to uid,
+                            "ownerName" to cleanName,
+                            "activeOwnerCount" to (codeSnap.getLong("activeOwnerCount") ?: 0L),
+                            "activeOwnerInitiatorUid" to codeSnap.getString("activeOwnerInitiatorUid"),
+                            "createdAt" to (codeSnap.getTimestamp("createdAt") ?: FieldValue.serverTimestamp()),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                        codeRef.set(codePayload).await()
+                    }
+                }
+            }
+
+            val connsSnap = firestore.collection("connections")
+                .whereArrayContains("memberUids", uid)
+                .get()
+                .await()
+            for (doc in connsSnap.documents) {
+                val initUid = doc.getString("initiatorUid") ?: ""
+                val ownUid = doc.getString("ownerUid") ?: ""
+                val field = when (uid) {
+                    initUid -> "initiatorName"
+                    ownUid -> "ownerName"
+                    else -> null
+                } ?: continue
+                runCatching {
+                    doc.reference.update(
+                        mapOf(
+                            field to cleanName,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            errorReporter(e, OperationType.UPDATE, "users/$uid")
+            Result.failure(e)
+        }
+    }
+
     suspend fun requestDisconnect(connection: PartnerConnection, senderName: String): Result<Unit> {
         return try {
             val uid = requireUserId()
@@ -1472,7 +1578,8 @@ class CopuleConnectRepository private constructor(
         totalScreenTimeMinutes: Int,
         usedAppsCount: Int,
         permissionsMap: Map<String, Boolean>,
-        rewards: LocalRewardsState
+        rewards: LocalRewardsState,
+        displayName: String = ""
     ): Result<Unit> {
         if (FirestoreQuotaGuard.isWriteCoolingDown()) {
             return Result.failure(IllegalStateException("Database quota cooldown active."))
@@ -1489,7 +1596,8 @@ class CopuleConnectRepository private constructor(
                 totalScreenTimeMinutes = totalScreenTimeMinutes,
                 usedAppsCount = usedAppsCount,
                 permissionsMap = permissionsMap,
-                rewards = rewards
+                rewards = rewards,
+                displayName = displayName
             )
             val firestore = requireFirestore()
             val ref = firestore.collection("connections").document(connection.id)
@@ -1644,7 +1752,7 @@ class CopuleConnectRepository private constructor(
         }
     }
 
-    // --- Ephemeral Messages Channel (Stored locally on device; deleted from Firestore on delivery/read) ---
+    // --- Ephemeral 24-Hour Disappearing Messages Channel (Auto-purged from device & Firestore after 24h) ---
 
     fun observeMessages(connectionId: String, userId: String): Flow<List<PartnerMessage>> = flow {
         val uid = authProvider()
@@ -1659,7 +1767,9 @@ class CopuleConnectRepository private constructor(
                 .whereArrayContains("memberUids", uid)
                 .snapshots()
                 .map { snap ->
+                    val nowMs = System.currentTimeMillis()
                     snap.toObjects(PartnerMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .filterNot { LocalChatStore.isMessageExpired(it, nowMs) }
                         .sortedBy { it.createdAt ?: Timestamp(0, 0) }
                 }
                 .catch { error ->
@@ -1671,6 +1781,42 @@ class CopuleConnectRepository private constructor(
                     emit(emptyList())
                 }
         )
+    }
+
+    /**
+     * Deletes all partner chat messages older than 24 hours (86,400,000 ms) from Firestore
+     * so private couple chat history disappears automatically and database space never fills up.
+     */
+    suspend fun cleanupExpiredMessages(
+        connectionId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        if (connectionId.isBlank()) return 0
+        val uid = authProvider() ?: return 0
+        val firestore = db ?: return 0
+        return try {
+            val col = firestore.collection("connections").document(connectionId).collection("messages")
+            val snap = col.whereArrayContains("memberUids", uid).get().await()
+            val expiredRefs = snap.documents.mapNotNull { doc ->
+                val createdMs = doc.getTimestamp("createdAt")?.toDate()?.time ?: return@mapNotNull null
+                if (createdMs > 0L && (nowMs - createdMs) >= LocalChatStore.MESSAGE_TTL_MS) {
+                    doc.reference
+                } else {
+                    null
+                }
+            }
+            if (expiredRefs.isEmpty()) return 0
+            expiredRefs.chunked(400).forEach { chunk ->
+                val batch = firestore.batch()
+                chunk.forEach { ref -> batch.delete(ref) }
+                batch.commit().await()
+            }
+            expiredRefs.size
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            0
+        }
     }
 
     suspend fun sendMessage(connection: PartnerConnection, senderName: String, text: String): Result<PartnerMessage> {

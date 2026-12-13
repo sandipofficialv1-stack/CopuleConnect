@@ -13,6 +13,7 @@ import com.google.firebase.auth.auth
 class SyncWatchdogJobService : JobService() {
     companion object {
         private const val JOB_ID = 4299
+        private const val JOB_ID_RECOVERY = 4300
 
         fun schedule(context: Context) {
             try {
@@ -32,11 +33,28 @@ class SyncWatchdogJobService : JobService() {
             }
         }
 
+        fun scheduleImmediateRecovery(context: Context) {
+            try {
+                if (!UserManagerCompat.isUserUnlocked(context)) return
+                val appCtx = context.applicationContext
+                val scheduler = appCtx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
+                val component = ComponentName(appCtx, SyncWatchdogJobService::class.java)
+                val info = JobInfo.Builder(JOB_ID_RECOVERY, component)
+                    .setMinimumLatency(2_500L)
+                    .setOverrideDeadline(8_000L)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_NONE)
+                    .build()
+                scheduler.schedule(info)
+            } catch (_: Exception) {
+            }
+        }
+
         fun cancel(context: Context) {
             try {
                 val scheduler = context.applicationContext
                     .getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler
                 scheduler?.cancel(JOB_ID)
+                scheduler?.cancel(JOB_ID_RECOVERY)
             } catch (_: Exception) {
             }
         }
@@ -46,7 +64,8 @@ class SyncWatchdogJobService : JobService() {
         try {
             if (UserManagerCompat.isUserUnlocked(applicationContext) &&
                 Firebase.auth.currentUser != null &&
-                !PartnerSyncService.isExplicitlyStopped()
+                !PartnerSyncService.isExplicitlyStopped(applicationContext) &&
+                !PartnerSyncService.isRunning()
             ) {
                 PartnerSyncService.start(applicationContext)
                 PartnerSyncService.restoreLiveNotification(applicationContext)

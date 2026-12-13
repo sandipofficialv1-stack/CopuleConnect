@@ -26,9 +26,79 @@ import java.io.File
 import java.util.Collections
 
 object HandledEventsTracker {
+    private const val PREFS_NAME = "copule_handled_events_prefs"
+    private const val RETENTION_MS = 7L * 86_400_000L
+    private const val MAX_PERSISTED = 400
     private val handledIds: MutableSet<String> = Collections.synchronizedSet(HashSet())
 
-    fun markIfNew(eventId: String): Boolean = handledIds.add(eventId)
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var loadedFromPrefs: Boolean = false
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        ensureLoadedLocked(appContext)
+    }
+
+    private fun ensureLoadedLocked(ctx: Context?) {
+        val targetCtx = ctx?.applicationContext ?: appContext ?: return
+        if (loadedFromPrefs) return
+        synchronized(this) {
+            if (loadedFromPrefs) return
+            val prefs = targetCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val now = System.currentTimeMillis()
+            val editor = prefs.edit()
+            var dirty = false
+            for ((key, value) in prefs.all) {
+                val ts = (value as? Number)?.toLong() ?: 0L
+                if (ts <= 0L || (now - ts) > RETENTION_MS) {
+                    editor.remove(key)
+                    dirty = true
+                } else {
+                    handledIds.add(key)
+                }
+            }
+            if (dirty) editor.apply()
+            loadedFromPrefs = true
+        }
+    }
+
+    fun isHandled(context: Context?, eventId: String): Boolean {
+        if (eventId.isBlank()) return false
+        ensureLoadedLocked(context)
+        return handledIds.contains(eventId)
+    }
+
+    fun markHandled(context: Context?, eventId: String) {
+        if (eventId.isBlank()) return
+        ensureLoadedLocked(context)
+        handledIds.add(eventId)
+        val targetCtx = context?.applicationContext ?: appContext ?: return
+        val prefs = targetCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit().putLong(eventId, System.currentTimeMillis())
+        if (prefs.all.size > MAX_PERSISTED) {
+            val oldestKeys = prefs.all.entries
+                .sortedBy { (it.value as? Number)?.toLong() ?: 0L }
+                .take(prefs.all.size - MAX_PERSISTED + 40)
+                .map { it.key }
+            oldestKeys.forEach { editor.remove(it) }
+        }
+        editor.apply()
+    }
+
+    fun markIfNew(eventId: String): Boolean = markIfNew(null, eventId)
+
+    fun markIfNew(context: Context?, eventId: String): Boolean {
+        if (eventId.isBlank()) return false
+        ensureLoadedLocked(context)
+        val isNew = handledIds.add(eventId)
+        if (isNew) {
+            markHandled(context, eventId)
+        }
+        return isNew
+    }
 }
 
 object ActiveAudioController {
@@ -251,12 +321,14 @@ class PartnerNotificationHelper(private val context: Context) {
         const val CHANNEL_MESSAGES = "copule_messages"
         const val CHANNEL_ALERTS = "copule_alerts"
         const val CHANNEL_RING_RESPECT = "copule_ring_respect"
+        const val CHANNEL_NUDGE = "copule_nudge_alerts"
         const val CHANNEL_SYNC = "copule_sync"
         const val ACTION_RESTORE_LIVE_NOTIFICATION = "com.sandip.copuleconnect.ACTION_RESTORE_LIVE_NOTIFICATION"
         const val FOREGROUND_SYNC_NOTIFICATION_ID = 4210
         const val RING_NOTIFICATION_ID = 4215
         const val MESSAGE_NOTIFICATION_ID = 4220
         const val DISCONNECT_NOTIFICATION_ID = 4225
+        private val nudgeNotifCounter = java.util.concurrent.atomic.AtomicInteger(4300)
 
         fun formatElapsedNoAgo(millis: Long, nowMillis: Long = System.currentTimeMillis()): String {
             if (millis <= 0L) return "just now"
@@ -319,6 +391,14 @@ class PartnerNotificationHelper(private val context: Context) {
                     description = "Ring alerts that respect device Silent, Vibrate, and DND settings"
                     enableVibration(true)
                 }
+                val nudgeChannel = NotificationChannel(
+                    CHANNEL_NUDGE,
+                    "Partner Nudges",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Heads-up partner nudges when overlay popups are unavailable"
+                    enableVibration(true)
+                }
                 val syncChannel = NotificationChannel(
                     CHANNEL_SYNC,
                     "CopuleConnect Live Status",
@@ -330,6 +410,7 @@ class PartnerNotificationHelper(private val context: Context) {
                 nm.createNotificationChannel(msgChannel)
                 nm.createNotificationChannel(alertChannel)
                 nm.createNotificationChannel(respectChannel)
+                nm.createNotificationChannel(nudgeChannel)
                 nm.createNotificationChannel(syncChannel)
             } catch (_: Throwable) {
             }
@@ -607,6 +688,42 @@ class PartnerNotificationHelper(private val context: Context) {
             .build()
         try {
             NotificationManagerCompat.from(context).notify(DISCONNECT_NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    fun showNudgeNotificationFallback(
+        eventId: String,
+        senderName: String,
+        messageText: String
+    ) {
+        ensureChannels()
+        val notifId = 4300 + (nudgeNotifCounter.incrementAndGet() % 50)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_NUDGE)
+            .setSmallIcon(R.drawable.ic_stat_copule)
+            .setContentTitle("Nudge from $senderName")
+            .setContentText(messageText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(messageText))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setOnlyAlertOnce(false)
+            .setAutoCancel(true)
+            .setTimeoutAfter(8_000L)
+            .setGroup("nudge_${eventId}_${notifId}")
+            .setContentIntent(pi)
+            .build()
+        try {
+            NotificationManagerCompat.from(context).notify(notifId, notification)
         } catch (_: SecurityException) {
         }
     }

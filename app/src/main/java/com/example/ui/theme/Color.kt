@@ -2,21 +2,26 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Reference Design 1 – Premium Dashboard Color Palette
+// Reference Design 1 – Dynamic Accent-Aware Dark Palette
 val BgDeep = Color(0xFF080608)            // Main Background
 val BgSurface = Color(0xFF171217)         // Card Background
-val BgSurfaceElevated = Color(0xFF21151E) // Secondary Card Background
+val BgSurfaceElevated: Color get() = AppAppearanceState.palette.surfaceElevated
 val BgInput = Color(0xFF110D11)           // Input Field Background
 val BgBottomBar = Color(0xFF0A070A)       // Bottom Navigation Background
 
-val BorderRose = Color(0xFF38202D)        // Border Color
-val BorderBright = Color(0xFF6B2444)      // Highlighted Border
-val DividerWine = Color(0xFF2A1822)       // Subtle Divider
+val BorderRose: Color get() = AppAppearanceState.palette.borderRose
+val BorderBright: Color get() = AppAppearanceState.palette.borderBright
+val DividerWine: Color get() = AppAppearanceState.palette.dividerWine
 
-val PinkPrimary = Color(0xFFFF2878)       // Primary Pink
-val PinkSecondary = Color(0xFFF50065)     // Secondary Pink
-val PinkSoft = Color(0xFFFF6BA3)          // Soft Pink Highlight
-val PinkMutedFill = Color(0xFF35101F)     // Dark Rose
+val PinkPrimary: Color get() = AppAppearanceState.palette.primary
+val PinkSecondary: Color get() = AppAppearanceState.palette.secondary
+val PinkSoft: Color get() = AppAppearanceState.palette.soft
+val PinkMutedFill: Color get() = AppAppearanceState.palette.mutedFill
+
+val HeroGrad1: Color get() = AppAppearanceState.palette.heroGrad1
+val HeroGrad2: Color get() = AppAppearanceState.palette.heroGrad2
+val HeroGrad3: Color get() = AppAppearanceState.palette.heroGrad3
+val HeroGrad4: Color get() = AppAppearanceState.palette.heroGrad4
 
 val TextPrimary = Color(0xFFFFFFFF)       // Primary Text
 val TextSecondary = Color(0xFFB9ADB5)     // Secondary Text

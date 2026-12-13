@@ -219,22 +219,17 @@ class SuperAdminUiTest {
     }
 
     @Test
-    fun developerSupportScreen_rendersVisibleSuperAdminLoginButtonAtBottom() {
-        var clicked = false
+    fun developerSupportScreen_hidesSuperAdminLoginCard() {
         composeRule.setContent {
             CopuleConnectTheme {
                 DeveloperSupportScreen(
                     onOpenUrl = {},
-                    onFeedback = {},
-                    onOpenSuperAdminLogin = { clicked = true }
+                    onFeedback = {}
                 )
             }
         }
         composeRule.onNodeWithTag("developer_super_admin_login_btn")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .performClick()
-        assertTrue(clicked)
+            .assertDoesNotExist()
     }
 
     @Test

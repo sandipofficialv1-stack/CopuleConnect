@@ -81,6 +81,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -88,10 +91,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Payments
 import com.example.R
 import com.example.data.AppBannerRecord
 import com.example.data.ApplicationSettingsConfig
 import com.example.data.PartnerConnection
+import com.example.data.PaymentRequestRecord
 import com.example.data.PermissionKey
 import com.example.data.UpcomingFeatureConfig
 import com.example.data.UserProfile
@@ -101,6 +106,7 @@ import com.example.ui.components.CopuleCard
 import com.example.ui.components.CopuleFilterChip
 import com.example.ui.components.CopuleTextField
 import com.example.ui.components.DualPhonesArtBanner
+import com.example.ui.components.GlowingCopuleCard
 import com.example.ui.components.GradientPinkButton
 import com.example.ui.components.InfoKeyValueRow
 import com.example.ui.components.OutlinedRoseButton
@@ -110,6 +116,9 @@ import com.example.ui.components.PremiumHeroBannerCard
 import com.example.ui.components.PremiumIconBadge
 import com.example.ui.components.PremiumProgressBar
 import com.example.ui.components.StatusPill
+import com.example.ui.theme.AmberBg
+import com.example.ui.theme.AmberBorder
+import com.example.ui.theme.AmberGold
 import com.example.ui.theme.BgInput
 import com.example.ui.theme.BgSurface
 import com.example.ui.theme.BgSurfaceElevated
@@ -178,19 +187,23 @@ fun HomeDashboardScreen(
     appBanners: List<AppBannerRecord> = emptyList(),
     dismissedBannerIds: Set<String> = emptySet(),
     onDismissBanner: (String) -> Unit = {},
-    onOpenUrl: (String) -> Unit = {}
+    onOpenUrl: (String) -> Unit = {},
+    myPaymentRequests: List<PaymentRequestRecord> = emptyList()
 ) {
     val context = LocalContext.current
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
     var revealCode by rememberSaveable { mutableStateOf(false) }
     var guideIndex by rememberSaveable { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    LaunchedEffect(activeConnection?.id) {
-        while (true) {
-            delay(2_000L)
-            nowMs = System.currentTimeMillis()
+    LaunchedEffect(activeConnection?.id, lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                delay(4_000L)
+                nowMs = System.currentTimeMillis()
+            }
         }
     }
 
@@ -212,7 +225,7 @@ fun HomeDashboardScreen(
     ) {
         if (homeBanners.isNotEmpty()) {
             homeBanners.forEach { banner ->
-                CopuleCard(borderColor = PinkPrimary.copy(alpha = 0.72f)) {
+                GlowingCopuleCard(glowColor = PinkPrimary, secondaryGlowColor = AmberGold) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.Top,
@@ -273,7 +286,7 @@ fun HomeDashboardScreen(
                 }
             }
         } else if (appSettings.announcementEnabled && appSettings.announcementMessage.isNotBlank()) {
-            CopuleCard(borderColor = PinkPrimary.copy(alpha = 0.7f)) {
+            GlowingCopuleCard(glowColor = PinkPrimary, secondaryGlowColor = AmberGold) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -296,6 +309,60 @@ fun HomeDashboardScreen(
                             color = TextPrimary
                         )
                     }
+                }
+            }
+        }
+
+        val pendingPayments = remember(myPaymentRequests) {
+            myPaymentRequests.filter { it.status.equals("PENDING", ignoreCase = true) }
+        }
+        if (pendingPayments.isNotEmpty()) {
+            pendingPayments.forEach { req ->
+                GlowingCopuleCard(
+                    glowColor = AmberGold,
+                    secondaryGlowColor = PinkPrimary,
+                    modifier = Modifier.testTag("dashboard_pending_payment_card_${req.id}")
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            PremiumIconBadge(
+                                icon = Icons.Rounded.Payments,
+                                size = 40.dp,
+                                iconSize = 20.dp,
+                                tint = AmberGold,
+                                containerColor = AmberBg,
+                                borderColor = AmberBorder
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${req.tierName} • ${req.paymentMethod}",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = TextPrimary
+                                )
+                                Text(
+                                    text = "৳${req.amountBdt.toInt()} • +${req.lovePoints} LP (${req.durationDays}d)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmberGold
+                                )
+                            }
+                        }
+                        StatusPill(text = "Payment Pending", tone = PillTone.AMBER)
+                    }
+                    InfoKeyValueRow("Sender Number", req.senderPhone.ifBlank { "—" })
+                    InfoKeyValueRow("Transaction ID", req.transactionRef.ifBlank { "—" }, valueColor = PinkPrimary)
+                    Text(
+                        text = "Super Admin is verifying your Send Money payment. Points & membership will activate automatically once approved.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
                 }
             }
         }
@@ -576,6 +643,7 @@ fun HomeDashboardScreen(
                         ) {
                             PremiumAvatarCircle(
                                 size = 60.dp,
+                                avatarBase64 = partnerProfile?.avatarBase64.orEmpty(),
                                 showOnlineDot = !isCodeSharerMode,
                                 isOnline = isPartnerOnline,
                                 contentDescription = partnerName
@@ -874,7 +942,7 @@ fun HomeDashboardScreen(
 
         val visibleFeatures = upcomingFeatures.filter { it.enabled && it.visibility == "VISIBLE" }
         if (visibleFeatures.isNotEmpty()) {
-            CopuleCard {
+            GlowingCopuleCard(glowColor = AmberGold, secondaryGlowColor = PinkPrimary) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -917,6 +985,7 @@ fun HomeDashboardScreen(
 fun ConnectedPartnersScreen(
     connections: List<PartnerConnection>,
     partnerProfile: UserProfile?,
+    partnerProfilesMap: Map<String, UserProfile> = emptyMap(),
     currentUserId: String,
     isCodeSharerMode: Boolean = false,
     adminUnlocked: Boolean = false,
@@ -1018,14 +1087,18 @@ fun ConnectedPartnersScreen(
             }
         } else {
             shown.forEach { conn ->
+                val pUid = conn.partnerUidFor(currentUserId)
+                val matchedProfile = partnerProfilesMap[pUid]
+                    ?: partnerProfile?.takeIf { it.userId == pUid }
                 PartnerConnectionCard(
                     connection = conn,
                     currentUserId = currentUserId,
+                    partnerAvatarBase64 = matchedProfile?.avatarBase64.orEmpty(),
                     deviceLabel = if (showDeviceInfo) {
-                        partnerProfile?.takeIf { it.userId == conn.partnerUidFor(currentUserId) }?.deviceName ?: "Android Device"
+                        matchedProfile?.deviceName ?: "Android Device"
                     } else "Connected Account",
                     appLabel = if (showDeviceInfo) {
-                        partnerProfile?.takeIf { it.userId == conn.partnerUidFor(currentUserId) }?.foregroundAppName ?: "CopuleConnect"
+                        matchedProfile?.foregroundAppName ?: "CopuleConnect"
                     } else "CopuleConnect",
                     showDeviceInfo = showDeviceInfo,
                     onChat = { onSelectAndOpenChat(conn) },
@@ -1046,6 +1119,7 @@ fun ConnectedPartnersScreen(
 private fun PartnerConnectionCard(
     connection: PartnerConnection,
     currentUserId: String,
+    partnerAvatarBase64: String = "",
     deviceLabel: String,
     appLabel: String,
     showDeviceInfo: Boolean = true,
@@ -1124,6 +1198,7 @@ private fun PartnerConnectionCard(
             ) {
                 PremiumAvatarCircle(
                     size = 46.dp,
+                    avatarBase64 = partnerAvatarBase64,
                     showOnlineDot = true,
                     isOnline = connection.isActive(),
                     contentDescription = partnerName
@@ -1367,6 +1442,7 @@ fun CodeSharerModeCard(
 fun OwnerConnectionScreen(
     myProfile: UserProfile?,
     connections: List<PartnerConnection>,
+    partnerProfilesMap: Map<String, UserProfile> = emptyMap(),
     currentUserId: String,
     isAdminUnlocked: Boolean = false,
     onOpenChat: (PartnerConnection) -> Unit,
@@ -1425,9 +1501,11 @@ fun OwnerConnectionScreen(
             }
         } else {
             ownerActive.forEach { conn ->
+                val pUid = conn.partnerUidFor(currentUserId)
                 PartnerConnectionCard(
                     connection = conn,
                     currentUserId = currentUserId,
+                    partnerAvatarBase64 = partnerProfilesMap[pUid]?.avatarBase64.orEmpty(),
                     deviceLabel = "Authorized Partner",
                     appLabel = "CopuleConnect",
                     showDeviceInfo = isAdminUnlocked || connections.any { it.initiatorUid == currentUserId && it.isActive() },
@@ -1445,6 +1523,7 @@ fun OwnerConnectionScreen(
 @Composable
 fun SharingConnectionsScreen(
     connections: List<PartnerConnection>,
+    partnerProfilesMap: Map<String, UserProfile> = emptyMap(),
     currentUserId: String,
     isAdminUnlocked: Boolean = false,
     onNavigateConnectPartner: () -> Unit,
@@ -1543,9 +1622,11 @@ fun SharingConnectionsScreen(
             }
         } else {
             shown.forEach { conn ->
+                val pUid = conn.partnerUidFor(currentUserId)
                 PartnerConnectionCard(
                     connection = conn,
                     currentUserId = currentUserId,
+                    partnerAvatarBase64 = partnerProfilesMap[pUid]?.avatarBase64.orEmpty(),
                     deviceLabel = "Partner Device",
                     appLabel = "CopuleConnect",
                     showDeviceInfo = true,

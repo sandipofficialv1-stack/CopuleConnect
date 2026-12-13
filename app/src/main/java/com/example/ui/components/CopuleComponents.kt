@@ -3,8 +3,12 @@ package com.example.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -37,6 +41,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Button
@@ -81,6 +86,7 @@ import com.example.R
 import com.example.ui.theme.AmberBg
 import com.example.ui.theme.AmberBorder
 import com.example.ui.theme.AmberGold
+import com.example.ui.theme.BgDeep
 import com.example.ui.theme.BgInput
 import com.example.ui.theme.BgSurface
 import com.example.ui.theme.BgSurfaceElevated
@@ -89,6 +95,10 @@ import com.example.ui.theme.BorderRose
 import com.example.ui.theme.GreenActive
 import com.example.ui.theme.GreenPillBg
 import com.example.ui.theme.GreenPillBorder
+import com.example.ui.theme.HeroGrad1
+import com.example.ui.theme.HeroGrad2
+import com.example.ui.theme.HeroGrad3
+import com.example.ui.theme.HeroGrad4
 import com.example.ui.theme.PinkMutedFill
 import com.example.ui.theme.PinkPrimary
 import com.example.ui.theme.PinkSecondary
@@ -172,6 +182,90 @@ fun CopuleCard(
 }
 
 /**
+ * Looping animated glow card used for all Announcement banners and Upcoming Features cards.
+ */
+@Composable
+fun GlowingCopuleCard(
+    modifier: Modifier = Modifier,
+    glowColor: Color = PinkPrimary,
+    secondaryGlowColor: Color = AmberGold,
+    containerColor: Color = BgSurfaceElevated,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val transition = rememberInfiniteTransition(label = "copule_glow_loop")
+    val pulse by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1350, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "glow_pulse"
+    )
+    val shimmerShift by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "glow_shimmer"
+    )
+    val animatedBorderBrush = Brush.linearGradient(
+        colors = listOf(
+            glowColor.copy(alpha = 0.45f + 0.55f * pulse),
+            secondaryGlowColor.copy(alpha = 0.40f + 0.55f * (1f - shimmerShift * 0.4f)),
+            glowColor.copy(alpha = 0.50f + 0.50f * pulse)
+        ),
+        start = Offset(0f, 0f),
+        end = Offset(600f * (0.5f + shimmerShift), 420f)
+    )
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = (8f + 10f * pulse).dp,
+                shape = RoundedCornerShape(22.dp),
+                ambientColor = glowColor.copy(alpha = 0.35f + 0.35f * pulse),
+                spotColor = secondaryGlowColor.copy(alpha = 0.40f + 0.45f * pulse)
+            )
+            .animateContentSize(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            ),
+        shape = RoundedCornerShape(22.dp),
+        color = containerColor,
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = BorderStroke((1.4f + 0.8f * pulse).dp, animatedBorderBrush)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            glowColor.copy(alpha = 0.14f * pulse),
+                            secondaryGlowColor.copy(alpha = 0.06f * pulse),
+                            Color.Transparent
+                        ),
+                        radius = 750f
+                    )
+                )
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                content = content
+            )
+        }
+    }
+}
+
+/**
  * Signature Reference Design 1 glowing magenta-to-dark-plum wavy aurora card
  * with subtle sculpted heart watermark on the bottom-right.
  */
@@ -220,14 +314,14 @@ fun PremiumHeroBannerCard(
                 val h = size.height
                 if (w <= 1f || h <= 1f) return@Canvas
 
-                // Deep dark plum-to-crimson base gradient
+                // Deep dynamic accent-to-surface base gradient
                 drawRect(
                     brush = Brush.linearGradient(
                         colors = listOf(
-                            Color(0xFF280D1B),
-                            Color(0xFF421028),
-                            Color(0xFF6D123D),
-                            Color(0xFF230C18)
+                            HeroGrad1,
+                            HeroGrad2,
+                            HeroGrad3,
+                            HeroGrad4
                         ),
                         start = Offset(0f, 0f),
                         end = Offset(w, h)
@@ -289,7 +383,7 @@ fun PremiumHeroBannerCard(
                     brush = Brush.horizontalGradient(
                         colors = listOf(
                             PinkPrimary.copy(alpha = 0.22f),
-                            Color(0xFF2B0A1A).copy(alpha = 0.52f)
+                            HeroGrad1.copy(alpha = 0.56f)
                         )
                     )
                 )
@@ -363,11 +457,23 @@ fun PremiumHeroBannerCard(
 fun PremiumAvatarCircle(
     size: Dp = 68.dp,
     icon: ImageVector = Icons.Rounded.Person,
+    avatarBase64: String = "",
     showOnlineDot: Boolean = true,
     isOnline: Boolean = true,
+    showEditBadge: Boolean = false,
+    onClick: (() -> Unit)? = null,
     contentDescription: String? = null
 ) {
-    Box(modifier = Modifier.size(size)) {
+    val avatarBitmap = remember(avatarBase64) { decodeAvatarImageBitmap(avatarBase64) }
+    val rootMod = if (onClick != null) {
+        Modifier
+            .size(size)
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+    } else {
+        Modifier.size(size)
+    }
+    Box(modifier = rootMod) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -385,21 +491,47 @@ fun PremiumAvatarCircle(
                 .border(1.5.dp, Color.White.copy(alpha = 0.32f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = Color.White,
-                modifier = Modifier.size(size * 0.56f)
-            )
+            if (avatarBitmap != null) {
+                Image(
+                    bitmap = avatarBitmap,
+                    contentDescription = contentDescription,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = Color.White,
+                    modifier = Modifier.size(size * 0.56f)
+                )
+            }
         }
 
-        if (showOnlineDot) {
+        if (showEditBadge) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(PinkPrimary)
+                    .border(1.5.dp, BgDeep, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CameraAlt,
+                    contentDescription = "Change profile photo",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp)
+                )
+            }
+        } else if (showOnlineDot) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .size(16.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFF1A0A12))
+                    .background(BgDeep)
                     .padding(2.5.dp)
                     .clip(CircleShape)
                     .background(if (isOnline) GreenActive else RedAlert)
@@ -690,6 +822,8 @@ fun CopuleTextField(
     modifier: Modifier = Modifier,
     placeholder: String = "",
     singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else 6,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     testTag: String? = null
 ) {
@@ -701,6 +835,8 @@ fun CopuleTextField(
             { Text(placeholder, color = RoseMuted.copy(alpha = 0.75f)) }
         } else null,
         singleLine = singleLine,
+        minLines = minLines,
+        maxLines = maxLines,
         visualTransformation = visualTransformation,
         shape = RoundedCornerShape(16.dp),
         colors = OutlinedTextFieldDefaults.colors(
