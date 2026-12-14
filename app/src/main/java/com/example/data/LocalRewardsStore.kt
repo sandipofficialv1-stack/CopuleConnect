@@ -458,7 +458,7 @@ class LocalChatStore private constructor(
         private val instances = ConcurrentHashMap<String, LocalChatStore>()
 
         fun isMessageExpired(msg: PartnerMessage, nowMs: Long = System.currentTimeMillis()): Boolean {
-            val createdMs = msg.createdAt?.toDate()?.time ?: return false
+            val createdMs = (msg.createdAt ?: msg.updatedAt)?.toDate()?.time ?: return false
             return createdMs > 0L && (nowMs - createdMs) >= MESSAGE_TTL_MS
         }
 
@@ -591,7 +591,7 @@ class LocalChatStore private constructor(
             obj.put("text", m.text)
             obj.put("deliveredAtMillis", m.deliveredAtMillis)
             obj.put("readAtMillis", m.readAtMillis)
-            obj.put("createdMs", m.createdAt?.toDate()?.time ?: System.currentTimeMillis())
+            obj.put("createdMs", (m.createdAt ?: m.updatedAt)?.toDate()?.time ?: System.currentTimeMillis())
             arr.put(obj)
         }
         prefs.edit().putString("msgs_$connectionId", arr.toString()).apply()

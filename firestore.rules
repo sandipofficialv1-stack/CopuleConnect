@@ -167,7 +167,7 @@ service cloud.firestore {
              isValidMemberUids(data.memberUids) &&
              data.senderId in data.memberUids &&
              data.targetUid in data.memberUids &&
-             data.eventType in ['RING_START', 'RING_STOP', 'NUDGE', 'OPEN_LINK', 'DISCONNECT_REQUEST', 'DISCONNECT_RESPONSE', 'SYSTEM'] &&
+             data.eventType in ['RING_START', 'RING_STOP', 'NUDGE', 'OPEN_LINK', 'DISCONNECT_REQUEST', 'DISCONNECT_RESPONSE', 'CALL_DETECTED', 'CALL_ENDED', 'SYSTEM'] &&
              data.payloadText is string && data.payloadText.size() <= 500 &&
              (!('url' in data) || (data.url is string && data.url.size() <= 500)) &&
              (!('respectDeviceMode' in data) || data.respectDeviceMode is bool) &&

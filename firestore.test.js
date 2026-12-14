@@ -1395,6 +1395,137 @@ test("v2.4.7: Support ticket single-batch create, owner wallet debits, user vers
   );
 });
 
+test("v3.2.1: Call Detection events (CALL_DETECTED / CALL_ENDED) allow active members only and reject unauthorized or invalid payloads", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eveDb = testEnv.authenticatedContext(EVE_UID).firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("connections").doc(CONN_ID).set({
+      initiatorUid: ALICE_UID,
+      initiatorName: "Alice",
+      ownerUid: BOB_UID,
+      ownerName: "Snehuu",
+      partnerNickname: "Snehuu",
+      ownerPartnerNickname: "",
+      ownerCode: BOB_CODE,
+      memberUids: [ALICE_UID, BOB_UID],
+      status: "ACTIVE",
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    });
+  });
+
+  const callPayload = JSON.stringify({
+    id: "notif_whatsapp_1",
+    name: "Best Friend",
+    num: "+8801711000000",
+    plat: "WhatsApp",
+    st: "RINGING",
+    ts: Date.now(),
+  });
+
+  // Code Sharer (Bob) sends CALL_DETECTED to Code Connector (Alice)
+  await assertSucceeds(
+    bobDb.collection("connections").doc(CONN_ID).collection("events").doc("evt_call_1").set({
+      connectionId: CONN_ID,
+      senderId: BOB_UID,
+      senderName: "Snehuu",
+      targetUid: ALICE_UID,
+      memberUids: [ALICE_UID, BOB_UID],
+      eventType: "CALL_DETECTED",
+      payloadText: callPayload,
+      respectDeviceMode: true,
+      acknowledged: false,
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Code Sharer (Bob) sends CALL_ENDED
+  await assertSucceeds(
+    bobDb.collection("connections").doc(CONN_ID).collection("events").doc("evt_call_end_1").set({
+      connectionId: CONN_ID,
+      senderId: BOB_UID,
+      senderName: "Snehuu",
+      targetUid: ALICE_UID,
+      memberUids: [ALICE_UID, BOB_UID],
+      eventType: "CALL_ENDED",
+      payloadText: JSON.stringify({
+        id: "notif_whatsapp_1",
+        name: "Best Friend",
+        num: "+8801711000000",
+        plat: "WhatsApp",
+        st: "ENDED",
+        ts: Date.now(),
+      }),
+      respectDeviceMode: true,
+      acknowledged: false,
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Code Connector (Alice) acknowledges event
+  await assertSucceeds(
+    aliceDb.collection("connections").doc(CONN_ID).collection("events").doc("evt_call_1").update({
+      acknowledged: true,
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Non-member (Eve) cannot read or send call events
+  await assertFails(
+    eveDb.collection("connections").doc(CONN_ID).collection("events").doc("evt_call_1").get()
+  );
+  await assertFails(
+    eveDb.collection("connections").doc(CONN_ID).collection("events").doc("evt_call_spoof").set({
+      connectionId: CONN_ID,
+      senderId: EVE_UID,
+      senderName: "Eve",
+      targetUid: ALICE_UID,
+      memberUids: [ALICE_UID, BOB_UID],
+      eventType: "CALL_DETECTED",
+      payloadText: callPayload,
+      acknowledged: false,
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Oversized payload (> 500 chars) or unknown eventType fails
+  await assertFails(
+    bobDb.collection("connections").doc(CONN_ID).collection("events").doc("evt_call_too_big").set({
+      connectionId: CONN_ID,
+      senderId: BOB_UID,
+      senderName: "Snehuu",
+      targetUid: ALICE_UID,
+      memberUids: [ALICE_UID, BOB_UID],
+      eventType: "CALL_DETECTED",
+      payloadText: "x".repeat(501),
+      acknowledged: false,
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(
+    bobDb.collection("connections").doc(CONN_ID).collection("events").doc("evt_bad_type").set({
+      connectionId: CONN_ID,
+      senderId: BOB_UID,
+      senderName: "Snehuu",
+      targetUid: ALICE_UID,
+      memberUids: [ALICE_UID, BOB_UID],
+      eventType: "UNKNOWN_TYPE",
+      payloadText: callPayload,
+      acknowledged: false,
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+});
+
+
 
 
 

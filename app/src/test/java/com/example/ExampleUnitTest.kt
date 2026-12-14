@@ -2,6 +2,8 @@ package com.example
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import com.example.data.CallDetectionCodec
+import com.example.data.CallDetectionEntry
 import com.example.data.LocalChatStore
 import com.example.data.MILLIS_PER_DAY
 import com.example.data.PartnerEvent
@@ -32,14 +34,14 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun versionCheck_matches289() {
-    assertEquals("2.8.9", BuildConfig.VERSION_NAME)
-    assertEquals(14, BuildConfig.VERSION_CODE)
-    assertEquals(0 to "v2.8.9", AppUpdateManager.compareRemoteVersion("2.8.9"))
-    assertEquals(0 to "v2.8.9", AppUpdateManager.compareRemoteVersion("v2.8.9"))
-    assertEquals(0 to "v2.8.9", AppUpdateManager.compareRemoteVersion("v.2.8.9"))
-    assertTrue(AppUpdateManager.compareRemoteVersion("2.7.9").first < 0)
-    assertTrue(AppUpdateManager.compareRemoteVersion("2.9.0").first > 0)
+  fun versionCheck_matches321() {
+    assertEquals("3.2.1", BuildConfig.VERSION_NAME)
+    assertEquals(15, BuildConfig.VERSION_CODE)
+    assertEquals(0 to "v3.2.1", AppUpdateManager.compareRemoteVersion("3.2.1"))
+    assertEquals(0 to "v3.2.1", AppUpdateManager.compareRemoteVersion("v3.2.1"))
+    assertEquals(0 to "v3.2.1", AppUpdateManager.compareRemoteVersion("v.3.2.1"))
+    assertTrue(AppUpdateManager.compareRemoteVersion("2.8.9").first < 0)
+    assertTrue(AppUpdateManager.compareRemoteVersion("3.3.0").first > 0)
   }
 
   @Test
@@ -90,8 +92,10 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun permissionsPanel_excludesAccessibilityPermission() {
+  fun permissionsPanel_includesCallDetectionAndExcludesAccessibility() {
     assertFalse(PermissionKey.entries.any { it.key == "accessibility" })
+    assertTrue(PermissionKey.entries.any { it.key == "phone_state" })
+    assertTrue(PermissionKey.entries.any { it.key == "call_detection" })
   }
 
   @Test
@@ -142,30 +146,51 @@ class ExampleUnitTest {
     val screenOnFresh = UserProfile(
       networkStatus = "Connected",
       screenOn = true,
-      lastActiveMillis = now - 15_000L
+      lastActiveMillis = now - 25_000L
     )
     assertFalse(screenOnFresh.isNetworkDisconnected(nowMillis = now))
 
     val screenOnStale = UserProfile(
       networkStatus = "Connected",
       screenOn = true,
-      lastActiveMillis = now - 28_000L
+      lastActiveMillis = now - 42_000L
     )
     assertTrue(screenOnStale.isNetworkDisconnected(nowMillis = now))
 
     val screenOffFresh = UserProfile(
       networkStatus = "Connected",
       screenOn = false,
-      lastActiveMillis = now - 40_000L
+      lastActiveMillis = now - 55_000L
     )
     assertFalse(screenOffFresh.isNetworkDisconnected(nowMillis = now))
 
     val screenOffStale = UserProfile(
       networkStatus = "Connected",
       screenOn = false,
-      lastActiveMillis = now - 55_000L
+      lastActiveMillis = now - 75_000L
     )
     assertTrue(screenOffStale.isNetworkDisconnected(nowMillis = now))
+  }
+
+  @Test
+  fun callDetectionCodec_roundtripAndMaxLength() {
+    val longName = "VeryLongContactNameForPartner".repeat(5)
+    val entry = CallDetectionEntry(
+      callId = "wa_12345",
+      callerName = longName,
+      phoneNumber = "+8801711223344",
+      platform = "WhatsApp",
+      status = "RINGING",
+      timestampMillis = 1_750_000_000_123L
+    )
+    val encoded = CallDetectionCodec.encode(entry)
+    assertTrue(encoded.length <= 500)
+    val decoded = CallDetectionCodec.decode(encoded)
+    assertEquals("wa_12345", decoded?.callId)
+    assertEquals("+8801711223344", decoded?.phoneNumber)
+    assertEquals("WhatsApp", decoded?.platform)
+    assertEquals("RINGING", decoded?.status)
+    assertEquals(1_750_000_000_123L, decoded?.timestampMillis)
   }
 
   @Test

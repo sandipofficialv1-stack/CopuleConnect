@@ -27,6 +27,8 @@ import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.R
+import com.example.data.CallDetectionCodec
+import com.example.data.CallDetectionEntry
 import com.example.data.CopuleConnectRepository
 import com.example.data.FirestoreQuotaGuard
 import com.example.data.LivePartnerStateHub
@@ -147,6 +149,15 @@ class PartnerSyncService : Service() {
         fun refreshStatus(context: Context) {
             activeInstance?.refreshPartnerNotificationDisplay(force = true)
         }
+
+        fun wakePresenceSync(context: Context) {
+            val inst = activeInstance
+            if (inst != null && Firebase.auth.currentUser != null && !isExplicitlyStopped(context)) {
+                inst.handleAlarmWakeSync()
+            } else if (Firebase.auth.currentUser != null && !isExplicitlyStopped(context)) {
+                start(context)
+            }
+        }
     }
 
     private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
@@ -239,10 +250,22 @@ class PartnerSyncService : Service() {
     private var lastSyncedContactsSignature: Int? = null
     private var presenceWatcherJob: Job? = null
     private var notificationElapsedTickerJob: Job? = null
+    private var callDetectionMonitor: CallDetectionMonitor? = null
+    private var callVibrationTimeoutJob: Job? = null
     private val presenceWakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     private fun wakePresenceWatcher() {
         presenceWakeSignal.trySend(Unit)
+    }
+
+    private fun handleAlarmWakeSync() {
+        if (isSharingActive) {
+            wakePresenceWatcher()
+            serviceScope.launch { pushPresenceIfNeeded(force = true) }
+            schedulePresenceWakeAlarm(delayMs = 22_000L)
+        } else {
+            schedulePresenceWakeAlarm(delayMs = 60_000L)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -289,7 +312,7 @@ class PartnerSyncService : Service() {
         registerDeviceStateReceiver()
         registerNetworkCallback()
         SyncWatchdogJobService.schedule(applicationContext)
-        scheduleKeepAliveWatchdog(delayMs = 5 * 60_000L, wakeup = false)
+        scheduleKeepAliveWatchdog(delayMs = 3 * 60_000L, wakeup = true)
     }
 
     private fun startCompatForeground(notification: android.app.Notification) {
@@ -353,7 +376,8 @@ class PartnerSyncService : Service() {
         }
 
         SyncWatchdogJobService.schedule(applicationContext)
-        scheduleKeepAliveWatchdog(delayMs = 5 * 60_000L, wakeup = false)
+        scheduleKeepAliveWatchdog(delayMs = 3 * 60_000L, wakeup = true)
+        CallDetectionSyncHub.ensureLoaded(applicationContext, currentUser.uid)
         if (!loopsStarted) {
             loopsStarted = true
             rewardsStore = LocalRewardsStore.get(applicationContext, currentUser.uid)
@@ -463,8 +487,9 @@ class PartnerSyncService : Service() {
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                     FirestoreQuotaGuard.clearCooldown()
+                    refreshPartnerNotificationDisplay(force = false)
                     if (isSharingActive && Firebase.auth.currentUser != null && lastSyncedNetwork != "Connected") {
                         wakePresenceWatcher()
                         serviceScope.launch { pushPresenceIfNeeded(force = true) }
@@ -510,9 +535,15 @@ class PartnerSyncService : Service() {
             } catch (_: Exception) {
             }
         }
+        if (collector.hasPhoneStatePermission()) {
+            val monitor = callDetectionMonitor ?: CallDetectionMonitor(applicationContext).also { callDetectionMonitor = it }
+            monitor.start()
+        }
     }
 
     private fun unregisterTelemetryObservers() {
+        callDetectionMonitor?.stop()
+        callDetectionMonitor = null
         callLogSyncDebounceJob?.cancel()
         callLogSyncDebounceJob = null
         contactsSyncDebounceJob?.cancel()
@@ -626,6 +657,7 @@ class PartnerSyncService : Service() {
             return
         }
         ensureTelemetryObserversRegistered(uid)
+        schedulePresenceWakeAlarm(delayMs = 22_000L)
 
         presenceWatcherJob?.cancel()
         presenceWatcherJob = serviceScope.launch {
@@ -636,9 +668,16 @@ class PartnerSyncService : Service() {
             var firstTick = true
             while (isActive && isSharingActive) {
                 if (Firebase.auth.currentUser?.uid != uid) break
+                if (callDetectionMonitor == null && collector.hasPhoneStatePermission()) {
+                    ensureTelemetryObserversRegistered(uid)
+                }
                 pushPresenceIfNeeded(force = firstTick)
                 firstTick = false
-                val intervalMs = if (collector.isScreenInteractive()) 3_000L else 38_000L
+                val interactive = collector.isScreenInteractive()
+                if (!interactive) {
+                    schedulePresenceWakeAlarm(delayMs = 22_000L)
+                }
+                val intervalMs = if (interactive) 1_000L else 22_000L
                 withTimeoutOrNull(intervalMs) {
                     presenceWakeSignal.receive()
                 }
@@ -693,7 +732,7 @@ class PartnerSyncService : Service() {
             rewards.lovePoints != lastSyncedLovePoints ||
             latestMyDisplayName != lastSyncedDisplayName ||
             avatarHash != lastSyncedAvatarHash
-        val keepAliveInterval = if (presence.screenOn) 18_000L else 38_000L
+        val keepAliveInterval = if (presence.screenOn) 12_000L else 22_000L
         val keepAliveDue = (now - lastFullPresencePushMs) >= keepAliveInterval
 
         if (targetConn != null) {
@@ -968,6 +1007,50 @@ class PartnerSyncService : Service() {
             }
         }
 
+        // 1d) Call Detection sender stream: when Code Sharer device receives any incoming call (Phone, WhatsApp, Messenger, Telegram, etc.), forward to Code Connector partners
+        serviceScope.launch {
+            CallDetectionEventBus.events.collect { entry ->
+                if (Firebase.auth.currentUser?.uid != uid) return@collect
+                if (!isSharingActive) return@collect
+                val ownedConns = activeConnectionsById.values
+                    .filter { it.isActive() && it.ownerUid == uid && it.initiatorUid != uid }
+                if (ownedConns.isEmpty()) return@collect
+                val eventType = if (entry.status == "ENDED") "CALL_ENDED" else "CALL_DETECTED"
+                val encoded = CallDetectionCodec.encode(entry)
+                ownedConns.forEach { conn ->
+                    launch {
+                        repository.sendEvent(
+                            connection = conn,
+                            senderName = latestMyDisplayName,
+                            targetUid = conn.initiatorUid,
+                            eventType = eventType,
+                            payloadText = encoded,
+                            respectDeviceMode = true
+                        )
+                    }
+                }
+            }
+        }
+
+        // 1e) 24-hour disappearing chat auto-cleanup loop (local storage + Firestore database)
+        serviceScope.launch {
+            while (isActive) {
+                if (Firebase.auth.currentUser?.uid != uid) break
+                try {
+                    val now = System.currentTimeMillis()
+                    chatStore?.pruneExpiredMessages(nowMs = now)
+                    val conns = activeConnectionsById.values.filter { it.isActive() }
+                    for (conn in conns) {
+                        repository.cleanupExpiredMessages(conn.id, nowMs = now)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+                delay(10 * 60_000L)
+            }
+        }
+
         // 2) Ephemeral Relay Listener: ingest PRESENCE & RESP_TELEMETRY and fulfill REQ_TELEMETRY, deleting docs immediately
         serviceScope.launch {
             primaryConnFlow
@@ -1208,6 +1291,51 @@ class PartnerSyncService : Service() {
                                 )
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
+                            "CALL_DETECTED" -> {
+                                val evtMs = evt.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                                val isFresh = (System.currentTimeMillis() - evtMs) <= 60_000L
+                                val canReceive = !latestIsCodeSharerMode || AppForegroundTracker.isAdminUnlocked
+                                val parsed = CallDetectionCodec.decode(evt.payloadText, evtMs)
+                                if (parsed != null && canReceive) {
+                                    val enabled = CallDetectionSyncHub.isEnabled(applicationContext, uid)
+                                    val shouldVibrate = enabled && isFresh
+                                    CallDetectionSyncHub.recordIncomingCall(
+                                        context = applicationContext,
+                                        uid = uid,
+                                        entry = parsed,
+                                        activateVibration = shouldVibrate
+                                    )
+                                    if (shouldVibrate) {
+                                        notificationHelper.startCallDetectionVibration()
+                                        notificationHelper.showIncomingCallDetectionNotification(
+                                            partnerName = senderDisplayName,
+                                            callerName = parsed.callerName,
+                                            phoneNumber = parsed.phoneNumber,
+                                            platform = parsed.platform
+                                        )
+                                        callVibrationTimeoutJob?.cancel()
+                                        callVibrationTimeoutJob = serviceScope.launch {
+                                            delay(45_000L)
+                                            CallDetectionSyncHub.markVibrationStopped()
+                                            notificationHelper.stopCallDetectionVibration()
+                                            notificationHelper.cancelCallDetectionNotification()
+                                        }
+                                    }
+                                }
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
+                            }
+                            "CALL_ENDED" -> {
+                                val evtMs = evt.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                                val canReceive = !latestIsCodeSharerMode || AppForegroundTracker.isAdminUnlocked
+                                val parsed = CallDetectionCodec.decode(evt.payloadText, evtMs)
+                                if (parsed != null && canReceive) {
+                                    CallDetectionSyncHub.recordCallEnded(applicationContext, uid, parsed)
+                                    callVibrationTimeoutJob?.cancel()
+                                    notificationHelper.stopCallDetectionVibration()
+                                    notificationHelper.cancelCallDetectionNotification()
+                                }
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
+                            }
                         }
                         }
                     } catch (e: CancellationException) {
@@ -1245,18 +1373,6 @@ class PartnerSyncService : Service() {
                         val undeliveredIds = incoming.filter { it.deliveredAtMillis == 0L }.map { it.id }
                         if (undeliveredIds.isNotEmpty()) {
                             repository.markMessagesDelivered(conn.id, undeliveredIds)
-                        }
-
-                        val now = System.currentTimeMillis()
-                        // Delete messages we sent once the partner has read them (or 2 minutes after delivery) so Firestore stays clean
-                        val toDelete = messages.filter { msg ->
-                            (msg.senderId == uid && msg.readAtMillis > 0L) ||
-                                (msg.senderId == uid && msg.deliveredAtMillis > 0L && (now - msg.deliveredAtMillis) > 120_000L)
-                        }
-                        if (toDelete.isNotEmpty()) {
-                            launch {
-                                toDelete.forEach { msg -> repository.deleteMessage(conn.id, msg.id) }
-                            }
                         }
 
                         val firstLoadForConn = initializedConnIds.add(conn.id)
@@ -1490,7 +1606,29 @@ class PartnerSyncService : Service() {
         }
     }
 
-    private fun scheduleKeepAliveWatchdog(delayMs: Long = 5 * 60_000L, wakeup: Boolean = false) {
+    private fun schedulePresenceWakeAlarm(delayMs: Long = 22_000L) {
+        try {
+            if (explicitStopRequested || Firebase.auth.currentUser == null) return
+            val wakeIntent = Intent(applicationContext, BootAndRestartReceiver::class.java).apply {
+                action = BootAndRestartReceiver.ACTION_WAKE_PRESENCE_SYNC
+            }
+            val pi = PendingIntent.getBroadcast(
+                applicationContext,
+                4212,
+                wakeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val am = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            am.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + delayMs,
+                pi
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun scheduleKeepAliveWatchdog(delayMs: Long = 3 * 60_000L, wakeup: Boolean = true) {
         try {
             if (explicitStopRequested || Firebase.auth.currentUser == null) return
             val restartIntent = Intent(applicationContext, BootAndRestartReceiver::class.java).apply {

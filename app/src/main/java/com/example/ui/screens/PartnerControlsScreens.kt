@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.Contacts
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -54,10 +55,12 @@ import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.VideoFile
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -106,9 +109,11 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.material.icons.rounded.Refresh
+import com.example.data.CallDetectionEntry
 import com.example.data.PartnerConnection
 import com.example.data.PartnerEvent
 import com.example.data.PartnerMessage
+import com.example.data.PermissionKey
 import com.example.data.SharedFileEntry
 import com.example.data.TelemetryBundle
 import com.example.data.UiState
@@ -2112,3 +2117,337 @@ private fun PartnerActionHistoryCard(
         }
     }
 }
+
+@Composable
+fun CallDetectionScreen(
+    myProfile: UserProfile?,
+    activeConnection: PartnerConnection?,
+    partnerProfile: UserProfile?,
+    currentUserId: String,
+    callDetectionEnabled: Boolean,
+    isVibrationActive: Boolean,
+    activeCall: CallDetectionEntry?,
+    detectedCallsHistory: List<CallDetectionEntry>,
+    onToggleCallDetection: (Boolean) -> Unit,
+    onStopVibration: () -> Unit,
+    onClearHistory: () -> Unit,
+    onAddConnection: () -> Unit,
+    onOpenRewards: () -> Unit
+) {
+    val myPointsOk = myProfile?.hasActiveLovePoints() == true
+    val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
+    val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
+    val partnerPermMap = partnerProfile?.permissionsGrantedMap.orEmpty()
+    val partnerPhoneStateReady = partnerPermMap[PermissionKey.PHONE_STATE.key] == true
+    val partnerCallListenerReady = partnerPermMap[PermissionKey.CALL_DETECTION.key] == true
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        if (!myPointsOk || (activeConnection != null && partnerProfile != null && !partnerPointsOk)) {
+            InsufficientLovePointsGate(onOpenRewards = onOpenRewards)
+        } else if (activeConnection == null) {
+            NoPartnerConnectedCard(
+                subtitle = "Connect with a partner using their code to receive live vibration-only call detection from all apps.",
+                onAddConnection = onAddConnection
+            )
+        } else {
+            CopuleCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        PremiumIconBadge(icon = Icons.Rounded.PhoneInTalk)
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Call Detection", style = MaterialTheme.typography.titleLarge, color = TextPrimary)
+                            Text(
+                                text = "Monitoring ${partnerName ?: "Partner"} • Vibration Only",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = RoseMuted
+                            )
+                        }
+                    }
+                    StatusPill(
+                        text = when {
+                            isVibrationActive -> "Incoming Call"
+                            callDetectionEnabled -> "Active"
+                            else -> "Paused"
+                        },
+                        tone = when {
+                            isVibrationActive -> PillTone.AMBER
+                            callDetectionEnabled -> PillTone.GREEN
+                            else -> PillTone.RED
+                        }
+                    )
+                }
+
+                Text(
+                    text = "When enabled, any incoming call on ${partnerName ?: "your partner"}'s phone (Phone Call, WhatsApp, Messenger, Telegram, IMO, Instagram, Meet, Discord, etc.) triggers vibration-only alerts on your device and logs caller details below.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = BgSurfaceElevated,
+                    border = BorderStroke(1.dp, BorderRose),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Vibration-Only Call Detection",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = if (callDetectionEnabled) {
+                                    "ON — Vibrates & records live incoming calls"
+                                } else {
+                                    "OFF — Call alerts and vibration are paused"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = RoseMuted
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = callDetectionEnabled,
+                            onCheckedChange = onToggleCallDetection,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = BgDeep,
+                                checkedTrackColor = PinkPrimary,
+                                uncheckedThumbColor = RoseLabel,
+                                uncheckedTrackColor = BgInput,
+                                uncheckedBorderColor = BorderRose
+                            ),
+                            modifier = Modifier.testTag("call_detection_toggle")
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatusPill(
+                        text = if (partnerPhoneStateReady) "Phone Call: Ready" else "Phone Call: Missing",
+                        tone = if (partnerPhoneStateReady) PillTone.GREEN else PillTone.AMBER,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatusPill(
+                        text = if (partnerCallListenerReady) "All Apps: Ready" else "All Apps: Missing",
+                        tone = if (partnerCallListenerReady) PillTone.GREEN else PillTone.AMBER,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (!partnerPhoneStateReady || !partnerCallListenerReady) {
+                    Text(
+                        text = "Ask ${partnerName ?: "your partner"} to grant Phone Call Status and Call Detection (All Apps) in their Permissions panel so calls across SIM and social apps sync reliably.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RoseMuted
+                    )
+                }
+            }
+
+            if (isVibrationActive && activeCall != null) {
+                CopuleCard(borderColor = PinkPrimary) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            PremiumIconBadge(
+                                icon = Icons.Rounded.Vibration,
+                                tint = PinkPrimary,
+                                containerColor = PinkMutedFill,
+                                borderColor = PinkPrimary.copy(alpha = 0.6f)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Live Incoming Call",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = PinkPrimary
+                                )
+                                Text(
+                                    text = "${partnerName ?: "Partner"}'s device is ringing",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = RoseMuted
+                                )
+                            }
+                        }
+                        StatusPill(text = activeCall.platform, tone = PillTone.AMBER)
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = BgSurfaceElevated,
+                        border = BorderStroke(1.dp, BorderRose),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = activeCall.callerName,
+                                style = MaterialTheme.typography.titleLarge,
+                                color = TextPrimary
+                            )
+                            Text(
+                                text = "Number: ${activeCall.phoneNumber}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = RoseLabel
+                            )
+                            Text(
+                                text = "Platform: ${activeCall.platform} • ${formatShortDateTime(activeCall.timestampMillis)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = PinkPrimary
+                            )
+                        }
+                    }
+
+                    OutlinedRoseButton(
+                        text = "Stop Vibration",
+                        borderColor = PinkPrimary,
+                        contentColor = PinkPrimary,
+                        onClick = onStopVibration,
+                        modifier = Modifier.fillMaxWidth(),
+                        testTag = "stop_call_vibration_btn"
+                    )
+                }
+            }
+
+            CopuleCard(modifier = Modifier.testTag("call_detection_history_card")) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Detected Calls", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                        StatusPill(
+                            text = "${detectedCallsHistory.size}",
+                            tone = if (detectedCallsHistory.isNotEmpty()) PillTone.ROSE else PillTone.AMBER,
+                            showDot = false
+                        )
+                    }
+                    if (detectedCallsHistory.isNotEmpty()) {
+                        TextButton(
+                            onClick = onClearHistory,
+                            modifier = Modifier.testTag("clear_call_detection_history_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Clear History",
+                                tint = RoseLabel,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("Clear", color = RoseLabel)
+                        }
+                    }
+                }
+
+                if (detectedCallsHistory.isEmpty()) {
+                    Text(
+                        text = "Incoming SIM and messaging app calls detected on ${partnerName ?: "your partner"}'s phone will show caller name, number, and platform here.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = RoseMuted
+                    )
+                } else {
+                    detectedCallsHistory.forEach { call ->
+                        val isRinging = call.status.equals("RINGING", ignoreCase = true)
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = BgSurfaceElevated,
+                            border = BorderStroke(1.dp, if (isRinging) PinkPrimary.copy(alpha = 0.7f) else BorderRose),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = call.callerName.ifBlank { "Unknown Caller" },
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    StatusPill(
+                                        text = if (isRinging) "Ringing" else "Ended",
+                                        tone = if (isRinging) PillTone.AMBER else PillTone.GREEN,
+                                        showDot = isRinging
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Number: ${call.phoneNumber.ifBlank { "Unavailable" }}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = RoseLabel,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    StatusPill(
+                                        text = call.platform.ifBlank { "Phone Call" },
+                                        tone = PillTone.ROSE,
+                                        showDot = false
+                                    )
+                                }
+                                Text(
+                                    text = formatShortDateTime(call.timestampMillis),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PinkPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

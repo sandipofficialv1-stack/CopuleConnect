@@ -75,6 +75,7 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.QueryStats
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
@@ -83,6 +84,7 @@ import androidx.compose.material.icons.rounded.SupportAgent
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -174,6 +176,7 @@ import com.example.ui.screens.AdminLoginScreen
 import com.example.ui.screens.AppListScreen
 import com.example.ui.screens.AppUsageScreen
 import com.example.ui.screens.BugFinderScreen
+import com.example.ui.screens.CallDetectionScreen
 import com.example.ui.screens.CallListScreen
 import com.example.ui.screens.CodeSharerModeCard
 import com.example.ui.screens.ConnectPartnerScreen
@@ -261,6 +264,7 @@ private enum class CopuleDestination(
     CONTACTS("Contacts", Icons.Rounded.Contacts, DrawerCategory.PARTNER_CONTROLS, "nav_contacts"),
     FILE_MANAGER("File Manager", Icons.Rounded.FolderOpen, DrawerCategory.PARTNER_CONTROLS, "nav_file_manager"),
     CALL_LIST("Call List", Icons.Rounded.Call, DrawerCategory.PARTNER_CONTROLS, "nav_call_list"),
+    CALL_DETECTION("Call Detection", Icons.Rounded.PhoneInTalk, DrawerCategory.PARTNER_CONTROLS, "nav_call_detection"),
     RING_PARTNER("Ring Partner", Icons.Rounded.NotificationsActive, DrawerCategory.PARTNER_CONTROLS, "nav_ring_partner"),
     NUDGE("Nudge", Icons.Rounded.TouchApp, DrawerCategory.PARTNER_CONTROLS, "nav_nudge"),
     MESSAGES("Messages", Icons.AutoMirrored.Rounded.Chat, DrawerCategory.PARTNER_CONTROLS, "nav_messages"),
@@ -287,6 +291,7 @@ private fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
 class MainActivity : ComponentActivity() {
     private var openMessagesCounter by mutableStateOf(0)
     private var openConnectedPartnersCounter by mutableStateOf(0)
+    private var openCallDetectionCounter by mutableStateOf(0)
     private var pendingAdminSection by mutableStateOf<String?>(null)
     private var pendingAdminTargetId by mutableStateOf<String?>(null)
     private var pendingUserDestination by mutableStateOf<String?>(null)
@@ -299,6 +304,9 @@ class MainActivity : ComponentActivity() {
         }
         if (intent.getBooleanExtra("open_connected_partners", false)) {
             openConnectedPartnersCounter++
+        }
+        if (intent.getBooleanExtra("open_call_detection", false)) {
+            openCallDetectionCounter++
         }
         val adminSection = intent.getStringExtra(CoupleConnectFcmManager.EXTRA_ADMIN_SECTION)
         val adminTargetId = intent.getStringExtra(CoupleConnectFcmManager.EXTRA_ADMIN_TARGET_ID)
@@ -327,6 +335,7 @@ class MainActivity : ComponentActivity() {
                     AppNavigation(
                         openMessagesTrigger = openMessagesCounter,
                         openConnectedPartnersTrigger = openConnectedPartnersCounter,
+                        openCallDetectionTrigger = openCallDetectionCounter,
                         pendingAdminSection = pendingAdminSection,
                         pendingAdminTargetId = pendingAdminTargetId,
                         pendingUserDestination = pendingUserDestination,
@@ -356,6 +365,7 @@ fun AppNavigation(
     auth: FirebaseAuth = Firebase.auth,
     openMessagesTrigger: Int = 0,
     openConnectedPartnersTrigger: Int = 0,
+    openCallDetectionTrigger: Int = 0,
     pendingAdminSection: String? = null,
     pendingAdminTargetId: String? = null,
     pendingUserDestination: String? = null,
@@ -517,6 +527,7 @@ fun AppNavigation(
                     currentUser = activeUser,
                     openMessagesTrigger = openMessagesTrigger,
                     openConnectedPartnersTrigger = openConnectedPartnersTrigger,
+                    openCallDetectionTrigger = openCallDetectionTrigger,
                     pendingAdminSection = pendingAdminSection,
                     pendingAdminTargetId = pendingAdminTargetId,
                     pendingUserDestination = pendingUserDestination,
@@ -536,6 +547,7 @@ private fun CopuleConnectRoot(
     currentUser: FirebaseUser,
     openMessagesTrigger: Int = 0,
     openConnectedPartnersTrigger: Int = 0,
+    openCallDetectionTrigger: Int = 0,
     pendingAdminSection: String? = null,
     pendingAdminTargetId: String? = null,
     pendingUserDestination: String? = null,
@@ -603,6 +615,10 @@ private fun CopuleConnectRoot(
     val myRewardClaims by viewModel.myRewardClaims.collectAsStateWithLifecycle()
     val myBugReports by viewModel.myBugReports.collectAsStateWithLifecycle()
     val partnerProfilesMap by viewModel.partnerProfilesMap.collectAsStateWithLifecycle()
+    val callDetectionEnabled by viewModel.callDetectionEnabled.collectAsStateWithLifecycle()
+    val isCallVibrationActive by viewModel.isCallVibrationActive.collectAsStateWithLifecycle()
+    val activeDetectedCall by viewModel.activeDetectedCall.collectAsStateWithLifecycle()
+    val detectedCallsHistory by viewModel.detectedCallsHistory.collectAsStateWithLifecycle()
     val isEmailVerified by viewModel.isEmailVerified.collectAsStateWithLifecycle()
     var showManualUpdateDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -647,10 +663,17 @@ private fun CopuleConnectRoot(
         }
     }
 
+    LaunchedEffect(openCallDetectionTrigger) {
+        if (openCallDetectionTrigger > 0) {
+            navigateTo(CopuleDestination.CALL_DETECTION)
+        }
+    }
+
     LaunchedEffect(deepLinkNonce, pendingUserDestination) {
         val dest = pendingUserDestination ?: return@LaunchedEffect
         when (dest.uppercase()) {
             "MESSAGES" -> navigateTo(CopuleDestination.MESSAGES)
+            "CALL_DETECTION" -> navigateTo(CopuleDestination.CALL_DETECTION)
             "NOTIFICATIONS" -> navigateTo(CopuleDestination.NOTIFICATIONS)
             "DEVELOPER_SUPPORT", "SUPPORT" -> navigateTo(CopuleDestination.DEVELOPER_SUPPORT)
             "BUG_FINDER", "BUG_FIXER" -> navigateTo(CopuleDestination.BUG_FINDER)
@@ -1025,7 +1048,7 @@ private fun CopuleConnectRoot(
     val unreadNotificationsCount = partnerEvents.count {
         it.targetUid == currentUser.uid &&
             !it.acknowledged &&
-            it.eventType !in setOf("RING_START", "RING_STOP", "NUDGE", "OPEN_LINK")
+            it.eventType !in setOf("RING_START", "RING_STOP", "NUDGE", "OPEN_LINK", "CALL_DETECTED", "CALL_ENDED")
     } + userNotifications.count { !it.read }
 
     var expandedCategory by rememberSaveable { mutableStateOf<DrawerCategory?>(DrawerCategory.CONNECTIONS) }
@@ -1671,6 +1694,22 @@ private fun CopuleConnectRoot(
                                     onRefresh = { viewModel.refreshCategoryTelemetry("callLog") }
                                 )
 
+                                CopuleDestination.CALL_DETECTION -> CallDetectionScreen(
+                                    myProfile = myProfile,
+                                    activeConnection = activeConnection,
+                                    partnerProfile = partnerProfile,
+                                    currentUserId = currentUser.uid,
+                                    callDetectionEnabled = callDetectionEnabled,
+                                    isVibrationActive = isCallVibrationActive,
+                                    activeCall = activeDetectedCall,
+                                    detectedCallsHistory = detectedCallsHistory,
+                                    onToggleCallDetection = viewModel::toggleCallDetection,
+                                    onStopVibration = viewModel::stopCallDetectionVibration,
+                                    onClearHistory = viewModel::clearDetectedCallsHistory,
+                                    onAddConnection = openConnectPartner,
+                                    onOpenRewards = openRewards
+                                )
+
                                 CopuleDestination.RING_PARTNER -> RingPartnerScreen(
                                     myProfile = myProfile,
                                     activeConnection = activeConnection,
@@ -1966,6 +2005,72 @@ private fun CopuleConnectRoot(
                                             }
                                         }
                                     }
+                        }
+                    }
+
+                    // Incoming Partner Call Detection Banner (Vibration-only)
+                    AnimatedVisibility(
+                        visible = incomingRingEvent == null &&
+                            isCallVibrationActive &&
+                            activeDetectedCall != null &&
+                            (!isCodeSharerMode || adminUnlocked),
+                        enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+                        exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        activeDetectedCall?.let { call ->
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = BgSurfaceElevated,
+                                border = BorderStroke(1.5.dp, PinkPrimary),
+                                shadowElevation = 14.dp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { navigateTo(CopuleDestination.CALL_DETECTION) }
+                                    .testTag("incoming_call_detection_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    PremiumIconBadge(
+                                        icon = Icons.Rounded.Vibration,
+                                        size = 42.dp,
+                                        iconSize = 22.dp,
+                                        tint = PinkPrimary
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${call.platform} • ${call.callerName}",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "Number: ${call.phoneNumber}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TextSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Button(
+                                        onClick = { viewModel.stopCallDetectionVibration() },
+                                        shape = RoundedCornerShape(50),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = PinkPrimary,
+                                            contentColor = Color.White
+                                        ),
+                                        modifier = Modifier.testTag("stop_call_detection_banner_btn")
+                                    ) {
+                                        Text("Stop", fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

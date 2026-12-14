@@ -12,6 +12,7 @@ class BootAndRestartReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_RESTART_SYNC_SERVICE = "com.sandip.copuleconnect.ACTION_RESTART_SYNC_SERVICE"
+        const val ACTION_WAKE_PRESENCE_SYNC = "com.sandip.copuleconnect.ACTION_WAKE_PRESENCE_SYNC"
     }
 
     override fun onReceive(context: Context, intent: Intent?) {
@@ -20,6 +21,22 @@ class BootAndRestartReceiver : BroadcastReceiver() {
             return
         }
         try {
+            if (action == ACTION_WAKE_PRESENCE_SYNC) {
+                val signedIn = try {
+                    Firebase.auth.currentUser != null
+                } catch (_: Throwable) {
+                    false
+                }
+                if (signedIn && !PartnerSyncService.isExplicitlyStopped(context)) {
+                    if (PartnerSyncService.isRunning()) {
+                        PartnerSyncService.wakePresenceSync(context)
+                    } else {
+                        SyncWatchdogJobService.schedule(context)
+                        PartnerSyncService.start(context)
+                    }
+                }
+                return
+            }
             if (action == Intent.ACTION_BOOT_COMPLETED ||
                 action == Intent.ACTION_LOCKED_BOOT_COMPLETED ||
                 action == Intent.ACTION_USER_UNLOCKED ||

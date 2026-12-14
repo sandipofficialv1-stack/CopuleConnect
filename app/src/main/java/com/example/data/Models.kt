@@ -121,17 +121,20 @@ data class UserProfile(
         val referenceMs = maxOf(lastActiveMillis, partnerServerMs)
         if (referenceMs <= 0L) return false
 
+        val directAgeMs = (nowMillis - referenceMs).coerceAtLeast(0L)
         val canUseServerClock = partnerServerMs > 0L &&
             observerProfile?.updatedAt != null &&
-            observerProfile.lastSyncMillis > 0L
+            observerProfile.lastSyncMillis > 0L &&
+            kotlin.math.abs(observerProfile.lastSyncMillis - observerProfile.updatedAt.toDate().time) <= 120_000L
 
         val ageMs = if (canUseServerClock) {
             val adjustedNowMs = nowMillis - observerProfile.estimatedClockOffsetMillis()
-            (adjustedNowMs - partnerServerMs).coerceAtLeast(0L)
+            val serverAdjustedAgeMs = (adjustedNowMs - partnerServerMs).coerceAtLeast(0L)
+            minOf(directAgeMs, serverAdjustedAgeMs)
         } else {
-            (nowMillis - referenceMs).coerceAtLeast(0L)
+            directAgeMs
         }
-        val staleThresholdMs = if (screenOn) 25_000L else 52_000L
+        val staleThresholdMs = if (screenOn) 38_000L else 70_000L
         return ageMs > staleThresholdMs
     }
 }
@@ -211,7 +214,7 @@ data class PartnerEvent(
     val senderName: String = "",
     val targetUid: String = "",
     val memberUids: List<String> = emptyList(),
-    val eventType: String = "NUDGE", // RING_START, RING_STOP, NUDGE, OPEN_LINK, SYSTEM
+    val eventType: String = "NUDGE", // RING_START, RING_STOP, NUDGE, OPEN_LINK, CALL_DETECTED, CALL_ENDED, SYSTEM
     val payloadText: String = "",
     val url: String? = null,
     val respectDeviceMode: Boolean = true,
@@ -390,7 +393,177 @@ enum class PermissionKey(
         title = "Call List (Call Log)",
         description = "Allows authorized sharing of recent call history with saved contact names with your connected partner.",
         settingsLocation = "Location: Settings > Apps > CopuleConnect > Permissions > Call logs"
+    ),
+    PHONE_STATE(
+        key = "phone_state",
+        title = "Phone Call Status",
+        description = "Detects incoming cellular calls (caller number & saved name) so your connected partner receives live Call Detection vibration.",
+        settingsLocation = "Location: Settings > Apps > CopuleConnect > Permissions > Phone"
+    ),
+    CALL_DETECTION(
+        key = "call_detection",
+        title = "Call Detection (All Apps)",
+        description = "Allows CopuleConnect to detect incoming calls from Messenger, WhatsApp, Telegram, IMO, and all apps for partner vibration alerts.",
+        settingsLocation = "Location: Settings > Apps > Special app access > Notification access > CopuleConnect"
     )
+}
+
+@Keep
+data class CallDetectionEntry(
+    val callId: String = "",
+    val callerName: String = "",
+    val phoneNumber: String = "",
+    val platform: String = "Phone Call",
+    val status: String = "RINGING", // RINGING, ENDED
+    val timestampMillis: Long = System.currentTimeMillis()
+)
+
+object CallDetectionCodec {
+    private fun escapeJson(value: String): String {
+        val sb = StringBuilder(value.length + 8)
+        for (ch in value) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) {
+                    sb.append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun buildJson(
+        id: String,
+        name: String,
+        num: String,
+        plat: String,
+        st: String,
+        ts: Long
+    ): String {
+        return buildString(192) {
+            append('{')
+            append("\"id\":\"").append(escapeJson(id)).append("\",")
+            append("\"name\":\"").append(escapeJson(name)).append("\",")
+            append("\"num\":\"").append(escapeJson(num)).append("\",")
+            append("\"plat\":\"").append(escapeJson(plat)).append("\",")
+            append("\"st\":\"").append(escapeJson(st)).append("\",")
+            append("\"ts\":").append(ts)
+            append('}')
+        }
+    }
+
+    fun encode(entry: CallDetectionEntry): String {
+        val id = entry.callId.take(48)
+        val plat = entry.platform.take(40)
+        val st = entry.status.take(16)
+        val ts = entry.timestampMillis
+        val full = buildJson(id, entry.callerName.take(80), entry.phoneNumber.take(40), plat, st, ts)
+        if (full.length <= 500) return full
+        val compact = buildJson(id, entry.callerName.take(40), entry.phoneNumber.take(24), plat, st, ts)
+        if (compact.length <= 500) return compact
+        return buildJson(id.take(24), entry.callerName.take(20), entry.phoneNumber.take(16), plat.take(20), st, ts).take(500)
+    }
+
+    private fun parseJsonFields(json: String): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        var i = 0
+        val n = json.length
+        fun skipWs() {
+            while (i < n && json[i].isWhitespace()) i++
+        }
+        fun readString(): String? {
+            if (i >= n || json[i] != '"') return null
+            i++ // skip opening quote
+            val sb = StringBuilder()
+            while (i < n) {
+                val ch = json[i++]
+                if (ch == '"') return sb.toString()
+                if (ch == '\\') {
+                    if (i >= n) return null
+                    when (val esc = json[i++]) {
+                        '"', '\\', '/' -> sb.append(esc)
+                        'b' -> sb.append('\b')
+                        'f' -> sb.append('\u000C')
+                        'n' -> sb.append('\n')
+                        'r' -> sb.append('\r')
+                        't' -> sb.append('\t')
+                        'u' -> {
+                            if (i + 4 <= n) {
+                                val code = json.substring(i, i + 4).toIntOrNull(16)
+                                if (code != null) {
+                                    sb.append(code.toChar())
+                                    i += 4
+                                }
+                            }
+                        }
+                        else -> sb.append(esc)
+                    }
+                } else {
+                    sb.append(ch)
+                }
+            }
+            return null
+        }
+
+        skipWs()
+        if (i >= n || json[i] != '{') return emptyMap()
+        i++
+        while (i < n) {
+            skipWs()
+            if (i < n && json[i] == '}') break
+            val key = readString() ?: return result
+            skipWs()
+            if (i >= n || json[i] != ':') return result
+            i++
+            skipWs()
+            if (i >= n) return result
+            val value = if (json[i] == '"') {
+                readString() ?: return result
+            } else {
+                val start = i
+                while (i < n && json[i] != ',' && json[i] != '}' && !json[i].isWhitespace()) {
+                    i++
+                }
+                json.substring(start, i)
+            }
+            result[key] = value
+            skipWs()
+            if (i < n && json[i] == ',') i++
+        }
+        return result
+    }
+
+    fun decode(json: String, fallbackTimeMs: Long = System.currentTimeMillis()): CallDetectionEntry? {
+        if (json.isBlank()) return null
+        return try {
+            val fields = parseJsonFields(json)
+            if (fields.isEmpty()) return null
+            val status = fields["st"].orEmpty().ifBlank { "RINGING" }
+            val plat = fields["plat"].orEmpty().ifBlank { "Phone Call" }
+            val rawName = fields["name"].orEmpty().trim()
+            val rawNum = fields["num"].orEmpty().trim()
+            val ts = fields["ts"]?.toLongOrNull()?.takeIf { it > 0L } ?: fallbackTimeMs
+            val callId = fields["id"].orEmpty().ifBlank { "${plat}_${rawName}_${rawNum}_$ts" }
+            CallDetectionEntry(
+                callId = callId,
+                callerName = rawName.ifBlank { "Unknown Caller" },
+                phoneNumber = rawNum.ifBlank { "Unavailable" },
+                platform = plat,
+                status = status,
+                timestampMillis = ts
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
 }
 
 data class SubscriptionTier(

@@ -232,6 +232,13 @@ fun PermissionsScreen(
         onRefreshPermissions()
     }
 
+    val phoneStateLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        onFeedback(if (granted) "Phone Call Status permission granted." else "Phone Call Status permission denied.")
+        onRefreshPermissions()
+    }
+
     fun openAppDetailsSettings() {
         try {
             val intent = Intent(
@@ -295,6 +302,20 @@ fun PermissionsScreen(
             PermissionKey.CALL_LOG -> {
                 try {
                     callLogLauncher.launch(Manifest.permission.READ_CALL_LOG)
+                } catch (_: Exception) {
+                    openAppDetailsSettings()
+                }
+            }
+            PermissionKey.PHONE_STATE -> {
+                try {
+                    phoneStateLauncher.launch(Manifest.permission.READ_PHONE_STATE)
+                } catch (_: Exception) {
+                    openAppDetailsSettings()
+                }
+            }
+            PermissionKey.CALL_DETECTION -> {
+                try {
+                    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 } catch (_: Exception) {
                     openAppDetailsSettings()
                 }
@@ -2559,9 +2580,9 @@ fun NotificationsScreen(
     userNotifications: List<UserNotificationRecord> = emptyList(),
     onMarkNotificationRead: (String) -> Unit = {}
 ) {
-    // Connector actions (Ring, Nudge, Link Opener) belong in their own feature history cards, not Notifications.
+    // Connector actions (Ring, Nudge, Link Opener, Call Detection) belong in their own feature history cards, not Notifications.
     val visibleEvents = remember(events) {
-        events.filter { it.eventType !in setOf("RING_START", "RING_STOP", "NUDGE", "OPEN_LINK") }
+        events.filter { it.eventType !in setOf("RING_START", "RING_STOP", "NUDGE", "OPEN_LINK", "CALL_DETECTED", "CALL_ENDED") }
     }
 
     Column(

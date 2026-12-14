@@ -1798,7 +1798,8 @@ class CopuleConnectRepository private constructor(
             val col = firestore.collection("connections").document(connectionId).collection("messages")
             val snap = col.whereArrayContains("memberUids", uid).get().await()
             val expiredRefs = snap.documents.mapNotNull { doc ->
-                val createdMs = doc.getTimestamp("createdAt")?.toDate()?.time ?: return@mapNotNull null
+                val createdMs = (doc.getTimestamp("createdAt") ?: doc.getTimestamp("updatedAt"))
+                    ?.toDate()?.time ?: return@mapNotNull null
                 if (createdMs > 0L && (nowMs - createdMs) >= LocalChatStore.MESSAGE_TTL_MS) {
                     doc.reference
                 } else {

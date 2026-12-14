@@ -177,7 +177,7 @@ class DeviceTelemetryCollector(private val context: Context) {
     @Suppress("DEPRECATION")
     fun collectNetworkStatus(): String {
         val cm = connectivityManager ?: return "Disconnected"
-        fun hasWorkingTransport(caps: NetworkCapabilities?): Boolean {
+        fun hasWorkingTransport(caps: NetworkCapabilities?, requireValidated: Boolean): Boolean {
             if (caps == null) return false
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
@@ -185,7 +185,10 @@ class DeviceTelemetryCollector(private val context: Context) {
             ) {
                 return false
             }
-            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+                return false
+            }
+            if (requireValidated && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
                 return false
             }
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
@@ -195,15 +198,23 @@ class DeviceTelemetryCollector(private val context: Context) {
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_LOWPAN))
         }
-        val activeConnected = try {
-            val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-            hasWorkingTransport(activeCaps)
+        val activeCaps = try {
+            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
         } catch (_: Throwable) {
-            false
+            null
         }
-        if (activeConnected) return "Connected"
+        if (hasWorkingTransport(activeCaps, requireValidated = true)) return "Connected"
+        val allNetworks = try {
+            cm.allNetworks.toList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        if (allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net), requireValidated = true) }) {
+            return "Connected"
+        }
+        if (hasWorkingTransport(activeCaps, requireValidated = false)) return "Connected"
         val fallbackConnected = try {
-            cm.allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net)) }
+            allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net), requireValidated = false) }
         } catch (_: Throwable) {
             false
         }
@@ -259,6 +270,66 @@ class DeviceTelemetryCollector(private val context: Context) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED
     } catch (_: Throwable) {
         false
+    }
+
+    fun hasPhoneStatePermission(): Boolean = try {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun hasCallDetectionAccess(): Boolean = try {
+        val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
+        flat.split(':').any { entry ->
+            val comp = android.content.ComponentName.unflattenFromString(entry)
+            comp?.packageName == context.packageName || entry.contains(context.packageName)
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun resolveContactNameForNumber(number: String): String {
+        val clean = number.trim()
+        if (clean.isBlank() || !hasContactsPermission()) return ""
+        return try {
+            val uri = Uri.withAppendedPath(
+                ContactsContract.PhoneLookup.CONTENT_FILTER_URI,
+                Uri.encode(clean)
+            )
+            context.contentResolver.query(
+                uri,
+                arrayOf(ContactsContract.PhoneLookup.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)?.trim().orEmpty().take(60)
+                } else ""
+            }.orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    fun resolvePhoneNumberForContactName(contactName: String): String {
+        val clean = contactName.trim()
+        if (clean.isBlank() || !hasContactsPermission()) return ""
+        return try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} = ?",
+                arrayOf(clean),
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(0)?.trim().orEmpty().take(32)
+                } else ""
+            }.orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
     }
 
     fun hasAllFilesAccess(): Boolean {
@@ -325,7 +396,9 @@ class DeviceTelemetryCollector(private val context: Context) {
             PermissionKey.DND_ACCESS.key to hasDndAccess(),
             PermissionKey.RING_ALERTS.key to notif,
             PermissionKey.LINK_OPENER.key to canOpenExternalLinks(),
-            PermissionKey.CALL_LOG.key to hasCallLogPermission()
+            PermissionKey.CALL_LOG.key to hasCallLogPermission(),
+            PermissionKey.PHONE_STATE.key to hasPhoneStatePermission(),
+            PermissionKey.CALL_DETECTION.key to hasCallDetectionAccess()
         )
     }
 
@@ -452,7 +525,7 @@ class DeviceTelemetryCollector(private val context: Context) {
         val queryStart = if (isInitialOrStale) {
             now - 3 * 3600_000L
         } else {
-            (prevScan - 1_500L).coerceAtLeast(now - 10_000L)
+            (prevScan - 4_000L).coerceAtLeast(now - 25_000L)
         }
 
         val event = UsageEvents.Event()
@@ -488,16 +561,19 @@ class DeviceTelemetryCollector(private val context: Context) {
 
         if (latestPkgInWindow != null) {
             cachedForegroundPkg = latestPkgInWindow
-        } else if (isInitialOrStale && cachedForegroundPkg == null) {
+        } else if (isInitialOrStale || cachedForegroundPkg == null) {
             val recentStats = try {
                 usm.queryUsageStats(UsageStatsManager.INTERVAL_BEST, now - 6 * 3600_000L, now).orEmpty()
             } catch (_: Exception) {
                 emptyList()
             }
-            cachedForegroundPkg = recentStats
+            val topRecent = recentStats
                 .filter { it.packageName != "com.android.systemui" && it.packageName != "android" }
                 .maxByOrNull { it.lastTimeUsed }
                 ?.packageName
+            if (!topRecent.isNullOrBlank()) {
+                cachedForegroundPkg = topRecent
+            }
         }
 
         lastEventScanTimeMs = now

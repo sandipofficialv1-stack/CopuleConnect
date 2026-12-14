@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AppBannerRecord
 import com.example.data.ApplicationSettingsConfig
 import com.example.data.BugReportRecord
+import com.example.data.CallDetectionCodec
+import com.example.data.CallDetectionEntry
 import com.example.data.ConnectionLog
 import com.example.data.CopuleConnectRepository
 import com.example.data.DailyTaskReward
@@ -34,6 +36,7 @@ import com.example.data.UserProfile
 import com.example.data.UserSubscriptionRecord
 import com.example.data.WalletAndRewardsRepository
 import com.example.device.AppForegroundTracker
+import com.example.device.CallDetectionSyncHub
 import com.example.device.CoupleConnectFcmManager
 import com.example.device.DeviceTelemetryCollector
 import com.example.device.HandledEventsTracker
@@ -268,6 +271,11 @@ class CopuleConnectViewModel internal constructor(
 
     val partnerProfilesMap: StateFlow<Map<String, UserProfile>> = LivePartnerStateHub.partnerProfiles
 
+    val callDetectionEnabled: StateFlow<Boolean> = CallDetectionSyncHub.enabled
+    val isCallVibrationActive: StateFlow<Boolean> = CallDetectionSyncHub.isVibrationActive
+    val activeDetectedCall: StateFlow<CallDetectionEntry?> = CallDetectionSyncHub.activeCall
+    val detectedCallsHistory: StateFlow<List<CallDetectionEntry>> = CallDetectionSyncHub.history
+
     // Kept empty for screen-signature compatibility; live counters are persisted in LocalRewardsStore.
     val pendingUsageBuffer: StateFlow<PendingUsageBuffer> =
         MutableStateFlow(PendingUsageBuffer()).asStateFlow()
@@ -279,6 +287,7 @@ class CopuleConnectViewModel internal constructor(
     private var profileEnsureJob: Job? = null
     private var outgoingRingTimeoutJob: Job? = null
     private var incomingRingTimeoutJob: Job? = null
+    private var callVibrationTimeoutJob: Job? = null
     private var nudgeDismissJob: Job? = null
     private var cooldownJob: Job? = null
 
@@ -467,6 +476,7 @@ class CopuleConnectViewModel internal constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
+        CallDetectionSyncHub.ensureLoaded(appContext, authSession.uid)
         if (startBackgroundService) {
             notificationHelper.ensureChannels()
             CoupleConnectFcmManager.ensureChannels(appContext)
@@ -731,6 +741,57 @@ class CopuleConnectViewModel internal constructor(
                             "DISCONNECT_RESPONSE" -> {
                                 if (isFreshNotification) {
                                     _events.tryEmit(evt.payloadText)
+                                }
+                                chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
+                            }
+                            "CALL_DETECTED" -> {
+                                val evtMs = evt.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                                val isFresh = isFreshNotification && (System.currentTimeMillis() - evtMs) <= 60_000L
+                                val canReceive = !isCodeSharerMode.value || _adminUnlocked.value
+                                val parsed = CallDetectionCodec.decode(evt.payloadText, evtMs)
+                                val senderDisplayName = ((connectionsState.value as? UiState.Success)?.data
+                                    ?.firstOrNull { it.id == evt.connectionId }
+                                    ?.partnerDisplayNameFor(authSession.uid))
+                                    ?: evt.senderName
+                                if (parsed != null && canReceive && isFreshNotification) {
+                                    val enabled = CallDetectionSyncHub.isEnabled(appContext, authSession.uid)
+                                    val shouldVibrate = enabled && isFresh
+                                    CallDetectionSyncHub.recordIncomingCall(
+                                        context = appContext,
+                                        uid = authSession.uid,
+                                        entry = parsed,
+                                        activateVibration = shouldVibrate
+                                    )
+                                    if (shouldVibrate) {
+                                        notificationHelper.startCallDetectionVibration()
+                                        notificationHelper.showIncomingCallDetectionNotification(
+                                            partnerName = senderDisplayName,
+                                            callerName = parsed.callerName,
+                                            phoneNumber = parsed.phoneNumber,
+                                            platform = parsed.platform
+                                        )
+                                        callVibrationTimeoutJob?.cancel()
+                                        callVibrationTimeoutJob = launch {
+                                            delay(45_000L)
+                                            CallDetectionSyncHub.markVibrationStopped()
+                                            notificationHelper.stopCallDetectionVibration()
+                                            notificationHelper.cancelCallDetectionNotification()
+                                        }
+                                    }
+                                }
+                                chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
+                            }
+                            "CALL_ENDED" -> {
+                                val evtMs = evt.createdAt?.toDate()?.time ?: System.currentTimeMillis()
+                                val canReceive = !isCodeSharerMode.value || _adminUnlocked.value
+                                val parsed = CallDetectionCodec.decode(evt.payloadText, evtMs)
+                                if (parsed != null && canReceive && isFreshNotification) {
+                                    CallDetectionSyncHub.recordCallEnded(appContext, authSession.uid, parsed)
+                                    callVibrationTimeoutJob?.cancel()
+                                    notificationHelper.stopCallDetectionVibration()
+                                    notificationHelper.cancelCallDetectionNotification()
                                 }
                                 chatStore.markEventAcknowledged(evt.connectionId, evt.id)
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
@@ -1400,6 +1461,34 @@ class CopuleConnectViewModel internal constructor(
     fun dismissNudgePopup() {
         nudgeDismissJob?.cancel()
         _activeNudgePopup.value = null
+    }
+
+    fun toggleCallDetection(enabled: Boolean) {
+        CallDetectionSyncHub.setEnabled(appContext, authSession.uid, enabled)
+        if (!enabled) {
+            callVibrationTimeoutJob?.cancel()
+            notificationHelper.stopCallDetectionVibration()
+            notificationHelper.cancelCallDetectionNotification()
+        }
+        _events.tryEmit(
+            if (enabled) "Call Detection vibration enabled."
+            else "Call Detection turned off."
+        )
+    }
+
+    fun stopCallDetectionVibration() {
+        callVibrationTimeoutJob?.cancel()
+        CallDetectionSyncHub.markVibrationStopped()
+        notificationHelper.stopCallDetectionVibration()
+        notificationHelper.cancelCallDetectionNotification()
+    }
+
+    fun clearDetectedCallsHistory() {
+        callVibrationTimeoutJob?.cancel()
+        notificationHelper.stopCallDetectionVibration()
+        notificationHelper.cancelCallDetectionNotification()
+        CallDetectionSyncHub.clearHistory(appContext, authSession.uid)
+        _events.tryEmit("Call detection history cleared.")
     }
 
     fun sendLinkOpener(rawUrl: String) {

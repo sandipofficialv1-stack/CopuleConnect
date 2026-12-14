@@ -614,7 +614,7 @@ class SuperAdminViewModel internal constructor(
     }
 
     fun sendUserUpdateNotification(targetUid: String) = withActiveAdmin { sess, repo ->
-        val targetVersion = "v" + appSettings.value.latestVersion.ifBlank { "2.8.9" }
+        val targetVersion = "v" + appSettings.value.latestVersion.ifBlank { "3.2.1" }
         repo.sendUserUpdateNotification(targetUid, targetVersion, sess.adminUid, sess.keyAuthUsername)
             .onSuccess { _toastEvents.tryEmit("Update alert ($targetVersion) sent to user!") }
             .onFailure { _toastEvents.tryEmit(it.localizedMessage ?: "Failed to send update alert.") }

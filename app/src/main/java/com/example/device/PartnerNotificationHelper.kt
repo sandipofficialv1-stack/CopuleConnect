@@ -119,6 +119,7 @@ object ActiveAudioController {
 
     fun startRingtoneAndVibrate(context: Context, respectDeviceMode: Boolean = false) {
         stopRingtoneAndVibrate(context)
+        isRingSessionActive = true
         val appCtx = context.applicationContext
         val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -254,6 +255,8 @@ object ActiveAudioController {
             activeRingtone = null
         }
 
+        isRingSessionActive = false
+        isCallDetectionVibrating = false
         try {
             getVibrator(appCtx)?.cancel()
         } catch (_: Exception) {
@@ -286,9 +289,34 @@ object ActiveAudioController {
         }
     }
 
+    @Volatile
+    private var isRingSessionActive: Boolean = false
+
+    @Volatile
+    private var isCallDetectionVibrating: Boolean = false
+
     fun pulseNudgeVibration(context: Context) {
         triggerVibration(context, longArrayOf(0, 120, 80, 120), -1)
     }
+
+    fun startCallDetectionVibration(context: Context) {
+        isCallDetectionVibrating = true
+        if (!isRingSessionActive) {
+            triggerVibration(context.applicationContext, longArrayOf(0, 450, 350, 450, 600), 0)
+        }
+    }
+
+    fun stopCallDetectionVibration(context: Context) {
+        isCallDetectionVibrating = false
+        if (!isRingSessionActive) {
+            try {
+                getVibrator(context.applicationContext)?.cancel()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun isCallDetectionVibrationActive(): Boolean = isCallDetectionVibrating
 
     private fun triggerVibration(context: Context, pattern: LongArray, repeat: Int) {
         val vibrator = getVibrator(context) ?: return
@@ -322,12 +350,14 @@ class PartnerNotificationHelper(private val context: Context) {
         const val CHANNEL_ALERTS = "copule_alerts"
         const val CHANNEL_RING_RESPECT = "copule_ring_respect"
         const val CHANNEL_NUDGE = "copule_nudge_alerts"
+        const val CHANNEL_CALL_DETECTION = "copule_call_detection"
         const val CHANNEL_SYNC = "copule_sync"
         const val ACTION_RESTORE_LIVE_NOTIFICATION = "com.sandip.copuleconnect.ACTION_RESTORE_LIVE_NOTIFICATION"
         const val FOREGROUND_SYNC_NOTIFICATION_ID = 4210
         const val RING_NOTIFICATION_ID = 4215
         const val MESSAGE_NOTIFICATION_ID = 4220
         const val DISCONNECT_NOTIFICATION_ID = 4225
+        const val CALL_DETECTION_NOTIFICATION_ID = 4230
         private val nudgeNotifCounter = java.util.concurrent.atomic.AtomicInteger(4300)
 
         fun formatElapsedNoAgo(millis: Long, nowMillis: Long = System.currentTimeMillis()): String {
@@ -399,6 +429,15 @@ class PartnerNotificationHelper(private val context: Context) {
                     description = "Heads-up partner nudges when overlay popups are unavailable"
                     enableVibration(true)
                 }
+                val callDetectionChannel = NotificationChannel(
+                    CHANNEL_CALL_DETECTION,
+                    "Call Detection (Vibration Only)",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Silent vibration-only alerts when your partner receives an incoming call"
+                    setSound(null, null)
+                    enableVibration(true)
+                }
                 val syncChannel = NotificationChannel(
                     CHANNEL_SYNC,
                     "CopuleConnect Live Status",
@@ -411,6 +450,7 @@ class PartnerNotificationHelper(private val context: Context) {
                 nm.createNotificationChannel(alertChannel)
                 nm.createNotificationChannel(respectChannel)
                 nm.createNotificationChannel(nudgeChannel)
+                nm.createNotificationChannel(callDetectionChannel)
                 nm.createNotificationChannel(syncChannel)
             } catch (_: Throwable) {
             }
@@ -780,6 +820,60 @@ class PartnerNotificationHelper(private val context: Context) {
     fun stopRingtoneAndVibrate() = ActiveAudioController.stopRingtoneAndVibrate(context)
 
     fun pulseNudgeVibration() = ActiveAudioController.pulseNudgeVibration(context)
+
+    fun startCallDetectionVibration() = ActiveAudioController.startCallDetectionVibration(context)
+
+    fun stopCallDetectionVibration() = ActiveAudioController.stopCallDetectionVibration(context)
+
+    fun showIncomingCallDetectionNotification(
+        partnerName: String,
+        callerName: String,
+        phoneNumber: String,
+        platform: String
+    ) {
+        ensureChannels()
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("open_call_detection", true)
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            CALL_DETECTION_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val details = buildString {
+            append(callerName.ifBlank { "Unknown Caller" })
+            if (phoneNumber.isNotBlank() && !phoneNumber.equals("Unavailable", ignoreCase = true) && phoneNumber != callerName) {
+                append(" (").append(phoneNumber).append(")")
+            }
+            append(" • ").append(platform)
+        }
+        val notification = NotificationCompat.Builder(context, CHANNEL_CALL_DETECTION)
+            .setSmallIcon(R.drawable.ic_stat_copule)
+            .setContentTitle("$partnerName: Incoming $platform Call")
+            .setContentText(details)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(details))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setSound(null)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(45_000L)
+            .setContentIntent(pi)
+            .build()
+        try {
+            NotificationManagerCompat.from(context).notify(CALL_DETECTION_NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+        }
+    }
+
+    fun cancelCallDetectionNotification() {
+        try {
+            NotificationManagerCompat.from(context).cancel(CALL_DETECTION_NOTIFICATION_ID)
+        } catch (_: Exception) {
+        }
+    }
 
     fun sanitizeAndNormalizeWebUrl(raw: String): String? {
         val trimmed = raw.trim()
