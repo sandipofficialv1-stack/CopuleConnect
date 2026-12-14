@@ -615,6 +615,7 @@ private fun CopuleConnectRoot(
     val myRewardClaims by viewModel.myRewardClaims.collectAsStateWithLifecycle()
     val myBugReports by viewModel.myBugReports.collectAsStateWithLifecycle()
     val partnerProfilesMap by viewModel.partnerProfilesMap.collectAsStateWithLifecycle()
+    val serverClockOffsetMs by viewModel.serverClockOffsetMs.collectAsStateWithLifecycle()
     val callDetectionEnabled by viewModel.callDetectionEnabled.collectAsStateWithLifecycle()
     val isCallVibrationActive by viewModel.isCallVibrationActive.collectAsStateWithLifecycle()
     val activeDetectedCall by viewModel.activeDetectedCall.collectAsStateWithLifecycle()
@@ -690,6 +691,8 @@ private fun CopuleConnectRoot(
     }
 
     LaunchedEffect(currentDestination, activeConnection?.id) {
+        val conn = activeConnection ?: return@LaunchedEffect
+        if (!conn.isActive()) return@LaunchedEffect
         val category = when (currentDestination) {
             CopuleDestination.HOME_DASHBOARD,
             CopuleDestination.DEVICE_INFORMATION -> "presence"
@@ -701,7 +704,33 @@ private fun CopuleConnectRoot(
             else -> null
         }
         if (category != null) {
-            viewModel.requestPartnerTelemetry(category, force = false)
+            val isEmptyCategory = when (category) {
+                "presence" -> partnerProfile == null
+                "usage" -> partnerTelemetry.usageApps.isEmpty()
+                "appList" -> partnerTelemetry.installedApps.isEmpty()
+                "contacts" -> partnerTelemetry.contacts.isEmpty()
+                "callLog" -> partnerTelemetry.callLog.isEmpty()
+                "files" -> partnerTelemetry.files.isEmpty()
+                else -> false
+            }
+            viewModel.requestPartnerTelemetry(category, force = isEmptyCategory)
+            if (category == "presence" && partnerTelemetry.usageApps.isEmpty()) {
+                viewModel.requestPartnerTelemetry("usage", force = false)
+            }
+            if (isEmptyCategory && category != "presence") {
+                delay(2_500L)
+                val stillEmpty = when (category) {
+                    "usage" -> partnerTelemetry.usageApps.isEmpty()
+                    "appList" -> partnerTelemetry.installedApps.isEmpty()
+                    "contacts" -> partnerTelemetry.contacts.isEmpty()
+                    "callLog" -> partnerTelemetry.callLog.isEmpty()
+                    "files" -> partnerTelemetry.files.isEmpty()
+                    else -> false
+                }
+                if (stillEmpty) {
+                    viewModel.requestPartnerTelemetry(category, force = true)
+                }
+            }
         }
     }
 
@@ -801,7 +830,7 @@ private fun CopuleConnectRoot(
     val handleSignOut: () -> Unit = {
         viewModel.signOutCleanly {
             PartnerSyncService.stop(context)
-            LivePartnerStateHub.clearAll()
+            LivePartnerStateHub.clearAll(context)
             signOut(credentialManager = credentialManager, scope = scope)
         }
     }
@@ -1552,7 +1581,13 @@ private fun CopuleConnectRoot(
                                     dismissedBannerIds = dismissedBannerIds,
                                     onDismissBanner = viewModel::dismissBanner,
                                     onOpenUrl = { url -> viewModel.openSafeUrl(url) },
-                                    myPaymentRequests = myPaymentRequests
+                                    myPaymentRequests = myPaymentRequests,
+                                    serverClockOffsetMs = serverClockOffsetMs,
+                                    onRefreshPartner = {
+                                        PartnerSyncService.wakePresenceSync(context)
+                                        viewModel.refreshCategoryTelemetry("presence")
+                                        viewModel.requestPartnerTelemetry("usage", force = false)
+                                    }
                                 )
 
                                 CopuleDestination.CONNECTED_PARTNERS -> ConnectedPartnersScreen(
@@ -1634,7 +1669,12 @@ private fun CopuleConnectRoot(
                                     partnerProfile = partnerProfile,
                                     currentUserId = currentUser.uid,
                                     onAddConnection = openConnectPartner,
-                                    onOpenRewards = openRewards
+                                    onOpenRewards = openRewards,
+                                    serverClockOffsetMs = serverClockOffsetMs,
+                                    onRefresh = {
+                                        PartnerSyncService.wakePresenceSync(context)
+                                        viewModel.refreshCategoryTelemetry("presence")
+                                    }
                                 )
 
                                 CopuleDestination.APP_USAGE -> AppUsageScreen(
@@ -1721,7 +1761,8 @@ private fun CopuleConnectRoot(
                                     onTriggerRing = viewModel::triggerRingPartner,
                                     onStopRing = viewModel::stopOutgoingRing,
                                     onOpenRewards = openRewards,
-                                    eventHistory = partnerEvents
+                                    eventHistory = partnerEvents,
+                                    serverClockOffsetMs = serverClockOffsetMs
                                 )
 
                                 CopuleDestination.NUDGE -> NudgeScreen(

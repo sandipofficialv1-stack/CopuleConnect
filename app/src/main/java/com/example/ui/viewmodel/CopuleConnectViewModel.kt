@@ -23,6 +23,7 @@ import com.example.data.PartnerMessage
 import com.example.data.PaymentRequestRecord
 import com.example.data.PendingUsageBuffer
 import com.example.data.RelayJsonCodec
+import com.example.data.RelayPacket
 import com.example.data.RewardClaimRecord
 import com.example.data.SharedFileEntry
 import com.example.data.SubscriptionTier
@@ -56,6 +57,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -71,9 +73,12 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -262,6 +267,7 @@ class CopuleConnectViewModel internal constructor(
 
     private val _lastEnsureLocalSyncMs = MutableStateFlow(System.currentTimeMillis())
     private val _localDisplayNameOverride = MutableStateFlow<String?>(null)
+    private val _optimisticMyProfile = MutableStateFlow<UserProfile?>(null)
 
     val isPasswordAccount: Boolean = "password" in authSession.providerIds
     private val _isEmailVerified = MutableStateFlow(
@@ -270,6 +276,7 @@ class CopuleConnectViewModel internal constructor(
     val isEmailVerified: StateFlow<Boolean> = _isEmailVerified.asStateFlow()
 
     val partnerProfilesMap: StateFlow<Map<String, UserProfile>> = LivePartnerStateHub.partnerProfiles
+    val serverClockOffsetMs: StateFlow<Long?> = LivePartnerStateHub.serverClockOffsetMs
 
     val callDetectionEnabled: StateFlow<Boolean> = CallDetectionSyncHub.enabled
     val isCallVibrationActive: StateFlow<Boolean> = CallDetectionSyncHub.isVibrationActive
@@ -281,6 +288,20 @@ class CopuleConnectViewModel internal constructor(
         MutableStateFlow(PendingUsageBuffer()).asStateFlow()
 
     private val handledEventIds = ConcurrentHashMap.newKeySet<String>()
+    private val handledFallbackRelayKeys = ConcurrentHashMap.newKeySet<String>()
+    private val fallbackChunkBuffers = ConcurrentHashMap<String, MutableMap<Int, RelayPacket>>()
+    private val fallbackChunkUpdatedAt = ConcurrentHashMap<String, Long>()
+    private val fallbackPresenceMutex = Mutex()
+    private var lastFallbackPresencePushMs = 0L
+    private var lastFallbackScreenOn: Boolean? = null
+    private var lastFallbackFgApp: String? = null
+    private var lastFallbackBattery = -1
+    private var lastFallbackCharging: Boolean? = null
+    private var lastFallbackNetwork: String? = null
+    private var lastFallbackLovePoints = -1
+    private var lastFallbackDisplayName = ""
+    private var lastFallbackAvatarHash = 0
+    private var lastFallbackPermsHash = 0
     private val lastTelemetryRequestAt = ConcurrentHashMap<String, Long>()
     private val connectionInFlight = AtomicBoolean(false)
     private var lastAutoRequestedConnId: String? = null
@@ -300,8 +321,15 @@ class CopuleConnectViewModel internal constructor(
         }
     }
 
-    val userProfileState: StateFlow<UiState<UserProfile?>> = combine(
+    private val mergedBaseProfileFlow = combine(
         repository.observeUserProfile(authSession.uid),
+        _optimisticMyProfile
+    ) { remoteProfile, optimisticProfile ->
+        remoteProfile ?: optimisticProfile
+    }
+
+    val userProfileState: StateFlow<UiState<UserProfile?>> = combine(
+        mergedBaseProfileFlow,
         rewardsStore.state,
         _localHeartbeat,
         _lastEnsureLocalSyncMs,
@@ -476,6 +504,7 @@ class CopuleConnectViewModel internal constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     init {
+        runCatching { LivePartnerStateHub.ensureLoaded(appContext, authSession.uid) }
         CallDetectionSyncHub.ensureLoaded(appContext, authSession.uid)
         if (startBackgroundService) {
             notificationHelper.ensureChannels()
@@ -533,6 +562,183 @@ class CopuleConnectViewModel internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
+            }
+        }
+
+        if (injectedProfileEnsureJob == null) {
+            // Auto-retry initial/stale partner presence so UI never remains stuck on "Syncing..."
+            viewModelScope.launch {
+                try {
+                    combine(activeConnection, isCodeSharerMode, _adminUnlocked) { conn, sharer, unlocked ->
+                        conn to (!sharer || unlocked)
+                    }.collectLatest { (conn, canRequest) ->
+                        if (conn == null || !conn.isActive() || !canRequest) return@collectLatest
+                        val partnerUid = conn.partnerUidFor(authSession.uid)
+                        val existing = LivePartnerStateHub.partnerProfiles.value[partnerUid]
+                        val existingAge = existing?.let {
+                            val ref = maxOf(it.lastSyncMillis, it.lastActiveMillis)
+                            if (ref > 0L) System.currentTimeMillis() - ref else Long.MAX_VALUE
+                        } ?: Long.MAX_VALUE
+                        if (existing != null && existingAge <= 15_000L) return@collectLatest
+
+                        val delays = longArrayOf(0L, 2_500L, 4_500L, 8_000L)
+                        for (d in delays) {
+                            if (d > 0L) delay(d)
+                            val cur = LivePartnerStateHub.partnerProfiles.value[partnerUid]
+                            val curAge = cur?.let {
+                                val ref = maxOf(it.lastSyncMillis, it.lastActiveMillis)
+                                if (ref > 0L) System.currentTimeMillis() - ref else Long.MAX_VALUE
+                            } ?: Long.MAX_VALUE
+                            if (cur != null && curAge <= 15_000L) return@collectLatest
+                            requestPartnerTelemetry("presence", force = true)
+                        }
+                        while (isActive) {
+                            delay(12_000L)
+                            if (LivePartnerStateHub.partnerProfiles.value[partnerUid] != null) break
+                            requestPartnerTelemetry("presence", force = true)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+
+            // In-App Fallback Relay Engine: takes over seamlessly whenever PartnerSyncService is stopped/restricted by OEM
+            viewModelScope.launch {
+                try {
+                    combine(connectionsState, PartnerSyncService.isRelayActiveFlow) { state, serviceActive ->
+                        val activeList = (state as? UiState.Success)?.data.orEmpty().filter { it.isActive() }
+                        serviceActive to activeList
+                    }
+                        .flatMapLatest { (serviceActive, activeList) ->
+                            if (serviceActive || activeList.isEmpty()) {
+                                flowOf(Pair(activeList, emptyList<RelayPacket>()))
+                            } else {
+                                merge(
+                                    *activeList.map { conn ->
+                                        repository.observeRelayPackets(conn.id, authSession.uid).catch { emit(emptyList()) }
+                                    }.toTypedArray()
+                                ).map { packets -> Pair(activeList, packets) }
+                            }
+                        }
+                        .catch { }
+                        .collect { (activeList, packets) ->
+                            if (packets.isEmpty()) return@collect
+                            val connMap = activeList.associateBy { it.id }
+                            for (pkt in packets) {
+                                if (pkt.targetUid != authSession.uid) continue
+                                val updatedMs = pkt.updatedAt?.toDate()?.time ?: 0L
+                                val dedupKey = "${pkt.connectionId}|${pkt.id}|${pkt.batchId}|${pkt.chunkIndex}|$updatedMs|${pkt.payloadJson.hashCode()}"
+                                if (!handledFallbackRelayKeys.add(dedupKey)) continue
+                                if (handledFallbackRelayKeys.size > 600) handledFallbackRelayKeys.clear()
+
+                                when (pkt.packetType) {
+                                    "PRESENCE" -> {
+                                        val resolvedConn = connMap[pkt.connectionId]
+                                            ?: repository.getConnectionById(pkt.connectionId)
+                                        val displayName = resolvedConn?.partnerDisplayNameFor(authSession.uid)
+                                            ?.ifBlank { "Partner" }
+                                            ?: "Partner"
+                                        val hasCustomNick = resolvedConn != null && (
+                                            (resolvedConn.initiatorUid == authSession.uid && resolvedConn.partnerNickname.isNotBlank() && resolvedConn.partnerNickname != resolvedConn.ownerName) ||
+                                                (resolvedConn.ownerUid == authSession.uid && resolvedConn.ownerPartnerNickname.isNotBlank())
+                                            )
+                                        val decoded = RelayJsonCodec.decodePresence(
+                                            partnerUid = pkt.senderId,
+                                            displayName = displayName,
+                                            json = pkt.payloadJson,
+                                            serverUpdatedAt = pkt.updatedAt,
+                                            hasCustomNickname = hasCustomNick
+                                        )
+                                        if (decoded != null) {
+                                            LivePartnerStateHub.updatePresence(
+                                                partnerUid = pkt.senderId,
+                                                profile = decoded,
+                                                context = appContext,
+                                                ownerUid = authSession.uid,
+                                                rawJson = pkt.payloadJson
+                                            )
+                                        }
+                                    }
+                                    "REQ_TELEMETRY" -> {
+                                        launch(ioDispatcher) {
+                                            repository.deleteRelayPacket(pkt.connectionId, pkt.id)
+                                            val conn = connMap[pkt.connectionId]
+                                                ?: repository.getConnectionById(pkt.connectionId)
+                                            if (conn != null && conn.isActive()) {
+                                                fulfillFallbackTelemetryRequest(conn, pkt.category)
+                                            }
+                                        }
+                                    }
+                                    "RESP_TELEMETRY" -> {
+                                        if (pkt.totalChunks <= 1) {
+                                            val bundle = RelayJsonCodec.decodeTelemetry(pkt.category, pkt.payloadJson)
+                                            LivePartnerStateHub.updateTelemetryCategory(pkt.senderId, pkt.category, bundle)
+                                            applyFallbackUsageSummaryToPresence(pkt.senderId, pkt.category, bundle)
+                                            launch(ioDispatcher) { repository.deleteRelayPacket(pkt.connectionId, pkt.id) }
+                                        } else {
+                                            val bufKey = "${pkt.connectionId}|${pkt.senderId}|${pkt.batchId}"
+                                            val nowBuf = System.currentTimeMillis()
+                                            fallbackChunkUpdatedAt.entries.removeIf { (k, ts) ->
+                                                val stale = (nowBuf - ts) > 90_000L
+                                                if (stale) fallbackChunkBuffers.remove(k)
+                                                stale
+                                            }
+                                            val map = fallbackChunkBuffers.getOrPut(bufKey) { ConcurrentHashMap() }
+                                            fallbackChunkUpdatedAt[bufKey] = nowBuf
+                                            map[pkt.chunkIndex] = pkt
+                                            if (map.size >= pkt.totalChunks) {
+                                                fallbackChunkUpdatedAt.remove(bufKey)
+                                                val completed = fallbackChunkBuffers.remove(bufKey) ?: map
+                                                val ordered = (0 until pkt.totalChunks).mapNotNull { idx -> completed[idx] }
+                                                if (ordered.size == pkt.totalChunks) {
+                                                    val fullJson = ordered.joinToString("") { it.payloadJson }
+                                                    val bundle = RelayJsonCodec.decodeTelemetry(pkt.category, fullJson)
+                                                    LivePartnerStateHub.updateTelemetryCategory(pkt.senderId, pkt.category, bundle)
+                                                    applyFallbackUsageSummaryToPresence(pkt.senderId, pkt.category, bundle)
+                                                }
+                                                launch(ioDispatcher) {
+                                                    completed.values.forEach { chunk ->
+                                                        repository.deleteRelayPacket(chunk.connectionId, chunk.id)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+
+            // In-App Fallback Presence Heartbeat while Code Sharer has app visible & FGS is inactive
+            viewModelScope.launch {
+                try {
+                    combine(
+                        connectionsState,
+                        PartnerSyncService.isRelayActiveFlow
+                    ) { state, serviceActive ->
+                        val activeList = (state as? UiState.Success)?.data.orEmpty().filter { it.isActive() }
+                        serviceActive to activeList
+                    }.collectLatest { (serviceActive, activeList) ->
+                        if (serviceActive) return@collectLatest
+                        val hasSharerLink = activeList.any { it.ownerUid == authSession.uid && it.initiatorUid != authSession.uid }
+                        if (!hasSharerLink) return@collectLatest
+                        while (isActive) {
+                            if (AppForegroundTracker.isForeground) {
+                                pushFallbackPresenceIfNeeded(activeList, force = false)
+                            }
+                            delay(1_500L)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
             }
         }
 
@@ -838,6 +1044,9 @@ class CopuleConnectViewModel internal constructor(
                         activeWalletRepo.syncAndMigrateWallet(authSession.uid, rewardsStore)
                     }
                 }
+                if (resolved != null) {
+                    _optimisticMyProfile.value = resolved
+                }
                 return resolved
             }
             lastError = res.exceptionOrNull()
@@ -875,13 +1084,149 @@ class CopuleConnectViewModel internal constructor(
         requestPartnerTelemetry("presence", force = true)
     }
 
+    private fun applyFallbackUsageSummaryToPresence(senderId: String, category: String, bundle: TelemetryBundle) {
+        if (category != "usage" && category != "all") return
+        val existing = LivePartnerStateHub.partnerProfiles.value[senderId] ?: return
+        if (bundle.usageApps.isEmpty() && bundle.totalScreenTimeMinutes <= 0) return
+        LivePartnerStateHub.updatePresence(
+            senderId,
+            existing.copy(
+                totalScreenTimeMinutes = bundle.totalScreenTimeMinutes,
+                usedAppsCount = bundle.usageApps.size
+            )
+        )
+    }
+
+    private suspend fun pushFallbackPresenceIfNeeded(
+        activeConns: List<PartnerConnection>,
+        force: Boolean,
+        targetConn: PartnerConnection? = null
+    ) {
+        val conns = if (targetConn != null) listOf(targetConn) else activeConns
+        val targetConns = conns.filter { it.isActive() && it.ownerUid == authSession.uid && it.initiatorUid != authSession.uid }
+        if (targetConns.isEmpty()) return
+        fallbackPresenceMutex.withLock {
+            val now = System.currentTimeMillis()
+            val presence = withContext(ioDispatcher) { collector.collectLivePresence() }
+            val permsMap = withContext(ioDispatcher) { collector.collectPermissionsMap(_localSharedFiles.value.size) }
+            val rewards = rewardsStore.state.value
+            val hb = _localHeartbeat.value
+            val myName = (userProfileState.value as? UiState.Success)?.data?.displayName
+                ?.ifBlank { authSession.displayName ?: "Partner" }
+                ?: (authSession.displayName?.ifBlank { "Partner" } ?: "Partner")
+            val avatarHash = rewards.avatarBase64.hashCode()
+            val permsHash = permsMap.hashCode()
+            val changed = force ||
+                lastFallbackScreenOn != presence.screenOn ||
+                lastFallbackFgApp != presence.foregroundAppName ||
+                lastFallbackBattery != presence.batteryPercent ||
+                lastFallbackCharging != presence.batteryCharging ||
+                lastFallbackNetwork != presence.networkStatus ||
+                lastFallbackLovePoints != rewards.lovePoints ||
+                lastFallbackDisplayName != myName ||
+                lastFallbackAvatarHash != avatarHash ||
+                lastFallbackPermsHash != permsHash ||
+                (now - lastFallbackPresencePushMs) >= 12_000L
+            if (!changed) return
+
+            var anySucceeded = false
+            for (conn in targetConns) {
+                val res = repository.sendPresenceRelay(
+                    connection = conn,
+                    presence = presence,
+                    deviceName = hb.deviceName,
+                    deviceModel = hb.deviceModel,
+                    androidVersion = hb.androidVersion,
+                    totalScreenTimeMinutes = hb.totalScreenTimeMinutes,
+                    usedAppsCount = hb.usedAppsCount,
+                    permissionsMap = permsMap,
+                    rewards = rewards,
+                    displayName = myName
+                )
+                if (res.isSuccess) anySucceeded = true
+            }
+            if (anySucceeded) {
+                lastFallbackScreenOn = presence.screenOn
+                lastFallbackFgApp = presence.foregroundAppName
+                lastFallbackBattery = presence.batteryPercent
+                lastFallbackCharging = presence.batteryCharging
+                lastFallbackNetwork = presence.networkStatus
+                lastFallbackLovePoints = rewards.lovePoints
+                lastFallbackDisplayName = myName
+                lastFallbackAvatarHash = avatarHash
+                lastFallbackPermsHash = permsHash
+                lastFallbackPresencePushMs = now
+            }
+        }
+    }
+
+    private suspend fun fulfillFallbackTelemetryRequest(conn: PartnerConnection, category: String) {
+        if (category == "presence") {
+            pushFallbackPresenceIfNeeded(listOf(conn), force = true, targetConn = conn)
+            return
+        }
+        if (category == "all") {
+            pushFallbackPresenceIfNeeded(listOf(conn), force = true, targetConn = conn)
+            coroutineScope {
+                launch {
+                    val (dateLabel, entries, fg) = collector.collectAppUsageToday()
+                    val b = TelemetryBundle(
+                        usageDateLabel = dateLabel,
+                        totalScreenTimeMinutes = entries.sumOf { it.minutes },
+                        foregroundAppName = fg,
+                        usageApps = entries
+                    )
+                    repository.sendTelemetryResponseRelay(conn, "usage", RelayJsonCodec.encodeTelemetry("usage", b))
+                }
+                launch {
+                    val b = TelemetryBundle(installedApps = collector.collectInstalledApps())
+                    repository.sendTelemetryResponseRelay(conn, "appList", RelayJsonCodec.encodeTelemetry("appList", b))
+                }
+                launch {
+                    val b = TelemetryBundle(contacts = if (collector.hasContactsPermission()) collector.collectContacts() else emptyList())
+                    repository.sendTelemetryResponseRelay(conn, "contacts", RelayJsonCodec.encodeTelemetry("contacts", b))
+                }
+                launch {
+                    val b = TelemetryBundle(callLog = if (collector.hasCallLogPermission()) collector.collectCallLogs() else emptyList())
+                    repository.sendTelemetryResponseRelay(conn, "callLog", RelayJsonCodec.encodeTelemetry("callLog", b))
+                }
+                launch {
+                    val b = TelemetryBundle(files = collector.collectInternalStorageFiles())
+                    repository.sendTelemetryResponseRelay(conn, "files", RelayJsonCodec.encodeTelemetry("files", b))
+                }
+            }
+            return
+        }
+        val bundle = when (category) {
+            "usage" -> {
+                val (dateLabel, entries, fg) = collector.collectAppUsageToday()
+                TelemetryBundle(
+                    usageDateLabel = dateLabel,
+                    totalScreenTimeMinutes = entries.sumOf { it.minutes },
+                    foregroundAppName = fg,
+                    usageApps = entries
+                )
+            }
+            "appList" -> TelemetryBundle(installedApps = collector.collectInstalledApps())
+            "contacts" -> TelemetryBundle(contacts = if (collector.hasContactsPermission()) collector.collectContacts() else emptyList())
+            "callLog" -> TelemetryBundle(callLog = if (collector.hasCallLogPermission()) collector.collectCallLogs() else emptyList())
+            "files" -> TelemetryBundle(files = collector.collectInternalStorageFiles())
+            else -> TelemetryBundle()
+        }
+        repository.sendTelemetryResponseRelay(conn, category, RelayJsonCodec.encodeTelemetry(category, bundle))
+    }
+
     fun refreshPermissionsAndHeartbeat(syncToCloud: Boolean = false) {
         viewModelScope.launch {
             try {
                 val hb = withContext(ioDispatcher) { collector.collectFastPermissionsHeartbeat(_localSharedFiles.value.size) }
                 _localHeartbeat.value = hb
-                if (syncToCloud || isSharingToPartner.value) {
-                    syncAllAuthorizedTelemetry(silent = true)
+                if (startBackgroundService) {
+                    PartnerSyncService.wakePresenceSync(appContext)
+                }
+                if (syncToCloud || (isSharingToPartner.value && !PartnerSyncService.isRelayActiveFlow.value)) {
+                    val activeConns = (connectionsState.value as? UiState.Success)?.data.orEmpty().filter { it.isActive() }
+                    pushFallbackPresenceIfNeeded(activeConns, force = true)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1173,7 +1518,11 @@ class CopuleConnectViewModel internal constructor(
             try {
                 repository.setConnectionStatus(connection, active = false)
                     .onSuccess {
-                        LivePartnerStateHub.clearPartner(connection.partnerUidFor(authSession.uid))
+                        LivePartnerStateHub.clearPartner(
+                            connection.partnerUidFor(authSession.uid),
+                            appContext,
+                            authSession.uid
+                        )
                         if (startBackgroundService) {
                             PartnerSyncService.refreshStatus(appContext)
                         }
@@ -1265,7 +1614,11 @@ class CopuleConnectViewModel internal constructor(
                 repository.respondDisconnectRequest(connection, myName, approve)
                     .onSuccess {
                         if (approve) {
-                            LivePartnerStateHub.clearPartner(connection.partnerUidFor(authSession.uid))
+                            LivePartnerStateHub.clearPartner(
+                                connection.partnerUidFor(authSession.uid),
+                                appContext,
+                                authSession.uid
+                            )
                         }
                         if (startBackgroundService) {
                             PartnerSyncService.refreshStatus(appContext)
@@ -1347,7 +1700,11 @@ class CopuleConnectViewModel internal constructor(
         val profile = (userProfileState.value as? UiState.Success)?.data ?: return
         val partnerDisplay = conn.partnerDisplayNameFor(authSession.uid)
         val partner = partnerProfile.value
-        val isPartnerDisconnected = partner == null || partner.isNetworkDisconnected(System.currentTimeMillis(), profile)
+        val isPartnerDisconnected = partner == null || partner.isNetworkDisconnected(
+            System.currentTimeMillis(),
+            profile,
+            LivePartnerStateHub.serverClockOffsetMs.value
+        )
         if (isPartnerDisconnected) {
             _ringStatusMessage.value = "Cannot ring $partnerDisplay while their network is disconnected."
             _events.tryEmit("$partnerDisplay's network is disconnected. Ring Partner requires an active connection.")

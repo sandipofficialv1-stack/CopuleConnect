@@ -753,15 +753,99 @@ class LocalChatStore private constructor(
 }
 
 object LivePartnerStateHub {
+    private const val PREFS_NAME = "copule_live_partner_cache"
+    private const val KEY_PROFILES_MAP = "profiles_json_map"
+
     private val _partnerProfiles = MutableStateFlow<Map<String, UserProfile>>(emptyMap())
     val partnerProfiles: StateFlow<Map<String, UserProfile>> = _partnerProfiles.asStateFlow()
 
     private val _partnerTelemetries = MutableStateFlow<Map<String, TelemetryBundle>>(emptyMap())
     val partnerTelemetries: StateFlow<Map<String, TelemetryBundle>> = _partnerTelemetries.asStateFlow()
 
-    fun updatePresence(partnerUid: String, profile: UserProfile) {
+    private val _serverClockOffsetMs = MutableStateFlow<Long?>(null)
+    val serverClockOffsetMs: StateFlow<Long?> = _serverClockOffsetMs.asStateFlow()
+
+    @Volatile
+    private var loadedForUid: String? = null
+
+    fun ensureLoaded(context: Context, uid: String) {
+        if (uid.isBlank() || loadedForUid == uid) return
+        loadedForUid = uid
+        try {
+            val prefs = context.applicationContext.getSharedPreferences("${PREFS_NAME}_$uid", Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_PROFILES_MAP, null) ?: return
+            val root = JSONObject(raw)
+            val restored = HashMap<String, UserProfile>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val partnerUid = keys.next()
+                val item = root.optJSONObject(partnerUid) ?: continue
+                val serverMs = item.optLong("serverMs", 0L)
+                val displayName = item.optString("name", "Partner")
+                val payload = item.optString("json", "")
+                if (payload.isNotBlank()) {
+                    val ts = if (serverMs > 0L) Timestamp(Date(serverMs)) else null
+                    val decoded = RelayJsonCodec.decodePresence(
+                        partnerUid = partnerUid,
+                        displayName = displayName,
+                        json = payload,
+                        serverUpdatedAt = ts,
+                        hasCustomNickname = true
+                    )
+                    if (decoded != null) {
+                        restored[partnerUid] = decoded
+                    }
+                }
+            }
+            if (restored.isNotEmpty()) {
+                _partnerProfiles.update { existing -> restored + existing }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    fun updateServerClockOffset(serverTimeMs: Long, localNowMs: Long = System.currentTimeMillis()) {
+        if (serverTimeMs <= 0L) return
+        val offset = localNowMs - serverTimeMs
+        if (kotlin.math.abs(offset) <= 86_400_000L * 30L) {
+            _serverClockOffsetMs.value = offset
+        }
+    }
+
+    fun updatePresence(
+        partnerUid: String,
+        profile: UserProfile,
+        context: Context? = null,
+        ownerUid: String? = null,
+        rawJson: String? = null
+    ) {
         if (partnerUid.isBlank()) return
-        _partnerProfiles.update { it + (partnerUid to profile) }
+        _partnerProfiles.update { current ->
+            val prev = current[partnerUid]
+            val merged = if (profile.avatarBase64.isBlank() && !prev?.avatarBase64.isNullOrBlank()) {
+                profile.copy(avatarBase64 = prev!!.avatarBase64)
+            } else {
+                profile
+            }
+            current + (partnerUid to merged)
+        }
+        if (context != null && !ownerUid.isNullOrBlank() && !rawJson.isNullOrBlank()) {
+            try {
+                val prefs = context.applicationContext.getSharedPreferences("${PREFS_NAME}_$ownerUid", Context.MODE_PRIVATE)
+                val existingRaw = prefs.getString(KEY_PROFILES_MAP, null)
+                val root = if (!existingRaw.isNullOrBlank()) JSONObject(existingRaw) else JSONObject()
+                root.put(
+                    partnerUid,
+                    JSONObject().apply {
+                        put("name", profile.displayName)
+                        put("serverMs", profile.updatedAt?.toDate()?.time ?: 0L)
+                        put("json", rawJson)
+                    }
+                )
+                prefs.edit().putString(KEY_PROFILES_MAP, root.toString()).apply()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun updateTelemetryCategory(partnerUid: String, category: String, incoming: TelemetryBundle) {
@@ -795,14 +879,34 @@ object LivePartnerStateHub {
         }
     }
 
-    fun clearPartner(partnerUid: String) {
+    fun clearPartner(partnerUid: String, context: Context? = null, ownerUid: String? = null) {
         if (partnerUid.isBlank()) return
         _partnerProfiles.update { it - partnerUid }
         _partnerTelemetries.update { it - partnerUid }
+        if (context != null && !ownerUid.isNullOrBlank()) {
+            try {
+                val prefs = context.applicationContext.getSharedPreferences("${PREFS_NAME}_$ownerUid", Context.MODE_PRIVATE)
+                val existingRaw = prefs.getString(KEY_PROFILES_MAP, null) ?: return
+                val root = JSONObject(existingRaw)
+                root.remove(partnerUid)
+                prefs.edit().putString(KEY_PROFILES_MAP, root.toString()).apply()
+            } catch (_: Exception) {
+            }
+        }
     }
 
-    fun clearAll() {
+    fun clearAll(context: Context? = null) {
+        val uid = loadedForUid
+        loadedForUid = null
         _partnerProfiles.value = emptyMap()
         _partnerTelemetries.value = emptyMap()
+        _serverClockOffsetMs.value = null
+        if (context != null && !uid.isNullOrBlank()) {
+            try {
+                context.applicationContext.getSharedPreferences("${PREFS_NAME}_$uid", Context.MODE_PRIVATE)
+                    .edit().clear().apply()
+            } catch (_: Exception) {
+            }
+        }
     }
 }

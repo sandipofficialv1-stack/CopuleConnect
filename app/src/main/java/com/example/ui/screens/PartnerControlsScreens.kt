@@ -1449,7 +1449,8 @@ fun RingPartnerScreen(
     onTriggerRing: (Boolean) -> Unit,
     onStopRing: () -> Unit,
     onOpenRewards: () -> Unit,
-    eventHistory: List<PartnerEvent> = emptyList()
+    eventHistory: List<PartnerEvent> = emptyList(),
+    serverClockOffsetMs: Long? = null
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
@@ -1460,13 +1461,13 @@ fun RingPartnerScreen(
     LaunchedEffect(activeConnection?.id, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                delay(4_000L)
+                delay(2_000L)
                 nowMs = System.currentTimeMillis()
             }
         }
     }
     val isPartnerDisconnected = activeConnection != null &&
-        (partnerProfile == null || partnerProfile.isNetworkDisconnected(nowMs, myProfile))
+        (partnerProfile == null || partnerProfile.isNetworkDisconnected(nowMs, myProfile, serverClockOffsetMs))
     val ringHistory = remember(eventHistory, activeConnection?.id) {
         eventHistory.filter { evt ->
             (activeConnection == null || evt.connectionId == activeConnection.id) &&

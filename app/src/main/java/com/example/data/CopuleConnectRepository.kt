@@ -1556,6 +1556,14 @@ class CopuleConnectRepository private constructor(
                 .whereArrayContains("memberUids", uid)
                 .snapshots()
                 .map { snap ->
+                    if (!snap.metadata.hasPendingWrites() && !snap.metadata.isFromCache) {
+                        val newestServerMs = snap.documents.mapNotNull { doc ->
+                            doc.getTimestamp("updatedAt")?.toDate()?.time
+                        }.maxOrNull()
+                        if (newestServerMs != null && newestServerMs > 0L) {
+                            LivePartnerStateHub.updateServerClockOffset(newestServerMs)
+                        }
+                    }
                     snap.toObjects(RelayPacket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
                 .catch { error ->

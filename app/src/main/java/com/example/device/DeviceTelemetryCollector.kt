@@ -495,6 +495,19 @@ class DeviceTelemetryCollector(private val context: Context) {
             )
         }
 
+        if (AppForegroundTracker.isForeground) {
+            cachedForegroundPkg = context.packageName
+            lastEventScanTimeMs = now
+            return LivePresenceSnapshot(
+                screenOn = true,
+                foregroundAppName = "CopuleConnect",
+                batteryPercent = battery,
+                batteryCharging = charging,
+                networkStatus = network,
+                lastScreenOnMillis = cachedLastScreenOnMillis
+            )
+        }
+
         if (!hasUsageAccessFast(now)) {
             return LivePresenceSnapshot(
                 screenOn = true,
@@ -525,7 +538,7 @@ class DeviceTelemetryCollector(private val context: Context) {
         val queryStart = if (isInitialOrStale) {
             now - 3 * 3600_000L
         } else {
-            (prevScan - 4_000L).coerceAtLeast(now - 25_000L)
+            (prevScan - 6_000L).coerceAtLeast(now - 30_000L)
         }
 
         val event = UsageEvents.Event()

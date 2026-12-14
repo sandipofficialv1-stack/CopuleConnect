@@ -188,7 +188,9 @@ fun HomeDashboardScreen(
     dismissedBannerIds: Set<String> = emptySet(),
     onDismissBanner: (String) -> Unit = {},
     onOpenUrl: (String) -> Unit = {},
-    myPaymentRequests: List<PaymentRequestRecord> = emptyList()
+    myPaymentRequests: List<PaymentRequestRecord> = emptyList(),
+    serverClockOffsetMs: Long? = null,
+    onRefreshPartner: () -> Unit = {}
 ) {
     val context = LocalContext.current
     @Suppress("DEPRECATION")
@@ -201,7 +203,7 @@ fun HomeDashboardScreen(
     LaunchedEffect(activeConnection?.id, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                delay(4_000L)
+                delay(2_000L)
                 nowMs = System.currentTimeMillis()
             }
         }
@@ -621,13 +623,17 @@ fun HomeDashboardScreen(
         } else {
             // Connected Home Dashboard — Signature Wavy Aurora Hero Banner
             val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
-            val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs, myProfile) ?: false
+            val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs, myProfile, serverClockOffsetMs) ?: false
             val isCharging = partnerProfile?.batteryCharging == true
             val isPartnerOnline = (partnerProfile?.onlineStatus == "ONLINE") && !isNetworkDisconnected
-            val battery = partnerProfile?.batteryPercent ?: 100
-            val deviceName = partnerProfile?.deviceName?.ifBlank { "Android Device" } ?: "Android Device"
-            val fgApp = partnerProfile?.foregroundAppName?.ifBlank { "CopuleConnect" } ?: "CopuleConnect"
-            val lastActiveText = formatRelativeLastActive(partnerProfile?.lastActiveMillis ?: 0L, nowMs)
+            val battery = partnerProfile?.batteryPercent
+            val deviceName = partnerProfile?.deviceName?.ifBlank { "Android Device" } ?: "Syncing..."
+            val fgApp = partnerProfile?.foregroundAppName?.ifBlank { "CopuleConnect" } ?: "Syncing..."
+            val lastActiveText = if (partnerProfile == null) {
+                "Waiting for partner..."
+            } else {
+                formatRelativeLastActive(partnerProfile.lastActiveMillis, nowMs)
+            }
 
             PremiumHeroBannerCard {
                 Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -663,20 +669,39 @@ fun HomeDashboardScreen(
                                 )
                             }
                         }
-                        StatusPill(
-                            text = when {
-                                isCodeSharerMode -> "Connected"
-                                isNetworkDisconnected -> "Disconnected"
-                                isPartnerOnline -> "Online"
-                                else -> "Recent"
-                            },
-                            tone = when {
-                                isCodeSharerMode -> PillTone.ROSE
-                                isNetworkDisconnected -> PillTone.RED
-                                isPartnerOnline -> PillTone.GREEN
-                                else -> PillTone.AMBER
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (!isCodeSharerMode) {
+                                IconButton(
+                                    onClick = onRefreshPartner,
+                                    modifier = Modifier.testTag("dashboard_refresh_partner_btn")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "Refresh partner sync",
+                                        tint = PinkPrimary
+                                    )
+                                }
                             }
-                        )
+                            StatusPill(
+                                text = when {
+                                    isCodeSharerMode -> "Connected"
+                                    partnerProfile == null -> "Syncing..."
+                                    isNetworkDisconnected -> "Disconnected"
+                                    isPartnerOnline -> "Online"
+                                    else -> "Recent"
+                                },
+                                tone = when {
+                                    isCodeSharerMode -> PillTone.ROSE
+                                    partnerProfile == null -> PillTone.AMBER
+                                    isNetworkDisconnected -> PillTone.RED
+                                    isPartnerOnline -> PillTone.GREEN
+                                    else -> PillTone.AMBER
+                                }
+                            )
+                        }
                     }
 
                     Surface(
@@ -693,15 +718,17 @@ fun HomeDashboardScreen(
                                 InfoKeyValueRow("Mode", "Code Sharer Mode", valueColor = PinkPrimary)
                                 InfoKeyValueRow("Live Telemetry", "Restricted in Code Sharer Mode")
                             } else {
-                                val livePresenceText = if (partnerProfile?.screenOn == false) {
-                                    val screenOffRef = if (partnerProfile.lastScreenOnMillis > 0L) {
-                                        partnerProfile.lastScreenOnMillis
-                                    } else {
-                                        partnerProfile.lastActiveMillis
+                                val livePresenceText = when {
+                                    partnerProfile == null -> "Syncing..."
+                                    !partnerProfile.screenOn -> {
+                                        val screenOffRef = if (partnerProfile.lastScreenOnMillis > 0L) {
+                                            partnerProfile.lastScreenOnMillis
+                                        } else {
+                                            partnerProfile.lastActiveMillis
+                                        }
+                                        "Screen Off • ${PartnerNotificationHelper.formatElapsedNoAgo(screenOffRef, nowMs)}"
                                     }
-                                    "Screen Off • ${PartnerNotificationHelper.formatElapsedNoAgo(screenOffRef, nowMs)}"
-                                } else {
-                                    "Using: $fgApp"
+                                    else -> "Using: $fgApp"
                                 }
                                 InfoKeyValueRow("Live Activity", livePresenceText)
                                 InfoKeyValueRow("Device", deviceName)
@@ -768,6 +795,12 @@ fun HomeDashboardScreen(
                                                 color = GreenActive
                                             )
                                         }
+                                    } else if (battery == null) {
+                                        Text(
+                                            text = "Syncing...",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = TextSecondary
+                                        )
                                     } else {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -801,7 +834,11 @@ fun HomeDashboardScreen(
                                     Text(
                                         text = networkLabel,
                                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                        color = if (isNetworkDisconnected) RedAlert else GreenActive
+                                        color = when {
+                                            partnerProfile == null -> AmberGold
+                                            isNetworkDisconnected -> RedAlert
+                                            else -> GreenActive
+                                        }
                                     )
                                 }
                                 InfoKeyValueRow("Last Active", lastActiveText)

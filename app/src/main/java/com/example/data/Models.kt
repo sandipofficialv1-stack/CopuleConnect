@@ -114,7 +114,8 @@ data class UserProfile(
 
     fun isNetworkDisconnected(
         nowMillis: Long = System.currentTimeMillis(),
-        observerProfile: UserProfile? = null
+        observerProfile: UserProfile? = null,
+        serverClockOffsetMs: Long? = null
     ): Boolean {
         if (!networkStatus.equals("Connected", ignoreCase = true)) return true
         val partnerServerMs = updatedAt?.toDate()?.time ?: 0L
@@ -122,17 +123,25 @@ data class UserProfile(
         if (referenceMs <= 0L) return false
 
         val directAgeMs = (nowMillis - referenceMs).coerceAtLeast(0L)
-        val canUseServerClock = partnerServerMs > 0L &&
+        val hasMeasuredServerOffset = partnerServerMs > 0L && serverClockOffsetMs != null
+        val canUseProfileClock = !hasMeasuredServerOffset &&
+            partnerServerMs > 0L &&
             observerProfile?.updatedAt != null &&
             observerProfile.lastSyncMillis > 0L &&
             kotlin.math.abs(observerProfile.lastSyncMillis - observerProfile.updatedAt.toDate().time) <= 120_000L
 
-        val ageMs = if (canUseServerClock) {
-            val adjustedNowMs = nowMillis - observerProfile.estimatedClockOffsetMillis()
-            val serverAdjustedAgeMs = (adjustedNowMs - partnerServerMs).coerceAtLeast(0L)
-            minOf(directAgeMs, serverAdjustedAgeMs)
-        } else {
-            directAgeMs
+        val ageMs = when {
+            hasMeasuredServerOffset -> {
+                val adjustedNowMs = nowMillis - (serverClockOffsetMs ?: 0L)
+                val serverAdjustedAgeMs = (adjustedNowMs - partnerServerMs).coerceAtLeast(0L)
+                minOf(directAgeMs, serverAdjustedAgeMs)
+            }
+            canUseProfileClock -> {
+                val adjustedNowMs = nowMillis - observerProfile!!.estimatedClockOffsetMillis()
+                val serverAdjustedAgeMs = (adjustedNowMs - partnerServerMs).coerceAtLeast(0L)
+                minOf(directAgeMs, serverAdjustedAgeMs)
+            }
+            else -> directAgeMs
         }
         val staleThresholdMs = if (screenOn) 38_000L else 70_000L
         return ageMs > staleThresholdMs

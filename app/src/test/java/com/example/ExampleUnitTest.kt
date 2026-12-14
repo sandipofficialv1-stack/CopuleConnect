@@ -194,6 +194,43 @@ class ExampleUnitTest {
   }
 
   @Test
+  fun partnerNetworkDisconnected_compensatesDeviceClockSkewWithServerOffset() {
+    val trueServerNow = 1_750_000_000_000L
+    // Observer's local phone clock is 5 minutes ahead of server time
+    val skewedObserverLocalNow = trueServerNow + 300_000L
+    val measuredOffsetMs = skewedObserverLocalNow - trueServerNow
+
+    // Partner synced 5 seconds ago by true server time, with partner's own clock matching server
+    val partnerFresh = UserProfile(
+      networkStatus = "Connected",
+      screenOn = true,
+      lastActiveMillis = trueServerNow - 5_000L,
+      updatedAt = Timestamp(Date(trueServerNow - 5_000L))
+    )
+    // Without offset compensation, direct age = 305s -> false positive "Disconnected"
+    assertTrue(partnerFresh.isNetworkDisconnected(nowMillis = skewedObserverLocalNow))
+    // With measured serverClockOffsetMs, adjusted age = 5s -> accurately "Connected"
+    assertFalse(
+      partnerFresh.isNetworkDisconnected(
+        nowMillis = skewedObserverLocalNow,
+        serverClockOffsetMs = measuredOffsetMs
+      )
+    )
+
+    // Partner synced 50 seconds ago by true server time -> still accurately "Disconnected" even with offset
+    val partnerActuallyStale = partnerFresh.copy(
+      lastActiveMillis = trueServerNow - 50_000L,
+      updatedAt = Timestamp(Date(trueServerNow - 50_000L))
+    )
+    assertTrue(
+      partnerActuallyStale.isNetworkDisconnected(
+        nowMillis = skewedObserverLocalNow,
+        serverClockOffsetMs = measuredOffsetMs
+      )
+    )
+  }
+
+  @Test
   fun partnerEvent_respectDeviceMode_defaultsTrue() {
     val evt = PartnerEvent(id = "ring_1", eventType = "RING_START")
     assertTrue(evt.respectDeviceMode)

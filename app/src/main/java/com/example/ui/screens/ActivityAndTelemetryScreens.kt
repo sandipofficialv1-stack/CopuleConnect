@@ -31,8 +31,10 @@ import androidx.compose.material.icons.rounded.Battery3Bar
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.QueryStats
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -53,6 +55,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -137,7 +140,9 @@ fun DeviceInformationScreen(
     partnerProfile: UserProfile?,
     currentUserId: String,
     onAddConnection: () -> Unit,
-    onOpenRewards: () -> Unit
+    onOpenRewards: () -> Unit,
+    serverClockOffsetMs: Long? = null,
+    onRefresh: () -> Unit = {}
 ) {
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
@@ -147,7 +152,7 @@ fun DeviceInformationScreen(
     LaunchedEffect(activeConnection?.id, lifecycleOwner) {
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                delay(4_000L)
+                delay(2_000L)
                 nowMs = System.currentTimeMillis()
             }
         }
@@ -175,10 +180,10 @@ fun DeviceInformationScreen(
             )
         } else {
             val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
-            val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs, myProfile) ?: false
+            val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs, myProfile, serverClockOffsetMs) ?: false
             val isCharging = partnerProfile?.batteryCharging == true
             val isOnline = (partnerProfile?.onlineStatus == "ONLINE") && !isNetworkDisconnected
-            val battery = partnerProfile?.batteryPercent ?: 100
+            val battery = partnerProfile?.batteryPercent
 
             PremiumHeroBannerCard {
                 Row(
@@ -201,33 +206,53 @@ fun DeviceInformationScreen(
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(partnerName, style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
                             Text(
-                                text = partnerProfile?.deviceName?.ifBlank { "Android Device" } ?: "Loading...",
+                                text = partnerProfile?.deviceName?.ifBlank { "Android Device" } ?: "Syncing...",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
                         }
                     }
-                    StatusPill(
-                        text = when {
-                            isNetworkDisconnected -> "Disconnected"
-                            isOnline -> "Online"
-                            else -> "Recent"
-                        },
-                        tone = when {
-                            isNetworkDisconnected -> PillTone.RED
-                            isOnline -> PillTone.GREEN
-                            else -> PillTone.AMBER
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        IconButton(
+                            onClick = onRefresh,
+                            modifier = Modifier.testTag("device_info_refresh_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Refresh device info",
+                                tint = PinkPrimary
+                            )
                         }
-                    )
+                        StatusPill(
+                            text = when {
+                                partnerProfile == null -> "Syncing..."
+                                isNetworkDisconnected -> "Disconnected"
+                                isOnline -> "Online"
+                                else -> "Recent"
+                            },
+                            tone = when {
+                                partnerProfile == null -> PillTone.AMBER
+                                isNetworkDisconnected -> PillTone.RED
+                                isOnline -> PillTone.GREEN
+                                else -> PillTone.AMBER
+                            }
+                        )
+                    }
                 }
             }
 
             CopuleCard {
                 InfoKeyValueRow("Partner Nickname", partnerName)
-                InfoKeyValueRow("Live Presence", "Using: ${partnerProfile?.foregroundAppName ?: "CopuleConnect"}")
-                InfoKeyValueRow("Device Name", partnerProfile?.deviceName?.ifBlank { "Android Device" } ?: "Loading...")
-                InfoKeyValueRow("Device Model", partnerProfile?.deviceModel?.ifBlank { "Loading..." } ?: "Loading...")
-                InfoKeyValueRow("Android Version", partnerProfile?.androidVersion?.ifBlank { "Android" } ?: "Android")
+                InfoKeyValueRow(
+                    "Live Presence",
+                    if (partnerProfile == null) "Syncing..." else if (!partnerProfile.screenOn) "Screen Off" else "Using: ${partnerProfile.foregroundAppName}"
+                )
+                InfoKeyValueRow("Device Name", partnerProfile?.deviceName?.ifBlank { "Android Device" } ?: "Syncing...")
+                InfoKeyValueRow("Device Model", partnerProfile?.deviceModel?.ifBlank { "Syncing..." } ?: "Syncing...")
+                InfoKeyValueRow("Android Version", partnerProfile?.androidVersion?.ifBlank { "Android" } ?: "Syncing...")
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -287,6 +312,12 @@ fun DeviceInformationScreen(
                                 color = GreenActive
                             )
                         }
+                    } else if (battery == null) {
+                        Text(
+                            text = "Syncing...",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = TextSecondary
+                        )
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             Icon(
@@ -304,7 +335,10 @@ fun DeviceInformationScreen(
                     }
                 }
                 InfoKeyValueRow("Connection Status", activeConnection.status)
-                InfoKeyValueRow("Screen State", if (partnerProfile?.screenOn == true) "ON" else "OFF")
+                InfoKeyValueRow(
+                    "Screen State",
+                    if (partnerProfile == null) "Syncing..." else if (partnerProfile.screenOn) "ON" else "OFF"
+                )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -312,12 +346,23 @@ fun DeviceInformationScreen(
                 ) {
                     Text("Network Connectivity", style = MaterialTheme.typography.bodyMedium, color = RoseMuted)
                     Text(
-                        text = if (isNetworkDisconnected) "Disconnected" else "Connected",
+                        text = when {
+                            partnerProfile == null -> "Syncing..."
+                            isNetworkDisconnected -> "Disconnected"
+                            else -> "Connected"
+                        },
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                        color = if (isNetworkDisconnected) RedAlert else GreenActive
+                        color = when {
+                            partnerProfile == null -> TextSecondary
+                            isNetworkDisconnected -> RedAlert
+                            else -> GreenActive
+                        }
                     )
                 }
-                InfoKeyValueRow("Last Active Time", formatRelativeLastActive(partnerProfile?.lastActiveMillis ?: 0L, nowMs))
+                InfoKeyValueRow(
+                    "Last Active Time",
+                    if (partnerProfile == null) "Waiting for partner..." else formatRelativeLastActive(partnerProfile.lastActiveMillis, nowMs)
+                )
                 InfoKeyValueRow("Last Updated", formatShortDateTime(partnerProfile?.lastSyncMillis ?: 0L))
             }
 

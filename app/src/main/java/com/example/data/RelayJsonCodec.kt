@@ -298,7 +298,7 @@ object RelayJsonCodec {
         }
     }
 
-    fun chunkPayload(payload: String, maxChunkChars: Int = 350_000): List<String> {
+    fun chunkPayload(payload: String, maxChunkChars: Int = 220_000): List<String> {
         if (payload.isEmpty()) return listOf("")
         if (payload.length <= maxChunkChars) return listOf(payload)
         val result = ArrayList<String>((payload.length / maxChunkChars) + 1)
