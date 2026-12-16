@@ -39,9 +39,13 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -160,13 +164,15 @@ class SuperAdminRepository internal constructor(
         result.onSuccess { session ->
             val fireDb = db
             if (fireDb != null) {
-                runCatching {
-                    CoupleConnectFcmManager.registerSuperAdminDevice(
-                        context = context,
-                        db = fireDb,
-                        adminUid = session.adminUid,
-                        sessionId = session.sessionId
-                    )
+                auxiliaryScope.launch {
+                    runCatching {
+                        CoupleConnectFcmManager.registerSuperAdminDevice(
+                            context = context.applicationContext,
+                            db = fireDb,
+                            adminUid = session.adminUid,
+                            sessionId = session.sessionId
+                        )
+                    }
                 }
             }
         }
@@ -195,18 +201,22 @@ class SuperAdminRepository internal constructor(
         result.onSuccess { verified ->
             val fireDb = db
             if (fireDb != null) {
-                runCatching {
-                    CoupleConnectFcmManager.registerSuperAdminDevice(
-                        context = context,
-                        db = fireDb,
-                        adminUid = verified.adminUid,
-                        sessionId = verified.sessionId
-                    )
+                auxiliaryScope.launch {
+                    runCatching {
+                        CoupleConnectFcmManager.registerSuperAdminDevice(
+                            context = context.applicationContext,
+                            db = fireDb,
+                            adminUid = verified.adminUid,
+                            sessionId = verified.sessionId
+                        )
+                    }
                 }
             }
         }
         return result
     }
+
+    private val auxiliaryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     suspend fun logoutSuperAdmin(
         context: Context,
@@ -986,7 +996,12 @@ class SuperAdminRepository internal constructor(
     }
 
     suspend fun adminResetCodeLock(rawCode: String, adminUid: String, adminUsername: String): Result<Unit> = runCatching {
-        val cleanCode = rawCode.trim().uppercase(Locale.US)
+        val trimmed = rawCode.trim()
+        val cleanCode = if (trimmed.startsWith("cc-", ignoreCase = true)) {
+            "CC-" + trimmed.substring(3)
+        } else {
+            trimmed
+        }
         codesCol.document(cleanCode).set(
             mapOf(
                 "activeOwnerCount" to 0,

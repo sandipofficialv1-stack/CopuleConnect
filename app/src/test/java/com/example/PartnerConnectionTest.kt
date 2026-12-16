@@ -696,4 +696,46 @@ class PartnerConnectionTest {
         assertFalse(aliceVm.isBusy.value)
         assertTrue("Expected Database quota exceeded, events=$events", events.lastOrNull()?.contains("Database quota exceeded") == true)
     }
+
+    @Test
+    fun `10 - Server-confirmed connect succeeds when batch commit times out client-side after landing`() = runTest(mainDispatcher) {
+        val ts = Timestamp(Date(System.currentTimeMillis() - 10_000L))
+        // Simulate: batch wrote to server right as client timeout fires (before delay finishes)
+        val recoveryGateway = object : ConnectionFirestoreGateway by FakeConnectionGateway(server, { aliceUid }) {
+            override suspend fun commitConnectBatch(
+                connId: String,
+                connPayload: Map<String, Any?>,
+                code: String,
+                codeUpdates: Map<String, Any?>
+            ) {
+                server.connections[connId] = mapOf(
+                    "initiatorUid" to aliceUid,
+                    "ownerUid" to bobUid,
+                    "status" to "ACTIVE",
+                    "memberUids" to listOf(aliceUid, bobUid),
+                    "createdAt" to ts,
+                    "updatedAt" to ts
+                )
+                server.codes[code] = server.codes[code]!!.toMutableMap().apply {
+                    put("activeOwnerCount", 1L)
+                    put("activeOwnerInitiatorUid", aliceUid)
+                }
+                delay(1_000L)
+            }
+        }
+        val repo = CopuleConnectRepository(
+            authProvider = { aliceUid },
+            gateway = recoveryGateway,
+            timeouts = FirestoreTimeouts(readTimeoutMs = 400L, writeTimeoutMs = 150L, profileSyncTimeoutMs = 300L)
+        )
+        val res = repo.connectByCode(
+            rawCode = bobCode,
+            nicknameInput = "Maaaa",
+            myProfile = UserProfile(userId = aliceUid, displayName = "Alice", connectionCode = aliceCode),
+            currentActiveSharingCount = 0
+        )
+        assertTrue("Expected server-confirmed success after client write timeout", res.isSuccess)
+        assertEquals("${aliceUid}_${bobUid}", res.getOrNull())
+    }
 }
+

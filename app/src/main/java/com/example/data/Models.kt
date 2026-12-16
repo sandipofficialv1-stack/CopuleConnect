@@ -82,12 +82,23 @@ data class UserProfile(
     val screenOn: Boolean = true,
     val networkStatus: String = "Connected",
     val onlineStatus: String = "ONLINE",
+    val hasValidatedInternet: Boolean = true,
+    val serviceHealthy: Boolean = true,
+    val heartbeatSeq: Long = 0L,
+    val sessionId: String = "",
+    val lastServerSyncMs: Long = 0L,
+    val deviceId: String = "",
+    val usageAccessGranted: Boolean = true,
+    val networkReachability: String = "",
     val foregroundAppName: String = "CopuleConnect",
     val totalScreenTimeMinutes: Int = 0,
     val usedAppsCount: Int = 0,
     val permissionsGrantedMap: Map<String, Boolean> = emptyMap(),
     val lastActiveMillis: Long = 0L,
     val lastSyncMillis: Long = 0L,
+    val lastForegroundAppSyncMillis: Long = 0L,
+    val lastDeviceTelemetrySyncMillis: Long = 0L,
+    val lastRelaySyncMillis: Long = 0L,
     val lastScreenOnMillis: Long = 0L,
     val createdAt: Timestamp? = null,
     val updatedAt: Timestamp? = null
@@ -112,15 +123,14 @@ data class UserProfile(
         return if (kotlin.math.abs(diff) <= 86_400_000L) diff else 0L
     }
 
-    fun isNetworkDisconnected(
+    fun presenceAgeMillis(
         nowMillis: Long = System.currentTimeMillis(),
         observerProfile: UserProfile? = null,
         serverClockOffsetMs: Long? = null
-    ): Boolean {
-        if (!networkStatus.equals("Connected", ignoreCase = true)) return true
+    ): Long {
         val partnerServerMs = updatedAt?.toDate()?.time ?: 0L
-        val referenceMs = maxOf(lastActiveMillis, partnerServerMs)
-        if (referenceMs <= 0L) return false
+        val referenceMs = maxOf(lastActiveMillis, partnerServerMs, lastRelaySyncMillis)
+        if (referenceMs <= 0L) return 0L
 
         val directAgeMs = (nowMillis - referenceMs).coerceAtLeast(0L)
         val hasMeasuredServerOffset = partnerServerMs > 0L && serverClockOffsetMs != null
@@ -130,7 +140,7 @@ data class UserProfile(
             observerProfile.lastSyncMillis > 0L &&
             kotlin.math.abs(observerProfile.lastSyncMillis - observerProfile.updatedAt.toDate().time) <= 120_000L
 
-        val ageMs = when {
+        return when {
             hasMeasuredServerOffset -> {
                 val adjustedNowMs = nowMillis - (serverClockOffsetMs ?: 0L)
                 val serverAdjustedAgeMs = (adjustedNowMs - partnerServerMs).coerceAtLeast(0L)
@@ -143,8 +153,81 @@ data class UserProfile(
             }
             else -> directAgeMs
         }
-        val staleThresholdMs = if (screenOn) 38_000L else 70_000L
+    }
+
+    fun isNetworkDisconnected(
+        nowMillis: Long = System.currentTimeMillis(),
+        observerProfile: UserProfile? = null,
+        serverClockOffsetMs: Long? = null
+    ): Boolean {
+        if (!networkStatus.equals("Connected", ignoreCase = true)) return true
+        if (onlineStatus.equals("OFFLINE", ignoreCase = true)) return true
+        if (networkReachability.equals("NO_NETWORK", ignoreCase = true) ||
+            networkReachability.equals("OFFLINE", ignoreCase = true)
+        ) {
+            return true
+        }
+        val partnerServerMs = updatedAt?.toDate()?.time ?: 0L
+        val referenceMs = maxOf(lastActiveMillis, partnerServerMs, lastRelaySyncMillis)
+        if (referenceMs <= 0L) return false
+
+        val ageMs = presenceAgeMillis(nowMillis, observerProfile, serverClockOffsetMs)
+        val hasLiveHeartbeatSession = networkReachability.isNotBlank() || heartbeatSeq > 0L
+        val isTransientState = onlineStatus.equals("RECONNECTING", ignoreCase = true) ||
+            onlineStatus.equals("CONNECTING", ignoreCase = true)
+        val staleThresholdMs = when {
+            !hasLiveHeartbeatSession || isTransientState -> if (screenOn) 38_000L else 70_000L
+            screenOn -> 95_000L
+            else -> 12L * 60_000L
+        }
         return ageMs > staleThresholdMs
+    }
+
+    fun isSyncDegraded(
+        nowMillis: Long = System.currentTimeMillis(),
+        observerProfile: UserProfile? = null,
+        serverClockOffsetMs: Long? = null
+    ): Boolean {
+        if (isNetworkDisconnected(nowMillis, observerProfile, serverClockOffsetMs)) return false
+        if (onlineStatus.equals("DEGRADED", ignoreCase = true) ||
+            onlineStatus.equals("RECONNECTING", ignoreCase = true) ||
+            networkReachability.equals("SYNC_DEGRADED", ignoreCase = true) ||
+            networkReachability.equals("BACKEND_UNREACHABLE", ignoreCase = true) ||
+            networkReachability.equals("NETWORK_AVAILABLE", ignoreCase = true) ||
+            !hasValidatedInternet ||
+            !serviceHealthy
+        ) {
+            return true
+        }
+        val ageMs = presenceAgeMillis(nowMillis, observerProfile, serverClockOffsetMs)
+        val softThresholdMs = if (screenOn) 45_000L else 180_000L
+        return ageMs > softThresholdMs
+    }
+
+    fun resolvePresenceState(
+        nowMillis: Long = System.currentTimeMillis(),
+        observerProfile: UserProfile? = null,
+        serverClockOffsetMs: Long? = null
+    ): com.example.device.PresenceState {
+        if (isNetworkDisconnected(nowMillis, observerProfile, serverClockOffsetMs)) {
+            return com.example.device.PresenceState.OFFLINE
+        }
+        val parsed = com.example.device.PresenceState.fromWire(onlineStatus)
+        if ((!hasValidatedInternet || !serviceHealthy || networkReachability.equals("BACKEND_UNREACHABLE", ignoreCase = true)) &&
+            parsed == com.example.device.PresenceState.ONLINE
+        ) {
+            return com.example.device.PresenceState.DEGRADED
+        }
+        if (isSyncDegraded(nowMillis, observerProfile, serverClockOffsetMs) &&
+            parsed == com.example.device.PresenceState.ONLINE
+        ) {
+            return com.example.device.PresenceState.DEGRADED
+        }
+        return if (parsed == com.example.device.PresenceState.OFFLINE) {
+            com.example.device.PresenceState.ONLINE
+        } else {
+            parsed
+        }
     }
 }
 
@@ -247,7 +330,8 @@ data class RelayPacket(
     val totalChunks: Int = 1,
     val payloadJson: String = "",
     val createdAt: Timestamp? = null,
-    val updatedAt: Timestamp? = null
+    val updatedAt: Timestamp? = null,
+    @get:com.google.firebase.firestore.Exclude val fromCache: Boolean = false
 )
 
 @Keep
@@ -424,7 +508,8 @@ data class CallDetectionEntry(
     val phoneNumber: String = "",
     val platform: String = "Phone Call",
     val status: String = "RINGING", // RINGING, ENDED
-    val timestampMillis: Long = System.currentTimeMillis()
+    val timestampMillis: Long = System.currentTimeMillis(),
+    val direction: String = "INCOMING" // INCOMING, OUTGOING
 )
 
 object CallDetectionCodec {
@@ -455,15 +540,17 @@ object CallDetectionCodec {
         num: String,
         plat: String,
         st: String,
-        ts: Long
+        ts: Long,
+        dir: String
     ): String {
-        return buildString(192) {
+        return buildString(208) {
             append('{')
             append("\"id\":\"").append(escapeJson(id)).append("\",")
             append("\"name\":\"").append(escapeJson(name)).append("\",")
             append("\"num\":\"").append(escapeJson(num)).append("\",")
             append("\"plat\":\"").append(escapeJson(plat)).append("\",")
             append("\"st\":\"").append(escapeJson(st)).append("\",")
+            append("\"dir\":\"").append(escapeJson(dir)).append("\",")
             append("\"ts\":").append(ts)
             append('}')
         }
@@ -473,12 +560,13 @@ object CallDetectionCodec {
         val id = entry.callId.take(48)
         val plat = entry.platform.take(40)
         val st = entry.status.take(16)
+        val dir = if (entry.direction.equals("OUTGOING", ignoreCase = true)) "OUTGOING" else "INCOMING"
         val ts = entry.timestampMillis
-        val full = buildJson(id, entry.callerName.take(80), entry.phoneNumber.take(40), plat, st, ts)
+        val full = buildJson(id, entry.callerName.take(80), entry.phoneNumber.take(40), plat, st, ts, dir)
         if (full.length <= 500) return full
-        val compact = buildJson(id, entry.callerName.take(40), entry.phoneNumber.take(24), plat, st, ts)
+        val compact = buildJson(id, entry.callerName.take(40), entry.phoneNumber.take(24), plat, st, ts, dir)
         if (compact.length <= 500) return compact
-        return buildJson(id.take(24), entry.callerName.take(20), entry.phoneNumber.take(16), plat.take(20), st, ts).take(500)
+        return buildJson(id.take(24), entry.callerName.take(20), entry.phoneNumber.take(16), plat.take(20), st, ts, dir).take(500)
     }
 
     private fun parseJsonFields(json: String): Map<String, String> {
@@ -557,17 +645,20 @@ object CallDetectionCodec {
             if (fields.isEmpty()) return null
             val status = fields["st"].orEmpty().ifBlank { "RINGING" }
             val plat = fields["plat"].orEmpty().ifBlank { "Phone Call" }
+            val dir = if (fields["dir"].orEmpty().equals("OUTGOING", ignoreCase = true)) "OUTGOING" else "INCOMING"
             val rawName = fields["name"].orEmpty().trim()
             val rawNum = fields["num"].orEmpty().trim()
             val ts = fields["ts"]?.toLongOrNull()?.takeIf { it > 0L } ?: fallbackTimeMs
             val callId = fields["id"].orEmpty().ifBlank { "${plat}_${rawName}_${rawNum}_$ts" }
+            val defaultName = if (dir == "OUTGOING") "Outgoing Call" else "Unknown Caller"
             CallDetectionEntry(
                 callId = callId,
-                callerName = rawName.ifBlank { "Unknown Caller" },
+                callerName = rawName.ifBlank { defaultName },
                 phoneNumber = rawNum.ifBlank { "Unavailable" },
                 platform = plat,
                 status = status,
-                timestampMillis = ts
+                timestampMillis = ts,
+                direction = dir
             )
         } catch (_: Exception) {
             null

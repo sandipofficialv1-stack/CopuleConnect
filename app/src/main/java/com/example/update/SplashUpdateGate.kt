@@ -780,7 +780,8 @@ fun SplashUpdateGate(
 fun ManualUpdateDialog(
     visible: Boolean,
     onDismiss: () -> Unit,
-    onOpenSuperAdminLogin: () -> Unit = {}
+    onOpenSuperAdminLogin: () -> Unit = {},
+    onUpdateAvailabilityResolved: (Boolean) -> Unit = {}
 ) {
     if (!visible) return
     val context = LocalContext.current
@@ -803,12 +804,18 @@ fun ManualUpdateDialog(
             dialogState = UpdateGateState.CheckingForUpdate(label)
         }.onSuccess { decision ->
             dialogState = when (decision) {
-                UpdateDecision.UpToDate -> UpdateGateState.Passed
-                is UpdateDecision.UpdateReady -> UpdateGateState.UpdateAvailable(
-                    info = decision.info,
-                    isMandatory = decision.isMandatory,
-                    releaseNotes = decision.releaseNotes
-                )
+                UpdateDecision.UpToDate -> {
+                    onUpdateAvailabilityResolved(false)
+                    UpdateGateState.Passed
+                }
+                is UpdateDecision.UpdateReady -> {
+                    onUpdateAvailabilityResolved(true)
+                    UpdateGateState.UpdateAvailable(
+                        info = decision.info,
+                        isMandatory = decision.isMandatory,
+                        releaseNotes = decision.releaseNotes
+                    )
+                }
             }
         }.onFailure { err ->
             dialogState = UpdateGateState.Error(

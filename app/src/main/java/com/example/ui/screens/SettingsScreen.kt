@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
@@ -76,6 +77,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.ui.components.CopuleCard
 import com.example.ui.components.GradientPinkButton
 import com.example.ui.components.OutlinedRoseButton
@@ -105,7 +107,9 @@ import com.example.ui.theme.TextSecondary
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
-    onFeedback: (String) -> Unit
+    onFeedback: (String) -> Unit,
+    isUpdateAvailable: Boolean = false,
+    onCheckForUpdates: () -> Unit = {}
 ) {
     val context = LocalContext.current
     LaunchedEffect(Unit) {
@@ -608,6 +612,20 @@ fun SettingsScreen(
                     )
                 }
             }
+        }
+
+        if (!isUpdateAvailable) {
+            PremiumSectionHeader(
+                title = "App Updates",
+                trailingText = "v${BuildConfig.VERSION_NAME}"
+            )
+            GradientPinkButton(
+                text = "Check for Updates",
+                icon = Icons.Rounded.SystemUpdate,
+                onClick = onCheckForUpdates,
+                modifier = Modifier.fillMaxWidth(),
+                testTag = "settings_check_updates_btn"
+            )
         }
 
         Spacer(Modifier.height(14.dp))

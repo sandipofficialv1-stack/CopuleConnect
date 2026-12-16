@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import com.example.BuildConfig
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -36,33 +38,85 @@ object KeyAuthClient {
         return digest.joinToString("") { "%02x".format(it) }.take(32)
     }
 
+    private fun isSuccessResponse(json: JSONObject): Boolean {
+        if (json.optBoolean("success", false)) return true
+        return json.optString("success").trim().equals("true", ignoreCase = true)
+    }
+
     private fun postForm(params: Map<String, String>): JSONObject {
         val body = params.entries.joinToString("&") { (k, v) ->
             "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
         }
         val conn = (URL(API_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
-            connectTimeout = 15_000
-            readTimeout = 15_000
+            connectTimeout = 8_000
+            readTimeout = 10_000
+            instanceFollowRedirects = true
             doOutput = true
+            useCaches = false
             setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
             setRequestProperty("Accept", "application/json")
+            setRequestProperty("User-Agent", "CopuleConnect/${BuildConfig.VERSION_NAME} (Android)")
         }
         return try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(body)
                 writer.flush()
             }
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            val text = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.let {
+                BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() }
+            }.orEmpty().trim()
             if (text.isBlank()) {
-                JSONObject().put("success", false).put("message", "Empty server response.")
+                JSONObject()
+                    .put("success", false)
+                    .put("message", "Empty server response (HTTP $code).")
             } else {
-                JSONObject(text)
+                try {
+                    JSONObject(text)
+                } catch (_: Exception) {
+                    JSONObject()
+                        .put("success", false)
+                        .put("message", "KeyAuth server returned an invalid response (HTTP $code).")
+                }
             }
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun initSession(): Result<String> {
+        var lastError: String? = null
+        repeat(2) { attempt ->
+            try {
+                val initResp = postForm(
+                    mapOf(
+                        "type" to "init",
+                        "ver" to APP_VERSION,
+                        "name" to APP_NAME,
+                        "ownerid" to OWNER_ID
+                    )
+                )
+                if (isSuccessResponse(initResp)) {
+                    val sessionId = initResp.optString("sessionid").trim()
+                    if (sessionId.isNotBlank()) {
+                        return Result.success(sessionId)
+                    }
+                    lastError = "Missing KeyAuth session."
+                } else {
+                    lastError = initResp.optString("message").ifBlank { "KeyAuth initialization failed." }
+                }
+            } catch (e: IOException) {
+                lastError = e.localizedMessage ?: "Network error contacting KeyAuth."
+            } catch (e: Exception) {
+                return Result.failure(IllegalStateException(e.localizedMessage ?: "KeyAuth initialization failed."))
+            }
+            if (attempt == 0) {
+                runCatching { Thread.sleep(250L) }
+            }
+        }
+        return Result.failure(IllegalStateException(lastError ?: "KeyAuth initialization failed."))
     }
 
     fun login(context: Context, usernameInput: String, passwordInput: String): Result<KeyAuthLoginResult> {
@@ -72,23 +126,7 @@ object KeyAuthClient {
             return Result.failure(IllegalArgumentException("Enter both username and password."))
         }
         return try {
-            val initResp = postForm(
-                mapOf(
-                    "type" to "init",
-                    "ver" to APP_VERSION,
-                    "name" to APP_NAME,
-                    "ownerid" to OWNER_ID
-                )
-            )
-            if (!initResp.optBoolean("success", false)) {
-                val msg = initResp.optString("message").ifBlank { "KeyAuth initialization failed." }
-                return Result.failure(IllegalStateException(msg))
-            }
-            val sessionId = initResp.optString("sessionid")
-            if (sessionId.isBlank()) {
-                return Result.failure(IllegalStateException("Missing KeyAuth session."))
-            }
-
+            val sessionId = initSession().getOrElse { return Result.failure(it) }
             val loginResp = postForm(
                 mapOf(
                     "type" to "login",
@@ -100,7 +138,7 @@ object KeyAuthClient {
                     "ownerid" to OWNER_ID
                 )
             )
-            if (!loginResp.optBoolean("success", false)) {
+            if (!isSuccessResponse(loginResp)) {
                 val msg = loginResp.optString("message").ifBlank { "Invalid Admin username or password." }
                 return Result.failure(IllegalArgumentException(msg))
             }
@@ -119,23 +157,7 @@ object KeyAuthClient {
             return Result.failure(IllegalArgumentException("Enter your KeyAuth license key."))
         }
         return try {
-            val initResp = postForm(
-                mapOf(
-                    "type" to "init",
-                    "ver" to APP_VERSION,
-                    "name" to APP_NAME,
-                    "ownerid" to OWNER_ID
-                )
-            )
-            if (!initResp.optBoolean("success", false)) {
-                val msg = initResp.optString("message").ifBlank { "KeyAuth initialization failed." }
-                return Result.failure(IllegalStateException(msg))
-            }
-            val sessionId = initResp.optString("sessionid")
-            if (sessionId.isBlank()) {
-                return Result.failure(IllegalStateException("Missing KeyAuth session."))
-            }
-
+            val sessionId = initSession().getOrElse { return Result.failure(it) }
             val licenseResp = postForm(
                 mapOf(
                     "type" to "license",
@@ -146,7 +168,7 @@ object KeyAuthClient {
                     "ownerid" to OWNER_ID
                 )
             )
-            if (!licenseResp.optBoolean("success", false)) {
+            if (!isSuccessResponse(licenseResp)) {
                 val msg = licenseResp.optString("message").ifBlank { "Invalid or expired KeyAuth license key." }
                 return Result.failure(IllegalArgumentException(msg))
             }

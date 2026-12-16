@@ -16,8 +16,8 @@ android {
     applicationId = "com.sandip.copuleconnect"
     minSdk = 24
     targetSdk = 36
-    versionCode = 15
-    versionName = "3.2.1"
+    versionCode = 17
+    versionName = "3.5.3"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

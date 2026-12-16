@@ -624,11 +624,17 @@ fun HomeDashboardScreen(
             // Connected Home Dashboard — Signature Wavy Aurora Hero Banner
             val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
             val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs, myProfile, serverClockOffsetMs) ?: false
+            val isSyncDegraded = partnerProfile?.isSyncDegraded(nowMs, myProfile, serverClockOffsetMs) ?: false
             val isCharging = partnerProfile?.batteryCharging == true
-            val isPartnerOnline = (partnerProfile?.onlineStatus == "ONLINE") && !isNetworkDisconnected
+            val isPartnerOnline = partnerProfile?.resolvePresenceState(nowMs, myProfile, serverClockOffsetMs) != com.example.device.PresenceState.OFFLINE
             val battery = partnerProfile?.batteryPercent
             val deviceName = partnerProfile?.deviceName?.ifBlank { "Android Device" } ?: "Syncing..."
-            val fgApp = partnerProfile?.foregroundAppName?.ifBlank { "CopuleConnect" } ?: "Syncing..."
+            val fgApp = when {
+                partnerProfile == null -> "Syncing..."
+                !partnerProfile.usageAccessGranted -> "Usage Access Needed"
+                partnerProfile.foregroundAppName.isNotBlank() -> partnerProfile.foregroundAppName
+                else -> "CopuleConnect"
+            }
             val lastActiveText = if (partnerProfile == null) {
                 "Waiting for partner..."
             } else {
@@ -690,6 +696,7 @@ fun HomeDashboardScreen(
                                     isCodeSharerMode -> "Connected"
                                     partnerProfile == null -> "Syncing..."
                                     isNetworkDisconnected -> "Disconnected"
+                                    isSyncDegraded -> "Sync Delayed"
                                     isPartnerOnline -> "Online"
                                     else -> "Recent"
                                 },
@@ -697,6 +704,7 @@ fun HomeDashboardScreen(
                                     isCodeSharerMode -> PillTone.ROSE
                                     partnerProfile == null -> PillTone.AMBER
                                     isNetworkDisconnected -> PillTone.RED
+                                    isSyncDegraded -> PillTone.AMBER
                                     isPartnerOnline -> PillTone.GREEN
                                     else -> PillTone.AMBER
                                 }
@@ -728,6 +736,7 @@ fun HomeDashboardScreen(
                                         }
                                         "Screen Off • ${PartnerNotificationHelper.formatElapsedNoAgo(screenOffRef, nowMs)}"
                                     }
+                                    !partnerProfile.usageAccessGranted || fgApp == "Usage Access Needed" -> "Usage Access Needed"
                                     else -> "Using: $fgApp"
                                 }
                                 InfoKeyValueRow("Live Activity", livePresenceText)
@@ -823,6 +832,7 @@ fun HomeDashboardScreen(
                                 val networkLabel = when {
                                     partnerProfile == null -> "Syncing..."
                                     isNetworkDisconnected -> "Disconnected"
+                                    isSyncDegraded -> "Connected (Delayed)"
                                     else -> "Connected"
                                 }
                                 Row(
@@ -837,6 +847,7 @@ fun HomeDashboardScreen(
                                         color = when {
                                             partnerProfile == null -> AmberGold
                                             isNetworkDisconnected -> RedAlert
+                                            isSyncDegraded -> AmberGold
                                             else -> GreenActive
                                         }
                                     )

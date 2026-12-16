@@ -739,6 +739,7 @@ class LocalChatStore private constructor(
                         eventType = obj.optString("eventType"),
                         payloadText = obj.optString("payloadText"),
                         url = obj.optString("url").takeIf { it.isNotBlank() },
+                        respectDeviceMode = obj.optBoolean("respectDeviceMode", true),
                         acknowledged = obj.optBoolean("acknowledged", true),
                         createdAt = ts,
                         updatedAt = ts
@@ -817,19 +818,50 @@ object LivePartnerStateHub {
         profile: UserProfile,
         context: Context? = null,
         ownerUid: String? = null,
-        rawJson: String? = null
+        rawJson: String? = null,
+        fromCache: Boolean = false
     ) {
         if (partnerUid.isBlank()) return
+        var accepted = false
         _partnerProfiles.update { current ->
             val prev = current[partnerUid]
-            val merged = if (profile.avatarBase64.isBlank() && !prev?.avatarBase64.isNullOrBlank()) {
-                profile.copy(avatarBase64 = prev!!.avatarBase64)
-            } else {
-                profile
+            if (prev != null) {
+                val existingTs = maxOf(prev.updatedAt?.toDate()?.time ?: 0L, prev.lastActiveMillis)
+                val incomingTs = maxOf(profile.updatedAt?.toDate()?.time ?: 0L, profile.lastActiveMillis)
+                val shouldAccept = com.example.device.SessionOrderingPolicy.shouldAcceptIncomingPresence(
+                    existingSessionId = prev.sessionId,
+                    existingHeartbeatSeq = prev.heartbeatSeq,
+                    existingTimestampMs = existingTs,
+                    incomingSessionId = profile.sessionId,
+                    incomingHeartbeatSeq = profile.heartbeatSeq,
+                    incomingTimestampMs = incomingTs,
+                    fromCache = fromCache
+                )
+                if (!shouldAccept) {
+                    return@update current
+                }
             }
+            accepted = true
+            val merged = profile.copy(
+                avatarBase64 = if (profile.avatarBase64.isBlank() && !prev?.avatarBase64.isNullOrBlank()) {
+                    prev!!.avatarBase64
+                } else {
+                    profile.avatarBase64
+                },
+                permissionsGrantedMap = if (profile.permissionsGrantedMap.isEmpty() && !prev?.permissionsGrantedMap.isNullOrEmpty()) {
+                    prev!!.permissionsGrantedMap
+                } else {
+                    profile.permissionsGrantedMap
+                },
+                lastDeviceTelemetrySyncMillis = maxOf(
+                    profile.lastDeviceTelemetrySyncMillis,
+                    prev?.lastDeviceTelemetrySyncMillis ?: 0L
+                ),
+                lastRelaySyncMillis = maxOf(profile.lastRelaySyncMillis, System.currentTimeMillis())
+            )
             current + (partnerUid to merged)
         }
-        if (context != null && !ownerUid.isNullOrBlank() && !rawJson.isNullOrBlank()) {
+        if (accepted && context != null && !ownerUid.isNullOrBlank() && !rawJson.isNullOrBlank()) {
             try {
                 val prefs = context.applicationContext.getSharedPreferences("${PREFS_NAME}_$ownerUid", Context.MODE_PRIVATE)
                 val existingRaw = prefs.getString(KEY_PROFILES_MAP, null)
@@ -850,6 +882,7 @@ object LivePartnerStateHub {
 
     fun updateTelemetryCategory(partnerUid: String, category: String, incoming: TelemetryBundle) {
         if (partnerUid.isBlank()) return
+        val nowMs = System.currentTimeMillis()
         _partnerTelemetries.update { map ->
             val current = map[partnerUid] ?: TelemetryBundle()
             val merged = when (category) {
@@ -876,6 +909,25 @@ object LivePartnerStateHub {
                 else -> current
             }
             map + (partnerUid to merged)
+        }
+        _partnerProfiles.update { profiles ->
+            val existing = profiles[partnerUid] ?: return@update profiles
+            val refreshedFg = if ((category == "usage" || category == "all") &&
+                incoming.foregroundAppName.isNotBlank() &&
+                incoming.foregroundAppName != "CopuleConnect"
+            ) {
+                incoming.foregroundAppName
+            } else {
+                existing.foregroundAppName
+            }
+            profiles + (
+                partnerUid to existing.copy(
+                    foregroundAppName = refreshedFg,
+                    lastForegroundAppSyncMillis = if (category == "usage" || category == "all") nowMs else existing.lastForegroundAppSyncMillis,
+                    lastDeviceTelemetrySyncMillis = nowMs,
+                    lastRelaySyncMillis = nowMs
+                )
+            )
         }
     }
 

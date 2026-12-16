@@ -53,6 +53,7 @@ data class HeartbeatSnapshot(
     val batteryCharging: Boolean = false,
     val screenOn: Boolean,
     val networkStatus: String,
+    val hasValidatedInternet: Boolean = networkStatus.equals("Connected", ignoreCase = true),
     val foregroundAppName: String,
     val totalScreenTimeMinutes: Int,
     val usedAppsCount: Int,
@@ -68,7 +69,9 @@ data class LivePresenceSnapshot(
     val batteryPercent: Int,
     val batteryCharging: Boolean = false,
     val networkStatus: String,
-    val lastScreenOnMillis: Long
+    val lastScreenOnMillis: Long,
+    val hasValidatedInternet: Boolean = networkStatus.equals("Connected", ignoreCase = true),
+    val usageAccessGranted: Boolean = true
 )
 
 class DeviceTelemetryCollector(private val context: Context) {
@@ -175,22 +178,16 @@ class DeviceTelemetryCollector(private val context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    fun collectNetworkStatus(): String {
-        val cm = connectivityManager ?: return "Disconnected"
-        fun hasWorkingTransport(caps: NetworkCapabilities?, requireValidated: Boolean): Boolean {
+    fun assessNetwork(): NetworkAssessment {
+        val cm = connectivityManager ?: return NetworkAssessment(
+            hasAnyTransport = false,
+            hasValidatedInternet = false,
+            isCaptiveOrSuspended = false,
+            transportType = "NONE"
+        )
+        fun hasTransport(caps: NetworkCapabilities?): Boolean {
             if (caps == null) return false
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
-            ) {
-                return false
-            }
-            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
-                return false
-            }
-            if (requireValidated && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                return false
-            }
             return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
@@ -198,28 +195,69 @@ class DeviceTelemetryCollector(private val context: Context) {
                 (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_LOWPAN))
         }
-        val activeCaps = try {
-            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        fun transportLabel(caps: NetworkCapabilities?): String = when {
+            caps == null -> "NONE"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+            else -> "OTHER"
+        }
+        fun isBlockedOrCaptive(caps: NetworkCapabilities?): Boolean {
+            if (caps == null) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            ) {
+                return true
+            }
+            if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+                return true
+            }
+            return false
+        }
+
+        val candidateCaps = ArrayList<NetworkCapabilities>(4)
+        try {
+            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }?.let { candidateCaps.add(it) }
         } catch (_: Throwable) {
-            null
         }
-        if (hasWorkingTransport(activeCaps, requireValidated = true)) return "Connected"
-        val allNetworks = try {
-            cm.allNetworks.toList()
+        try {
+            cm.allNetworks.forEach { net ->
+                cm.getNetworkCapabilities(net)?.let { candidateCaps.add(it) }
+            }
         } catch (_: Throwable) {
-            emptyList()
         }
-        if (allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net), requireValidated = true) }) {
-            return "Connected"
-        }
-        if (hasWorkingTransport(activeCaps, requireValidated = false)) return "Connected"
-        val fallbackConnected = try {
-            allNetworks.any { net -> hasWorkingTransport(cm.getNetworkCapabilities(net), requireValidated = false) }
-        } catch (_: Throwable) {
-            false
-        }
-        return if (fallbackConnected) "Connected" else "Disconnected"
+
+        val workingCaps = candidateCaps.filter { hasTransport(it) && !isBlockedOrCaptive(it) }
+        val validated = workingCaps.firstOrNull { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }
+        val anyWorking = validated ?: workingCaps.firstOrNull()
+        val anyCaptiveOrSuspended = workingCaps.isEmpty() && candidateCaps.any { hasTransport(it) && isBlockedOrCaptive(it) }
+        val hasTransportNow = anyWorking != null
+        val hasValidatedNow = validated != null
+        val nowMs = System.currentTimeMillis()
+        val effective = NetworkTransitionEvaluator.shouldTreatAsConnected(
+            hasAnyTransport = hasTransportNow,
+            hasValidatedInternet = hasValidatedNow,
+            isCaptiveOrSuspended = anyCaptiveOrSuspended,
+            lastTransportChangeMs = SyncHealthTracker.lastTransportChangeMs(),
+            lastServerAckMs = SyncHealthTracker.getLastServerAckMs(),
+            nowMs = nowMs
+        )
+        val failures = SyncHealthTracker.getConsecutiveFailures()
+        val assessment = NetworkAssessment(
+            hasAnyTransport = hasTransportNow,
+            hasValidatedInternet = hasValidatedNow,
+            isCaptiveOrSuspended = anyCaptiveOrSuspended,
+            transportType = transportLabel(anyWorking),
+            withinTransitionGrace = hasTransportNow && !hasValidatedNow && effective,
+            backendReachable = failures < 3,
+            backendFailureCount = failures
+        )
+        SyncHealthTracker.setReachabilityState(assessment.resolveReachabilityState())
+        return assessment
     }
+
+    fun collectNetworkStatus(): String = assessNetwork().toNetworkStatusLabel()
 
     fun hasUsageAccess(): Boolean {
         return try {
@@ -329,6 +367,47 @@ class DeviceTelemetryCollector(private val context: Context) {
             }.orEmpty()
         } catch (_: Throwable) {
             ""
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun findRecentOutgoingPhoneCall(sinceMs: Long): Pair<String, String>? {
+        if (!hasCallLogPermission()) return null
+        return try {
+            context.contentResolver.query(
+                CallLog.Calls.CONTENT_URI,
+                arrayOf(
+                    CallLog.Calls.NUMBER,
+                    CallLog.Calls.CACHED_NAME,
+                    CallLog.Calls.DATE
+                ),
+                "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ?",
+                arrayOf(CallLog.Calls.OUTGOING_TYPE.toString(), sinceMs.toString()),
+                "${CallLog.Calls.DATE} DESC"
+            )?.use { cursor ->
+                var bestDate = -1L
+                var bestNumber = ""
+                var bestName = ""
+                var rowsChecked = 0
+                while (cursor.moveToNext() && rowsChecked < 10) {
+                    rowsChecked++
+                    val number = cursor.getString(0)?.trim().orEmpty()
+                    val cachedName = cursor.getString(1)?.trim().orEmpty()
+                    val dateMs = cursor.getLong(2)
+                    if ((number.isNotBlank() || cachedName.isNotBlank()) && dateMs >= bestDate) {
+                        bestDate = dateMs
+                        bestNumber = number
+                        bestName = cachedName
+                    }
+                }
+                if (bestDate < 0L) return@use null
+                val resolved = bestName.ifBlank {
+                    if (bestNumber.isNotBlank()) resolveContactNameForNumber(bestNumber) else ""
+                }
+                bestNumber to resolved
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -482,40 +561,52 @@ class DeviceTelemetryCollector(private val context: Context) {
 
         val battery = cachedBatteryPercent?.coerceIn(0, 100) ?: collectBatteryPercent()
         val charging = cachedBatteryCharging ?: collectBatteryCharging()
-        val network = collectNetworkStatus()
+        val netAssessment = assessNetwork()
+        val network = netAssessment.toNetworkStatusLabel()
+
+        val usageGranted = hasUsageAccessFast(now)
 
         if (!screenOn) {
+            SyncHealthTracker.markForegroundAppCollected("Screen Off", now)
             return LivePresenceSnapshot(
                 screenOn = false,
                 foregroundAppName = "Screen Off",
                 batteryPercent = battery,
                 batteryCharging = charging,
                 networkStatus = network,
-                lastScreenOnMillis = cachedLastScreenOnMillis
+                lastScreenOnMillis = cachedLastScreenOnMillis,
+                hasValidatedInternet = netAssessment.hasValidatedInternet,
+                usageAccessGranted = usageGranted
             )
         }
 
         if (AppForegroundTracker.isForeground) {
             cachedForegroundPkg = context.packageName
             lastEventScanTimeMs = now
+            SyncHealthTracker.markForegroundAppCollected("CopuleConnect", now)
             return LivePresenceSnapshot(
                 screenOn = true,
                 foregroundAppName = "CopuleConnect",
                 batteryPercent = battery,
                 batteryCharging = charging,
                 networkStatus = network,
-                lastScreenOnMillis = cachedLastScreenOnMillis
+                lastScreenOnMillis = cachedLastScreenOnMillis,
+                hasValidatedInternet = netAssessment.hasValidatedInternet,
+                usageAccessGranted = usageGranted
             )
         }
 
-        if (!hasUsageAccessFast(now)) {
+        if (!usageGranted) {
+            SyncHealthTracker.markForegroundAppCollected("Usage Access Needed", now)
             return LivePresenceSnapshot(
                 screenOn = true,
-                foregroundAppName = "CopuleConnect",
+                foregroundAppName = "Usage Access Needed",
                 batteryPercent = battery,
                 batteryCharging = charging,
                 networkStatus = network,
-                lastScreenOnMillis = cachedLastScreenOnMillis
+                lastScreenOnMillis = cachedLastScreenOnMillis,
+                hasValidatedInternet = netAssessment.hasValidatedInternet,
+                usageAccessGranted = false
             )
         }
 
@@ -527,7 +618,9 @@ class DeviceTelemetryCollector(private val context: Context) {
                 batteryPercent = battery,
                 batteryCharging = charging,
                 networkStatus = network,
-                lastScreenOnMillis = cachedLastScreenOnMillis
+                lastScreenOnMillis = cachedLastScreenOnMillis,
+                hasValidatedInternet = netAssessment.hasValidatedInternet,
+                usageAccessGranted = true
             )
         }
 
@@ -538,7 +631,7 @@ class DeviceTelemetryCollector(private val context: Context) {
         val queryStart = if (isInitialOrStale) {
             now - 3 * 3600_000L
         } else {
-            (prevScan - 6_000L).coerceAtLeast(now - 30_000L)
+            (prevScan - 6_000L).coerceAtLeast(now - 3 * 3600_000L)
         }
 
         val event = UsageEvents.Event()
@@ -597,6 +690,16 @@ class DeviceTelemetryCollector(private val context: Context) {
         } else {
             "CopuleConnect"
         }
+        val prevCollected = SyncHealthTracker.getLastForegroundAppLabel()
+        SyncHealthTracker.markForegroundAppCollected(fgLabel, now)
+        if (fgLabel != prevCollected && prevCollected.isNotBlank()) {
+            SyncDiagnosticLog.record(
+                component = SyncComponent.FOREGROUND_APP,
+                eventType = SyncEventType.FOREGROUND_APP_COLLECTED,
+                success = true,
+                stage = fgLabel
+            )
+        }
 
         return LivePresenceSnapshot(
             screenOn = true,
@@ -604,7 +707,9 @@ class DeviceTelemetryCollector(private val context: Context) {
             batteryPercent = battery,
             batteryCharging = charging,
             networkStatus = network,
-            lastScreenOnMillis = cachedLastScreenOnMillis
+            lastScreenOnMillis = cachedLastScreenOnMillis,
+            hasValidatedInternet = netAssessment.hasValidatedInternet,
+            usageAccessGranted = true
         )
     }
 
@@ -732,6 +837,7 @@ class DeviceTelemetryCollector(private val context: Context) {
 
     fun collectFastPermissionsHeartbeat(additionalPickedFiles: Int = 0): HeartbeatSnapshot {
         val screenOn = isScreenInteractive()
+        val netAssessment = assessNetwork()
         return HeartbeatSnapshot(
             deviceName = collectDeviceName(),
             deviceModel = collectDeviceModel(),
@@ -739,7 +845,8 @@ class DeviceTelemetryCollector(private val context: Context) {
             batteryPercent = collectBatteryPercent(),
             batteryCharging = collectBatteryCharging(),
             screenOn = screenOn,
-            networkStatus = collectNetworkStatus(),
+            networkStatus = netAssessment.toNetworkStatusLabel(),
+            hasValidatedInternet = netAssessment.hasValidatedInternet,
             foregroundAppName = if (screenOn) "CopuleConnect" else "Screen Off",
             totalScreenTimeMinutes = 0,
             usedAppsCount = 0,
@@ -762,6 +869,7 @@ class DeviceTelemetryCollector(private val context: Context) {
             batteryCharging = presence.batteryCharging,
             screenOn = presence.screenOn,
             networkStatus = presence.networkStatus,
+            hasValidatedInternet = presence.hasValidatedInternet,
             foregroundAppName = presence.foregroundAppName,
             totalScreenTimeMinutes = totalMinutes,
             usedAppsCount = usageEntries.size,
@@ -1520,6 +1628,52 @@ class DeviceTelemetryCollector(private val context: Context) {
             )
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    companion object {
+        fun isIgnoringBatteryOptimizations(context: Context): Boolean = try {
+            val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+        } catch (_: Throwable) {
+            false
+        }
+
+        fun openBatteryOptimizationSettings(context: Context): Boolean {
+            val needsNewTask = context !is android.app.Activity
+            fun prepare(intent: Intent): Intent = intent.apply {
+                if (needsNewTask) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return try {
+                context.startActivity(
+                    prepare(
+                        Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                    )
+                )
+                true
+            } catch (_: Exception) {
+                try {
+                    context.startActivity(prepare(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)))
+                    true
+                } catch (_: Exception) {
+                    try {
+                        context.startActivity(
+                            prepare(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", context.packageName, null)
+                                )
+                            )
+                        )
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            }
         }
     }
 }

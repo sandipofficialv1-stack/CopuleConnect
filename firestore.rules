@@ -421,11 +421,16 @@ service cloud.firestore {
           request.auth.uid == userId &&
           incoming().userId == request.auth.uid &&
           (!('accountStatus' in existing()) || existing().accountStatus == 'ACTIVE') &&
-          (!('accountStatus' in incoming()) || incoming().accountStatus == existing().accountStatus) &&
+          (!('accountStatus' in incoming()) ||
+           ('accountStatus' in existing() && incoming().accountStatus == existing().accountStatus) ||
+           (!('accountStatus' in existing()) && incoming().accountStatus == 'ACTIVE')) &&
           incoming().balance is int && incoming().balance >= 0 &&
           (
-            (incoming().balance >= existing().balance && (incoming().balance - existing().balance) <= 500) ||
-            (incoming().balance < existing().balance && (existing().balance - incoming().balance) <= 100)
+            (!('balance' in existing()) && incoming().balance <= 500) ||
+            ('balance' in existing() && existing().balance is int && (
+              (incoming().balance >= existing().balance && (incoming().balance - existing().balance) <= 500) ||
+              (incoming().balance < existing().balance && (existing().balance - incoming().balance) <= 100)
+            ))
           ) &&
           isValidTimestamp(incoming().updatedAt)
         )

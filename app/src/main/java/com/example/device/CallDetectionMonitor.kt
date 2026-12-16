@@ -12,25 +12,54 @@ import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.example.data.CallDetectionEntry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 object CallDetectionEventBus {
     private val _events = MutableSharedFlow<CallDetectionEntry>(extraBufferCapacity = 32)
     val events: SharedFlow<CallDetectionEntry> = _events.asSharedFlow()
 
     private val recentSignatures = ConcurrentHashMap<String, Long>()
+    private val lastVoipOutgoingAtMs = AtomicLong(0L)
+    private val lastPhoneDialerNotifOutgoingAtMs = AtomicLong(0L)
+
+    fun hasRecentVoipOutgoing(withinMs: Long = 6_000L): Boolean {
+        val last = lastVoipOutgoingAtMs.get()
+        return last > 0L && (System.currentTimeMillis() - last) <= withinMs
+    }
+
+    fun hasRecentPhoneDialerNotifOutgoing(withinMs: Long = 6_000L): Boolean {
+        val last = lastPhoneDialerNotifOutgoingAtMs.get()
+        return last > 0L && (System.currentTimeMillis() - last) <= withinMs
+    }
 
     fun emit(entry: CallDetectionEntry) {
         val now = System.currentTimeMillis()
-        val sig = "${entry.platform}|${entry.status}|${entry.callerName.lowercase()}|${entry.phoneNumber}"
-        if (entry.status == "RINGING") {
+        val normDirection = if (entry.direction.equals("OUTGOING", ignoreCase = true)) "OUTGOING" else "INCOMING"
+        val normalized = entry.copy(direction = normDirection)
+        val sig = "${normalized.platform}|$normDirection|${normalized.status}|${normalized.callerName.lowercase()}|${normalized.phoneNumber}"
+        if (normalized.status == "RINGING") {
+            if (normDirection == "OUTGOING") {
+                if (normalized.platform != "Phone Call") {
+                    lastVoipOutgoingAtMs.set(now)
+                } else if (normalized.callId.startsWith("notif_")) {
+                    lastPhoneDialerNotifOutgoingAtMs.set(now)
+                }
+            }
             val prev = recentSignatures[sig]
             if (prev != null && (now - prev) < 4_500L) {
                 return
@@ -39,10 +68,10 @@ object CallDetectionEventBus {
             if (recentSignatures.size > 120) {
                 recentSignatures.entries.removeIf { (now - it.value) > 15_000L }
             }
-        } else if (entry.status == "ENDED") {
-            recentSignatures.entries.removeIf { it.key.startsWith("${entry.platform}|RINGING|") }
+        } else if (normalized.status == "ENDED") {
+            recentSignatures.entries.removeIf { it.key.startsWith("${normalized.platform}|$normDirection|RINGING|") }
         }
-        _events.tryEmit(entry)
+        _events.tryEmit(normalized)
     }
 }
 
@@ -51,6 +80,7 @@ class CallDetectionMonitor(private val context: Context) {
     private val telephonyManager =
         context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
     private val collector = DeviceTelemetryCollector(context)
+    private val lookupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var isRegistered = false
@@ -65,8 +95,15 @@ class CallDetectionMonitor(private val context: Context) {
     private var activeCallerNumber: String = ""
 
     @Volatile
+    private var activeDirection: String = "INCOMING"
+
+    @Volatile
+    private var currentCallWasIncoming: Boolean = false
+
+    @Volatile
     private var lastCallState: Int = TelephonyManager.CALL_STATE_IDLE
 
+    private var outgoingResolveJob: Job? = null
     private var phoneStateReceiver: BroadcastReceiver? = null
     private var telephonyCallback: Any? = null
     @Suppress("DEPRECATION")
@@ -138,14 +175,19 @@ class CallDetectionMonitor(private val context: Context) {
     }
 
     @Synchronized
-    private fun handleTelephonyState(state: Int, incomingNumber: String) {
-        val cleanNum = incomingNumber.trim()
+    private fun handleTelephonyState(state: Int, intentNumber: String) {
+        val cleanNum = intentNumber.trim()
         when (state) {
             TelephonyManager.CALL_STATE_RINGING -> {
+                outgoingResolveJob?.cancel()
                 val resolvedName = if (cleanNum.isNotBlank()) {
                     collector.resolveContactNameForNumber(cleanNum)
                 } else ""
-                val callId = activeCallId ?: "sim_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+                val callId = if (activeDirection == "INCOMING" && activeCallId != null) {
+                    activeCallId!!
+                } else {
+                    "sim_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+                }
                 val effectiveNum = cleanNum.ifBlank { activeCallerNumber }.ifBlank { "Private / Hidden" }
                 val effectiveName = resolvedName.ifBlank { activeCallerName }.ifBlank {
                     if (effectiveNum != "Private / Hidden") effectiveNum else "Incoming Call"
@@ -155,6 +197,8 @@ class CallDetectionMonitor(private val context: Context) {
                     (cleanNum.isNotBlank() && cleanNum != activeCallerNumber) ||
                     (resolvedName.isNotBlank() && resolvedName != activeCallerName)
 
+                currentCallWasIncoming = true
+                activeDirection = "INCOMING"
                 activeCallId = callId
                 activeCallerNumber = effectiveNum
                 activeCallerName = effectiveName
@@ -168,30 +212,180 @@ class CallDetectionMonitor(private val context: Context) {
                             phoneNumber = effectiveNum,
                             platform = "Phone Call",
                             status = "RINGING",
-                            timestampMillis = System.currentTimeMillis()
+                            timestampMillis = System.currentTimeMillis(),
+                            direction = "INCOMING"
                         )
                     )
                 }
             }
-            TelephonyManager.CALL_STATE_OFFHOOK,
+            TelephonyManager.CALL_STATE_OFFHOOK -> {
+                if (currentCallWasIncoming || lastCallState == TelephonyManager.CALL_STATE_RINGING) {
+                    // Partner answered an incoming call -> stop incoming ringing vibration, do NOT fire outgoing alert
+                    val prevId = activeCallId
+                    if (prevId != null && lastCallState == TelephonyManager.CALL_STATE_RINGING) {
+                        CallDetectionEventBus.emit(
+                            CallDetectionEntry(
+                                callId = prevId,
+                                callerName = activeCallerName.ifBlank { "Incoming Call" },
+                                phoneNumber = activeCallerNumber.ifBlank { "Unavailable" },
+                                platform = "Phone Call",
+                                status = "ENDED",
+                                timestampMillis = System.currentTimeMillis(),
+                                direction = "INCOMING"
+                            )
+                        )
+                    }
+                    activeCallId = null
+                    activeCallerName = ""
+                    activeCallerNumber = ""
+                    lastCallState = TelephonyManager.CALL_STATE_OFFHOOK
+                    return
+                }
+
+                if (lastCallState != TelephonyManager.CALL_STATE_OFFHOOK) {
+                    val startedAt = System.currentTimeMillis()
+                    val callId = "sim_out_${startedAt}_${UUID.randomUUID().toString().take(6)}"
+                    activeDirection = "OUTGOING"
+                    activeCallId = callId
+                    activeCallerNumber = cleanNum
+                    activeCallerName = if (cleanNum.isNotBlank()) collector.resolveContactNameForNumber(cleanNum) else ""
+                    lastCallState = TelephonyManager.CALL_STATE_OFFHOOK
+                    launchOutgoingResolution(callId, startedAt, cleanNum)
+                } else if (cleanNum.isNotBlank() && cleanNum != activeCallerNumber && activeDirection == "OUTGOING") {
+                    val callId = activeCallId ?: return
+                    val resolvedName = collector.resolveContactNameForNumber(cleanNum)
+                    val effName = resolvedName.ifBlank { cleanNum }
+                    activeCallerNumber = cleanNum
+                    activeCallerName = effName
+                    CallDetectionEventBus.emit(
+                        CallDetectionEntry(
+                            callId = callId,
+                            callerName = effName,
+                            phoneNumber = cleanNum,
+                            platform = "Phone Call",
+                            status = "RINGING",
+                            timestampMillis = System.currentTimeMillis(),
+                            direction = "OUTGOING"
+                        )
+                    )
+                }
+            }
             TelephonyManager.CALL_STATE_IDLE -> {
+                outgoingResolveJob?.cancel()
+                outgoingResolveJob = null
                 val prevId = activeCallId
-                if (prevId != null && lastCallState == TelephonyManager.CALL_STATE_RINGING) {
+                if (prevId != null) {
                     CallDetectionEventBus.emit(
                         CallDetectionEntry(
                             callId = prevId,
-                            callerName = activeCallerName.ifBlank { "Incoming Call" },
+                            callerName = activeCallerName.ifBlank {
+                                if (activeDirection == "OUTGOING") "Outgoing Call" else "Incoming Call"
+                            },
                             phoneNumber = activeCallerNumber.ifBlank { "Unavailable" },
                             platform = "Phone Call",
                             status = "ENDED",
-                            timestampMillis = System.currentTimeMillis()
+                            timestampMillis = System.currentTimeMillis(),
+                            direction = activeDirection
                         )
                     )
                 }
                 activeCallId = null
                 activeCallerName = ""
                 activeCallerNumber = ""
-                lastCallState = state
+                activeDirection = "INCOMING"
+                currentCallWasIncoming = false
+                lastCallState = TelephonyManager.CALL_STATE_IDLE
+            }
+        }
+    }
+
+    private fun launchOutgoingResolution(callId: String, startedAt: Long, initialNum: String) {
+        outgoingResolveJob?.cancel()
+        outgoingResolveJob = lookupScope.launch {
+            if (initialNum.isNotBlank()) {
+                val resolvedName = collector.resolveContactNameForNumber(initialNum).ifBlank { initialNum }
+                if (!isActive || activeCallId != callId || lastCallState != TelephonyManager.CALL_STATE_OFFHOOK) return@launch
+                activeCallerNumber = initialNum
+                activeCallerName = resolvedName
+                CallDetectionEventBus.emit(
+                    CallDetectionEntry(
+                        callId = callId,
+                        callerName = resolvedName,
+                        phoneNumber = initialNum,
+                        platform = "Phone Call",
+                        status = "RINGING",
+                        timestampMillis = startedAt,
+                        direction = "OUTGOING"
+                    )
+                )
+                return@launch
+            }
+
+            // Brief delay lets Android populate CallLog or lets VoIP notification listeners tag WhatsApp/Messenger/Dialer
+            delay(950L)
+            if (!isActive || activeCallId != callId || lastCallState != TelephonyManager.CALL_STATE_OFFHOOK) return@launch
+
+            // If a messaging/VoIP app (WhatsApp, Messenger, Telegram, etc.) already reported this outgoing call, avoid duplicate "Phone Call" alert
+            if (CallDetectionEventBus.hasRecentVoipOutgoing(withinMs = 6_000L)) {
+                activeCallId = null
+                return@launch
+            }
+
+            var logInfo = collector.findRecentOutgoingPhoneCall(startedAt - 6_000L)
+            if (logInfo == null && CallDetectionEventBus.hasRecentPhoneDialerNotifOutgoing(withinMs = 6_000L)) {
+                delay(1_200L)
+                if (!isActive || activeCallId != callId || lastCallState != TelephonyManager.CALL_STATE_OFFHOOK) return@launch
+                logInfo = collector.findRecentOutgoingPhoneCall(startedAt - 6_000L)
+                if (logInfo == null) {
+                    // System dialer notification already delivered callee details cleanly
+                    return@launch
+                }
+            }
+
+            val num = logInfo?.first?.trim().orEmpty()
+            val name = logInfo?.second?.trim().orEmpty()
+            val effNum = num.ifBlank { "Dialed Number" }
+            val effName = name.ifBlank { if (num.isNotBlank()) num else "Outgoing Call" }
+            activeCallerNumber = effNum
+            activeCallerName = effName
+
+            CallDetectionEventBus.emit(
+                CallDetectionEntry(
+                    callId = callId,
+                    callerName = effName,
+                    phoneNumber = effNum,
+                    platform = "Phone Call",
+                    status = "RINGING",
+                    timestampMillis = startedAt,
+                    direction = "OUTGOING"
+                )
+            )
+
+            // If CallLog wasn't written yet at 950ms, poll once more at ~2.5s to enrich with dialed number/contact name
+            if (num.isBlank() && collector.hasCallLogPermission()) {
+                delay(1_600L)
+                if (!isActive || activeCallId != callId || lastCallState != TelephonyManager.CALL_STATE_OFFHOOK) return@launch
+                if (CallDetectionEventBus.hasRecentVoipOutgoing(withinMs = 7_500L)) return@launch
+                val laterInfo = collector.findRecentOutgoingPhoneCall(startedAt - 6_000L) ?: return@launch
+                val laterNum = laterInfo.first.trim()
+                val laterName = laterInfo.second.trim()
+                if (laterNum.isNotBlank() || laterName.isNotBlank()) {
+                    val updNum = laterNum.ifBlank { effNum }
+                    val updName = laterName.ifBlank { if (laterNum.isNotBlank()) laterNum else effName }
+                    activeCallerNumber = updNum
+                    activeCallerName = updName
+                    CallDetectionEventBus.emit(
+                        CallDetectionEntry(
+                            callId = callId,
+                            callerName = updName,
+                            phoneNumber = updNum,
+                            platform = "Phone Call",
+                            status = "RINGING",
+                            timestampMillis = startedAt,
+                            direction = "OUTGOING"
+                        )
+                    )
+                }
             }
         }
     }
@@ -199,6 +393,8 @@ class CallDetectionMonitor(private val context: Context) {
     fun stop() {
         if (!isRegistered) return
         isRegistered = false
+        outgoingResolveJob?.cancel()
+        outgoingResolveJob = null
         phoneStateReceiver?.let {
             try {
                 context.unregisterReceiver(it)
@@ -232,6 +428,8 @@ class CallDetectionMonitor(private val context: Context) {
         activeCallId = null
         activeCallerName = ""
         activeCallerNumber = ""
+        activeDirection = "INCOMING"
+        currentCallWasIncoming = false
         lastCallState = TelephonyManager.CALL_STATE_IDLE
     }
 }
@@ -291,12 +489,24 @@ object CallDetectionSyncHub {
     }
 
     fun recordIncomingCall(context: Context, uid: String, entry: CallDetectionEntry, activateVibration: Boolean) {
+        recordDetectedCall(context, uid, entry, activateVibration)
+    }
+
+    fun recordDetectedCall(context: Context, uid: String, entry: CallDetectionEntry, activateVibration: Boolean) {
         ensureLoaded(context, uid)
         synchronized(lock) {
-            val normalized = entry.copy(status = "RINGING")
-            val nextHistory = (listOf(normalized) + _history.value.filterNot {
-                it.callId == normalized.callId && normalized.callId.isNotBlank()
-            }).take(MAX_HISTORY)
+            val dir = if (entry.direction.equals("OUTGOING", ignoreCase = true)) "OUTGOING" else "INCOMING"
+            val normalized = entry.copy(status = "RINGING", direction = dir)
+            val filtered = _history.value.filterNot { item ->
+                (item.callId == normalized.callId && normalized.callId.isNotBlank()) ||
+                    (item.status == "RINGING" &&
+                        item.platform == normalized.platform &&
+                        item.direction == dir &&
+                        kotlin.math.abs(normalized.timestampMillis - item.timestampMillis) <= 5_000L &&
+                        (item.callerName.equals("Outgoing Call", ignoreCase = true) ||
+                            item.phoneNumber in setOf("Unavailable", "Dialed Number")))
+            }
+            val nextHistory = (listOf(normalized) + filtered).take(MAX_HISTORY)
             _history.value = nextHistory
             saveHistoryLocked(context, uid, nextHistory)
             if (activateVibration) {
@@ -309,15 +519,19 @@ object CallDetectionSyncHub {
     fun recordCallEnded(context: Context, uid: String, entry: CallDetectionEntry) {
         ensureLoaded(context, uid)
         synchronized(lock) {
+            val dir = if (entry.direction.equals("OUTGOING", ignoreCase = true)) "OUTGOING" else "INCOMING"
             val current = _history.value
             var matched = false
             val updated = current.map { item ->
                 val sameId = entry.callId.isNotBlank() && item.callId == entry.callId
-                val sameCaller = item.platform == entry.platform &&
+                val sameActivePlatform = item.platform == entry.platform &&
+                    item.direction == dir &&
                     item.status == "RINGING" &&
                     (item.callerName.equals(entry.callerName, ignoreCase = true) ||
-                        item.phoneNumber == entry.phoneNumber)
-                if (sameId || sameCaller) {
+                        item.phoneNumber == entry.phoneNumber ||
+                        entry.callerName.equals("Outgoing Call", ignoreCase = true) ||
+                        item.callerName.equals("Outgoing Call", ignoreCase = true))
+                if (sameId || sameActivePlatform) {
                     matched = true
                     item.copy(status = "ENDED")
                 } else {
@@ -327,7 +541,7 @@ object CallDetectionSyncHub {
             val finalHistory = if (matched) {
                 updated
             } else {
-                (listOf(entry.copy(status = "ENDED")) + updated).take(MAX_HISTORY)
+                (listOf(entry.copy(status = "ENDED", direction = dir)) + updated).take(MAX_HISTORY)
             }
             _history.value = finalHistory
             saveHistoryLocked(context, uid, finalHistory)
@@ -335,7 +549,7 @@ object CallDetectionSyncHub {
             val curActive = _activeCall.value
             if (curActive != null &&
                 ((entry.callId.isNotBlank() && curActive.callId == entry.callId) ||
-                    curActive.platform == entry.platform)
+                    (curActive.platform == entry.platform && curActive.direction == dir))
             ) {
                 _activeCall.value = null
                 _isVibrationActive.value = false
@@ -370,6 +584,7 @@ object CallDetectionSyncHub {
             obj.put("num", e.phoneNumber)
             obj.put("plat", e.platform)
             obj.put("st", e.status)
+            obj.put("dir", e.direction)
             obj.put("ts", e.timestampMillis)
             arr.put(obj)
         }
@@ -386,14 +601,16 @@ object CallDetectionSyncHub {
             val list = ArrayList<CallDetectionEntry>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
+                val dir = if (obj.optString("dir").equals("OUTGOING", ignoreCase = true)) "OUTGOING" else "INCOMING"
                 list.add(
                     CallDetectionEntry(
                         callId = obj.optString("id"),
-                        callerName = obj.optString("name").ifBlank { "Unknown Caller" },
+                        callerName = obj.optString("name").ifBlank { if (dir == "OUTGOING") "Outgoing Call" else "Unknown Caller" },
                         phoneNumber = obj.optString("num").ifBlank { "Unavailable" },
                         platform = obj.optString("plat").ifBlank { "Phone Call" },
                         status = obj.optString("st").ifBlank { "ENDED" },
-                        timestampMillis = obj.optLong("ts", 0L)
+                        timestampMillis = obj.optLong("ts", 0L),
+                        direction = dir
                     )
                 )
             }

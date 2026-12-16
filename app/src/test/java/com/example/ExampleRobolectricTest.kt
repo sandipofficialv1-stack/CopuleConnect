@@ -5,13 +5,17 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.InstalledAppEntry
+import com.example.data.LocalRewardsState
 import com.example.data.RelayJsonCodec
 import com.example.data.TelemetryBundle
 import com.example.device.HandledEventsTracker
+import com.example.device.LivePresenceSnapshot
+import com.example.device.NetworkReachabilityState
 import com.example.ui.theme.AppAppearanceState
 import com.example.ui.theme.DEFAULT_ACCENT_COLOR_ARGB
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -80,5 +84,52 @@ class ExampleRobolectricTest {
     assertTrue(HandledEventsTracker.markIfNew(context, id))
     assertFalse(HandledEventsTracker.markIfNew(context, id))
     assertTrue(HandledEventsTracker.isHandled(context, id))
+  }
+
+  @Test
+  fun `relayJsonCodec presence roundtrip preserves reachability usageAccess and sync timestamps`() {
+    val now = 1_750_000_000_000L
+    val snapshot = LivePresenceSnapshot(
+      screenOn = true,
+      foregroundAppName = "YouTube",
+      batteryPercent = 82,
+      batteryCharging = true,
+      networkStatus = "Connected",
+      lastScreenOnMillis = now - 2_000L,
+      hasValidatedInternet = true,
+      usageAccessGranted = false
+    )
+    val encoded = RelayJsonCodec.encodePresence(
+      presence = snapshot,
+      deviceName = "Pixel",
+      deviceModel = "Pixel 8",
+      androidVersion = "15",
+      totalScreenTimeMinutes = 90,
+      usedAppsCount = 12,
+      permissionsMap = emptyMap(),
+      rewards = LocalRewardsState(),
+      displayName = "Partner",
+      nowMs = now,
+      onlineStatus = "ONLINE",
+      serviceHealthy = true,
+      heartbeatSeq = 19L,
+      sessionId = "sess_rt",
+      deviceId = "dev_1",
+      lastServerSyncMs = now - 500L,
+      networkReachability = NetworkReachabilityState.SYNC_DEGRADED.wireName,
+      lastForegroundAppSyncMillis = now - 1_200L,
+      lastDeviceTelemetrySyncMillis = now - 45_000L
+    )
+    val decoded = RelayJsonCodec.decodePresence(
+      partnerUid = "partner_1",
+      displayName = "Partner",
+      json = encoded,
+      serverUpdatedAt = null
+    )
+    assertNotNull(decoded)
+    assertFalse(decoded!!.usageAccessGranted)
+    assertEquals(NetworkReachabilityState.SYNC_DEGRADED.wireName, decoded.networkReachability)
+    assertEquals(now - 1_200L, decoded.lastForegroundAppSyncMillis)
+    assertEquals(now - 45_000L, decoded.lastDeviceTelemetrySyncMillis)
   }
 }

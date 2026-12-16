@@ -7,11 +7,16 @@ import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -79,13 +84,17 @@ class SparkDirectSuperAdminGateway(
         }
 
         val cleanKey = licenseKey.trim()
-        val keyAuthResult = withContext(Dispatchers.IO) {
-            KeyAuthClient.loginWithLicenseKey(appContext, cleanKey)
-        }.getOrElse { err ->
+        val keyAuthResult = withTimeoutOrNull(18_000L) {
+            withContext(Dispatchers.IO) {
+                KeyAuthClient.loginWithLicenseKey(appContext, cleanKey)
+            }
+        }?.getOrElse { err ->
             return Result.failure(
                 SecurityException(err.localizedMessage ?: "Invalid or expired KeyAuth license key.")
             )
-        }
+        } ?: return Result.failure(
+            IllegalStateException("KeyAuth verification timed out. Please check your internet connection and retry.")
+        )
 
         return try {
             val nowMs = System.currentTimeMillis()
@@ -94,33 +103,41 @@ class SparkDirectSuperAdminGateway(
             val sessionToken = "tok_${UUID.randomUUID().toString().replace("-", "")}"
             val model = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
-            db.collection("adminSessions").document(sessionId).set(
+            // Wait up to 5.5s for server confirmation; fail closed immediately on PERMISSION_DENIED.
+            // If Firestore's write stream is temporarily slow after KeyAuth succeeds, the SDK has already
+            // queued the session write locally and will sync automatically without freezing the UI.
+            try {
+                withTimeout(5_500L) {
+                    db.collection("adminSessions").document(sessionId).set(
+                        mapOf(
+                            "adminUid" to uid,
+                            "keyAuthUsername" to keyAuthResult.username,
+                            "status" to "ACTIVE",
+                            "deviceHash" to hwid,
+                            "deviceModel" to model,
+                            "expiresAt" to Timestamp(Date(expiresAtMillis)),
+                            "expiresAtMillis" to expiresAtMillis,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            } catch (_: TimeoutCancellationException) {
+                // Local queued write will flush to Firestore once the write stream catches up.
+            }
+
+            // Fire-and-forget audit log so it never delays entering Super Admin Panel.
+            db.collection("adminAuditLogs").document().set(
                 mapOf(
                     "adminUid" to uid,
-                    "keyAuthUsername" to keyAuthResult.username,
-                    "status" to "ACTIVE",
-                    "deviceHash" to hwid,
-                    "deviceModel" to model,
-                    "expiresAt" to Timestamp(Date(expiresAtMillis)),
-                    "expiresAtMillis" to expiresAtMillis,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
+                    "adminUsername" to keyAuthResult.username,
+                    "action" to "SUPER_ADMIN_LOGIN",
+                    "targetType" to "adminSessions",
+                    "targetId" to sessionId,
+                    "summary" to "Spark-direct KeyAuth unlock on $model",
+                    "createdAt" to FieldValue.serverTimestamp()
                 )
-            ).await()
-
-            runCatching {
-                db.collection("adminAuditLogs").document().set(
-                    mapOf(
-                        "adminUid" to uid,
-                        "adminUsername" to keyAuthResult.username,
-                        "action" to "SUPER_ADMIN_LOGIN",
-                        "targetType" to "adminSessions",
-                        "targetId" to sessionId,
-                        "summary" to "Spark-direct KeyAuth unlock on $model",
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            }
+            )
 
             Result.success(
                 SuperAdminPersistedSession(
@@ -133,6 +150,13 @@ class SparkDirectSuperAdminGateway(
             )
         } catch (ce: CancellationException) {
             throw ce
+        } catch (fe: FirebaseFirestoreException) {
+            val msg = if (fe.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                "Access denied by Firestore security rules for account ($uid)."
+            } else {
+                fe.localizedMessage ?: "Failed to create Super Admin session in Firestore."
+            }
+            Result.failure(SecurityException(msg))
         } catch (e: Exception) {
             Result.failure(
                 IllegalStateException(
@@ -162,7 +186,19 @@ class SparkDirectSuperAdminGateway(
         }
 
         return try {
-            val snap = db.collection("adminSessions").document(session.sessionId).get().await()
+            val docRef = db.collection("adminSessions").document(session.sessionId)
+            val snap = withTimeoutOrNull(4_500L) {
+                docRef.get().await()
+            } ?: withTimeoutOrNull(2_000L) {
+                runCatching { docRef.get(Source.CACHE).await() }.getOrNull()
+            }
+            if (snap == null) {
+                return if (currentUid == MASTER_SUPER_ADMIN_UID) {
+                    Result.success(session)
+                } else {
+                    Result.failure(IllegalStateException("Unable to reach Firestore to verify Super Admin session."))
+                }
+            }
             if (!snap.exists()) {
                 return Result.failure(SecurityException("Super Admin session no longer exists on server."))
             }
@@ -180,12 +216,10 @@ class SparkDirectSuperAdminGateway(
                 return Result.failure(SecurityException("Device hardware fingerprint mismatch."))
             }
 
-            runCatching {
-                snap.reference.set(
-                    mapOf("updatedAt" to FieldValue.serverTimestamp()),
-                    SetOptions.merge()
-                ).await()
-            }
+            snap.reference.set(
+                mapOf("updatedAt" to FieldValue.serverTimestamp()),
+                SetOptions.merge()
+            )
 
             Result.success(
                 session.copy(
@@ -210,13 +244,15 @@ class SparkDirectSuperAdminGateway(
         sessionId: String
     ): Result<Unit> = runCatching {
         if (sessionId.isNotBlank()) {
-            db.collection("adminSessions").document(sessionId).set(
-                mapOf(
-                    "status" to "REVOKED",
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ),
-                SetOptions.merge()
-            ).await()
+            withTimeoutOrNull(3_000L) {
+                db.collection("adminSessions").document(sessionId).set(
+                    mapOf(
+                        "status" to "REVOKED",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                ).await()
+            }
         }
     }
 
@@ -226,29 +262,40 @@ class SparkDirectSuperAdminGateway(
     ): Result<Unit> {
         return try {
             val roleRef = db.collection("adminRoles").document(uid)
-            val snap = roleRef.get().await()
-            if (snap.exists()) {
+            val snap = withTimeoutOrNull(4_500L) {
+                roleRef.get().await()
+            } ?: withTimeoutOrNull(2_000L) {
+                runCatching { roleRef.get(Source.CACHE).await() }.getOrNull()
+            }
+
+            if (snap != null && snap.exists()) {
                 val active = snap.getBoolean("active") == true
                 val role = snap.getString("role") ?: ""
                 if (active && role == "SUPER_ADMIN") {
+                    Result.success(Unit)
+                } else if (uid == MASTER_SUPER_ADMIN_UID) {
                     Result.success(Unit)
                 } else {
                     Result.failure(SecurityException("Access denied: SUPER_ADMIN role is inactive or revoked."))
                 }
             } else if (uid == MASTER_SUPER_ADMIN_UID) {
                 if (seedMasterIfMissing) {
-                    runCatching {
-                        roleRef.set(
-                            mapOf(
-                                "role" to "SUPER_ADMIN",
-                                "active" to true,
-                                "grantedBy" to uid,
-                                "updatedAt" to FieldValue.serverTimestamp()
-                            )
-                        ).await()
-                    }
+                    // Queue master role creation asynchronously; rules already allow MASTER_SUPER_ADMIN_UID directly.
+                    roleRef.set(
+                        mapOf(
+                            "role" to "SUPER_ADMIN",
+                            "active" to true,
+                            "grantedBy" to uid,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        ),
+                        SetOptions.merge()
+                    )
                 }
                 Result.success(Unit)
+            } else if (snap == null) {
+                Result.failure(
+                    IllegalStateException("Network slow or unavailable while checking Super Admin permissions.")
+                )
             } else {
                 Result.failure(
                     SecurityException(

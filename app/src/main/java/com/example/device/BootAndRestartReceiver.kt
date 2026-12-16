@@ -28,12 +28,9 @@ class BootAndRestartReceiver : BroadcastReceiver() {
                     false
                 }
                 if (signedIn && !PartnerSyncService.isExplicitlyStopped(context)) {
-                    if (PartnerSyncService.isRunning()) {
-                        PartnerSyncService.wakePresenceSync(context)
-                    } else {
-                        SyncWatchdogJobService.schedule(context)
-                        PartnerSyncService.start(context)
-                    }
+                    SyncWatchdogJobService.schedule(context)
+                    SyncWatchdogJobService.scheduleNetworkRecovery(context)
+                    PartnerSyncService.wakePresenceSync(context)
                 }
                 return
             }
@@ -53,7 +50,8 @@ class BootAndRestartReceiver : BroadcastReceiver() {
                 }
                 if (signedIn && !PartnerSyncService.isExplicitlyStopped(context)) {
                     SyncWatchdogJobService.schedule(context)
-                    PartnerSyncService.start(context)
+                    SyncWatchdogJobService.scheduleNetworkRecovery(context)
+                    PartnerSyncService.recoverOrStart(context, reason = action)
                 }
             }
 

@@ -1,6 +1,7 @@
 package com.example.device
 
 import android.app.AlarmManager
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
@@ -29,6 +30,7 @@ import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.CallDetectionCodec
 import com.example.data.CallDetectionEntry
+import com.example.data.ConnectionLog
 import com.example.data.CopuleConnectRepository
 import com.example.data.FirestoreQuotaGuard
 import com.example.data.LivePartnerStateHub
@@ -59,7 +61,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -70,12 +71,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PartnerSyncService : Service() {
@@ -125,6 +128,7 @@ class PartnerSyncService : Service() {
             val appCtx = context.applicationContext
             persistExplicitStop(appCtx, false)
             SyncWatchdogJobService.schedule(appCtx)
+            SyncWatchdogJobService.scheduleNetworkRecovery(appCtx)
             val intent = Intent(appCtx, PartnerSyncService::class.java)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -132,13 +136,41 @@ class PartnerSyncService : Service() {
                 } else {
                     appCtx.startService(intent)
                 }
-            } catch (_: Exception) {
+            } catch (e: Throwable) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                    ConnectionLog.w("FGS start blocked by OS; scheduling backoff recovery", e)
+                    SyncWatchdogJobService.scheduleBackoffRecovery(appCtx, "fgs_start_not_allowed")
+                } else {
+                    ConnectionLog.w("Service start failed; scheduling backoff recovery", e)
+                    SyncWatchdogJobService.scheduleBackoffRecovery(appCtx, "service_start_failed")
+                }
             }
+        }
+
+        fun recoverOrStart(context: Context, reason: String) {
+            val appCtx = context.applicationContext
+            val signedIn = try {
+                Firebase.auth.currentUser != null
+            } catch (_: Throwable) {
+                false
+            }
+            if (!signedIn || isExplicitlyStopped(appCtx)) return
+            val inst = activeInstance
+            if (inst != null) {
+                inst.performSelfHealingCheck(reason)
+            } else {
+                start(appCtx)
+            }
+        }
+
+        fun performSelfHealingCheck(context: Context, reason: String) {
+            recoverOrStart(context, reason)
         }
 
         fun stop(context: Context) {
             val appCtx = context.applicationContext
             persistExplicitStop(appCtx, true)
+            SyncHealthTracker.clearRecoveryBackoff(appCtx)
             SyncWatchdogJobService.cancel(appCtx)
             try {
                 appCtx.stopService(Intent(appCtx, PartnerSyncService::class.java))
@@ -164,7 +196,7 @@ class PartnerSyncService : Service() {
             if (inst != null && Firebase.auth.currentUser != null && !isExplicitlyStopped(context)) {
                 inst.handleAlarmWakeSync()
             } else if (Firebase.auth.currentUser != null && !isExplicitlyStopped(context)) {
-                start(context)
+                recoverOrStart(context, reason = "wake_alarm")
             }
         }
     }
@@ -201,6 +233,7 @@ class PartnerSyncService : Service() {
     private var lastFullPresencePushMs: Long = 0L
     private var myLastScreenOnMillis: Long = 0L
     private val presencePushMutex = Mutex()
+    private val telemetryUploadMutex = Mutex()
 
     private var cachedDeviceName: String = ""
     private var cachedDeviceModel: String = ""
@@ -263,6 +296,20 @@ class PartnerSyncService : Service() {
     private var notificationElapsedTickerJob: Job? = null
     private var callDetectionMonitor: CallDetectionMonitor? = null
     private var callVibrationTimeoutJob: Job? = null
+    private var networkLossDebounceJob: Job? = null
+    private var listenerHealthSupervisorJob: Job? = null
+    private val listenerJobs = mutableListOf<Job>()
+    private val lastResyncAtMs = AtomicLong(0L)
+
+    @Volatile
+    private var wasNetworkOfflineOrDegraded: Boolean = false
+    @Volatile
+    private var lastClockOffsetMeasuredAtMs: Long = 0L
+    @Volatile
+    private var lastLoggedFgAppDiag: String = ""
+    @Volatile
+    private var lastLoggedValidatedState: Boolean? = null
+    private val heartbeatLogCounter = AtomicLong(0L)
     private val presenceWakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     private fun wakePresenceWatcher() {
@@ -270,11 +317,46 @@ class PartnerSyncService : Service() {
     }
 
     private fun handleAlarmWakeSync() {
+        val uid = try {
+            Firebase.auth.currentUser?.uid
+        } catch (_: Throwable) {
+            null
+        }
+        if (uid.isNullOrBlank() || explicitStopRequested) return
+        SyncHealthTracker.markSupervisorTick()
+        val net = collector.assessNetwork()
+        val activeConns = activeConnectionsById.values.filter { it.isActive() }
+        val healthy = SyncHealthEvaluator.isPipelineHealthy(
+            nowMs = System.currentTimeMillis(),
+            canAttemptBackendSync = net.canAttemptBackendSync,
+            isSharingActive = isSharingActive,
+            hasActiveConnection = activeConns.isNotEmpty(),
+            loopsStarted = loopsStarted && listenerJobs.any { it.isActive },
+            listenersHealthy = SyncHealthTracker.isListenersHealthy(),
+            lastPresenceLoopTickMs = SyncHealthTracker.getLastPresenceLoopTickMs(),
+            lastRelayActivityMs = SyncHealthTracker.getLastRelayActivityMs(),
+            lastServerAckMs = SyncHealthTracker.getLastServerAckMs(),
+            lastHeartbeatSentMs = SyncHealthTracker.getLastHeartbeatSentMs(),
+            consecutiveFailures = SyncHealthTracker.getConsecutiveFailures()
+        )
+        if (!loopsStarted || !healthy) {
+            performSelfHealingCheck("alarm_wake")
+        }
         if (isSharingActive) {
             wakePresenceWatcher()
             serviceScope.launch { pushPresenceIfNeeded(force = true) }
             schedulePresenceWakeAlarm(delayMs = 22_000L)
         } else {
+            serviceScope.launch {
+                val latestNet = collector.assessNetwork()
+                if (latestNet.canAttemptBackendSync) {
+                    activeConnectionsById.values
+                        .filter { it.isActive() && (it.initiatorUid == uid || AppForegroundTracker.isAdminUnlocked) }
+                        .forEach { conn ->
+                            repository.sendTelemetryRequestRelay(conn, "presence")
+                        }
+                }
+            }
             schedulePresenceWakeAlarm(delayMs = 60_000L)
         }
     }
@@ -320,9 +402,12 @@ class PartnerSyncService : Service() {
             stopSelf()
             return
         }
+        SyncHealthTracker.clearRecoveryBackoff(applicationContext)
+        SyncHealthTracker.markLoopTick()
         registerDeviceStateReceiver()
         registerNetworkCallback()
         SyncWatchdogJobService.schedule(applicationContext)
+        SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
         scheduleKeepAliveWatchdog(delayMs = 3 * 60_000L, wakeup = true)
     }
 
@@ -400,11 +485,21 @@ class PartnerSyncService : Service() {
         return START_STICKY
     }
 
+    private fun isDeviceInDozeIdleMode(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isDeviceIdleMode == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun registerDeviceStateReceiver() {
+        if (screenReceiver != null) return
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 try {
-                    val action = intent?.action
+                    val action = intent?.action ?: return
                     var powerOrChargingChanged = false
                     var batteryPercentChanged = false
                     when (action) {
@@ -441,14 +536,83 @@ class PartnerSyncService : Service() {
                             }
                         }
                     }
-                    val screenEvent = action == Intent.ACTION_SCREEN_ON ||
-                        action == Intent.ACTION_SCREEN_OFF ||
+
+                    val now = System.currentTimeMillis()
+                    val screenOnOrUnlocked = action == Intent.ACTION_SCREEN_ON ||
                         action == Intent.ACTION_USER_PRESENT
-                    if (action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_USER_PRESENT) {
-                        val now = System.currentTimeMillis()
+                    val dozeExited = action == PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED &&
+                        !isDeviceInDozeIdleMode()
+                    val screenEvent = screenOnOrUnlocked || action == Intent.ACTION_SCREEN_OFF
+
+                    if (screenOnOrUnlocked) {
                         myLastScreenOnMillis = now
                         presencePrefs.edit().putLong(KEY_LAST_SCREEN_ON, now).apply()
                     }
+                    if (screenOnOrUnlocked || dozeExited) {
+                        // Reset foreground scan cursor after sleep/Doze so first foreground app read is fresh
+                        collector.resetPresenceCursor()
+                        val uid = try {
+                            Firebase.auth.currentUser?.uid
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (!uid.isNullOrBlank() && !isExplicitlyStopped(applicationContext)) {
+                            SyncWatchdogJobService.schedule(applicationContext)
+                            SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
+                            scheduleKeepAliveWatchdog(delayMs = 3 * 60_000L, wakeup = true)
+                            if (!loopsStarted || !listenerJobs.any { it.isActive }) {
+                                performSelfHealingCheck(if (dozeExited) "doze_exit" else "screen_on_wake")
+                            }
+                            val activeConns = activeConnectionsById.values.filter { it.isActive() }
+                            val staleServerAck = (now - SyncHealthTracker.getLastServerAckMs()) > 45_000L
+                            val stalePresencePush = isSharingActive && (now - lastFullPresencePushMs) > 45_000L
+                            val staleRelayRx = !isSharingActive && activeConns.isNotEmpty() &&
+                                (now - SyncHealthTracker.getLastRelayActivityMs()) > 45_000L
+                            val shouldResyncSockets = dozeExited ||
+                                !SyncHealthTracker.isListenersHealthy() ||
+                                SyncHealthTracker.getConsecutiveFailures() > 0 ||
+                                staleServerAck ||
+                                stalePresencePush ||
+                                staleRelayRx
+
+                            if (isSharingActive) {
+                                if (presenceWatcherJob?.isActive != true) {
+                                    updateSharingSyncState(uid, true)
+                                } else {
+                                    wakePresenceWatcher()
+                                }
+                                serviceScope.launch {
+                                    if (shouldResyncSockets) {
+                                        performFullNetworkRecoveryResync(
+                                            if (dozeExited) "sharer_doze_exit" else "sharer_screen_on_wake"
+                                        )
+                                    } else {
+                                        pushPresenceIfNeeded(force = true)
+                                    }
+                                }
+                            } else {
+                                refreshPartnerNotificationDisplay(force = true)
+                                serviceScope.launch {
+                                    if (shouldResyncSockets) {
+                                        performFullNetworkRecoveryResync(
+                                            if (dozeExited) "connector_doze_exit" else "connector_screen_on_wake"
+                                        )
+                                    } else {
+                                        val net = collector.assessNetwork()
+                                        if (net.canAttemptBackendSync) {
+                                            activeConns
+                                                .filter { it.initiatorUid == uid || AppForegroundTracker.isAdminUnlocked }
+                                                .forEach { conn ->
+                                                    repository.sendTelemetryRequestRelay(conn, "presence")
+                                                }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return
+                    }
+
                     if (!isSharingActive) return
                     if (action == Intent.ACTION_BATTERY_CHANGED && !batteryPercentChanged && !powerOrChargingChanged) {
                         // Ignore constant battery voltage/temperature broadcasts when % and charging didn't change
@@ -469,6 +633,7 @@ class PartnerSyncService : Service() {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
             addAction(Intent.ACTION_BATTERY_CHANGED)
             addAction(Intent.ACTION_POWER_CONNECTED)
             addAction(Intent.ACTION_POWER_DISCONNECTED)
@@ -486,30 +651,59 @@ class PartnerSyncService : Service() {
     }
 
     private fun registerNetworkCallback() {
+        if (networkCallback != null) return
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                networkLossDebounceJob?.cancel()
+                SyncHealthTracker.markTransportChanged()
                 FirestoreQuotaGuard.clearCooldown()
+                val assessment = collector.assessNetwork()
+                SyncDiagnosticLog.record(
+                    component = SyncComponent.NETWORK,
+                    eventType = SyncEventType.NETWORK_AVAILABLE,
+                    success = true,
+                    stage = assessment.transportType,
+                    context = applicationContext
+                )
                 refreshPartnerNotificationDisplay(force = true)
-                if (isSharingActive && Firebase.auth.currentUser != null) {
-                    wakePresenceWatcher()
-                    serviceScope.launch { pushPresenceIfNeeded(force = true) }
+                serviceScope.launch {
+                    performFullNetworkRecoveryResync("network_available")
                 }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                val assessment = collector.assessNetwork()
+                if (assessment.hasValidatedInternet && lastLoggedValidatedState != true) {
+                    lastLoggedValidatedState = true
+                    SyncDiagnosticLog.record(
+                        component = SyncComponent.NETWORK,
+                        eventType = SyncEventType.INTERNET_VALIDATED,
+                        success = true,
+                        stage = assessment.transportType,
+                        context = applicationContext
+                    )
+                }
+                if (assessment.canAttemptBackendSync) {
+                    networkLossDebounceJob?.cancel()
                     FirestoreQuotaGuard.clearCooldown()
                     refreshPartnerNotificationDisplay(force = false)
-                    if (isSharingActive && Firebase.auth.currentUser != null && lastSyncedNetwork != "Connected") {
-                        wakePresenceWatcher()
-                        serviceScope.launch { pushPresenceIfNeeded(force = true) }
+                    if (wasNetworkOfflineOrDegraded ||
+                        lastSyncedNetwork != "Connected" ||
+                        !SyncHealthTracker.isListenersHealthy()
+                    ) {
+                        serviceScope.launch {
+                            performFullNetworkRecoveryResync("capabilities_restored")
+                        }
                     }
+                } else if (!assessment.hasAnyTransport || assessment.isCaptiveOrSuspended) {
+                    scheduleDebouncedNetworkLossEvaluation()
                 }
             }
 
             override fun onLost(network: Network) {
-                refreshPartnerNotificationDisplay(force = true)
+                SyncHealthTracker.markTransportChanged()
+                scheduleDebouncedNetworkLossEvaluation()
             }
         }
         try {
@@ -517,6 +711,85 @@ class PartnerSyncService : Service() {
             networkCallback = cb
         } catch (_: Exception) {
         }
+    }
+
+    private fun scheduleDebouncedNetworkLossEvaluation() {
+        networkLossDebounceJob?.cancel()
+        networkLossDebounceJob = serviceScope.launch {
+            delay(NetworkTransitionEvaluator.SWITCH_LOSS_DEBOUNCE_MS)
+            val assessment = collector.assessNetwork()
+            lastLoggedValidatedState = assessment.hasValidatedInternet
+            refreshPartnerNotificationDisplay(force = true)
+            if (!assessment.canAttemptBackendSync) {
+                wasNetworkOfflineOrDegraded = true
+                lastSyncedNetwork = assessment.toNetworkStatusLabel()
+                SyncDiagnosticLog.record(
+                    component = SyncComponent.NETWORK,
+                    eventType = SyncEventType.NETWORK_LOST,
+                    success = false,
+                    errorCategory = if (!assessment.hasAnyTransport) "NO_NETWORK" else "CAPTIVE_OR_SUSPENDED",
+                    stage = assessment.transportType,
+                    context = applicationContext
+                )
+                ConnectionLog.w(
+                    "NETWORK_DISCONNECTED hasTransport=${assessment.hasAnyTransport} " +
+                        "validated=${assessment.hasValidatedInternet} captive=${assessment.isCaptiveOrSuspended}"
+                )
+                SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
+            } else if (!assessment.hasValidatedInternet) {
+                wasNetworkOfflineOrDegraded = true
+                SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
+            }
+        }
+    }
+
+    private suspend fun performFullNetworkRecoveryResync(reason: String) {
+        val uid = try {
+            Firebase.auth.currentUser?.uid
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        val now = System.currentTimeMillis()
+        val prevResync = lastResyncAtMs.get()
+        if ((now - prevResync) < 1_500L) return
+        if (!lastResyncAtMs.compareAndSet(prevResync, now)) return
+
+        val net = collector.assessNetwork()
+        if (!net.canAttemptBackendSync) return
+
+        wasNetworkOfflineOrDegraded = false
+        FirestoreQuotaGuard.clearCooldown()
+        SyncDiagnosticLog.record(
+            component = SyncComponent.SERVICE,
+            eventType = SyncEventType.SYNC_RECOVERY_STARTED,
+            success = true,
+            stage = reason,
+            detail = "transport=${net.transportType} validated=${net.hasValidatedInternet}",
+            context = applicationContext
+        )
+        ConnectionLog.d("NETWORK_RECOVERY_RESYNC reason=$reason transport=${net.transportType}")
+
+        // Refresh Auth token best-effort so stale tokens after Doze/network drop don't break streams
+        withTimeoutOrNull(3_000L) {
+            try {
+                Firebase.auth.currentUser?.getIdToken(false)?.await()
+            } catch (_: Throwable) {
+            }
+        }
+
+        SyncReconnectBus.triggerReconnect(reason)
+
+        if (isSharingActive) {
+            wakePresenceWatcher()
+            pushPresenceIfNeeded(force = true)
+        }
+        activeConnectionsById.values
+            .filter { it.isActive() && (it.initiatorUid == uid || AppForegroundTracker.isAdminUnlocked) }
+            .forEach { conn ->
+                serviceScope.launch {
+                    repository.sendTelemetryRequestRelay(conn, "presence")
+                }
+            }
     }
 
     private fun ensureTelemetryObserversRegistered(uid: String) {
@@ -679,6 +952,7 @@ class PartnerSyncService : Service() {
             var firstTick = true
             while (isActive && isSharingActive) {
                 if (Firebase.auth.currentUser?.uid != uid) break
+                SyncHealthTracker.markPresenceLoopTick()
                 if (callDetectionMonitor == null && collector.hasPhoneStatePermission()) {
                     ensureTelemetryObserversRegistered(uid)
                 }
@@ -703,6 +977,7 @@ class PartnerSyncService : Service() {
         val uid = Firebase.auth.currentUser?.uid ?: return@withLock
         if (!isSharingActive && targetConn == null) return@withLock
         if (FirestoreQuotaGuard.isWriteCoolingDown()) return@withLock
+        val netAssessment = collector.assessNetwork()
         val presence = collector.collectLivePresence(
             previousLastScreenOnMillis = myLastScreenOnMillis,
             cachedBatteryPercent = cachedBatteryPercent,
@@ -716,9 +991,20 @@ class PartnerSyncService : Service() {
             presencePrefs.edit().putLong(KEY_LAST_SCREEN_ON, myLastScreenOnMillis).apply()
         }
 
-        // Do not burn radio/CPU calling Firestore while network is offline; NetworkCallback pushes immediately on reconnect
-        if (targetConn == null && !presence.networkStatus.equals("Connected", ignoreCase = true)) {
+        val localPresenceState = NetworkTransitionEvaluator.resolveLocalPresenceState(
+            assessment = netAssessment,
+            consecutiveSyncFailures = SyncHealthTracker.getConsecutiveFailures(),
+            isServiceRunning = foregroundStarted
+        )
+        val reachability = netAssessment.resolveReachabilityState()
+        SyncHealthTracker.setReachabilityState(reachability)
+
+        // Do not burn radio/CPU calling Firestore only when no working transport exists;
+        // if hasAnyTransport && !hasValidatedInternet, still allow heartbeat probes to self-heal validation!
+        if (targetConn == null && !netAssessment.canAttemptBackendSync) {
             lastSyncedNetwork = presence.networkStatus
+            wasNetworkOfflineOrDegraded = true
+            SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
             return@withLock
         }
 
@@ -747,9 +1033,14 @@ class PartnerSyncService : Service() {
             permsHash != lastSyncedPermsHash
         val keepAliveInterval = if (presence.screenOn) 12_000L else 22_000L
         val keepAliveDue = (now - lastFullPresencePushMs) >= keepAliveInterval
+        val deviceId = SyncHealthTracker.getOrCreateDeviceId(applicationContext)
+        val wireOnlineStatus = localPresenceState.toWireOnlineStatus()
+        val fgSyncTs = SyncHealthTracker.getLastForegroundAppCollectedMs().takeIf { it > 0L } ?: now
+        val telemetrySyncTs = SyncHealthTracker.getLastTelemetrySyncedMs()
 
         if (targetConn != null) {
-            repository.sendPresenceRelay(
+            val writeStartMs = System.currentTimeMillis()
+            val res = repository.sendPresenceRelay(
                 connection = targetConn,
                 presence = presence,
                 deviceName = cachedDeviceName,
@@ -759,8 +1050,24 @@ class PartnerSyncService : Service() {
                 usedAppsCount = cachedUsedAppsCount,
                 permissionsMap = cachedPermissionsMap,
                 rewards = rewards,
-                displayName = latestMyDisplayName
+                displayName = latestMyDisplayName,
+                onlineStatus = wireOnlineStatus,
+                serviceHealthy = foregroundStarted,
+                deviceId = deviceId,
+                networkReachability = reachability.name,
+                lastForegroundAppSyncMillis = fgSyncTs,
+                lastDeviceTelemetrySyncMillis = telemetrySyncTs
             )
+            if (res.isSuccess) {
+                SyncHealthTracker.markHeartbeatSent(applicationContext, now)
+                wasNetworkOfflineOrDegraded = false
+                if (lastClockOffsetMeasuredAtMs == 0L || (now - lastClockOffsetMeasuredAtMs) >= 30 * 60_000L) {
+                    lastClockOffsetMeasuredAtMs = now
+                    serviceScope.launch {
+                        repository.measureServerClockOffsetFromPresenceDoc(targetConn.id, uid, writeStartMs)
+                    }
+                }
+            }
             return@withLock
         }
 
@@ -769,6 +1076,8 @@ class PartnerSyncService : Service() {
                 .filter { it.isActive() && it.ownerUid == uid && it.initiatorUid != uid }
             if (ownedConns.isEmpty()) return@withLock
             var anySuccess = false
+            var firstWrittenConnId: String? = null
+            val writeStartMs = System.currentTimeMillis()
             if (!presence.screenOn) {
                 acquireShortPresenceWakeLock(2_500L)
             }
@@ -784,9 +1093,18 @@ class PartnerSyncService : Service() {
                         usedAppsCount = cachedUsedAppsCount,
                         permissionsMap = cachedPermissionsMap,
                         rewards = rewards,
-                        displayName = latestMyDisplayName
+                        displayName = latestMyDisplayName,
+                        onlineStatus = wireOnlineStatus,
+                        serviceHealthy = foregroundStarted,
+                        deviceId = deviceId,
+                        networkReachability = reachability.name,
+                        lastForegroundAppSyncMillis = fgSyncTs,
+                        lastDeviceTelemetrySyncMillis = telemetrySyncTs
                     )
-                    if (res.isSuccess) anySuccess = true
+                    if (res.isSuccess) {
+                        anySuccess = true
+                        if (firstWrittenConnId == null) firstWrittenConnId = conn.id
+                    }
                 }
             } finally {
                 if (!presence.screenOn) {
@@ -794,6 +1112,9 @@ class PartnerSyncService : Service() {
                 }
             }
             if (anySuccess) {
+                val recoveryNeeded = wasNetworkOfflineOrDegraded || SyncHealthTracker.getConsecutiveFailures() > 0
+                wasNetworkOfflineOrDegraded = false
+                SyncHealthTracker.markHeartbeatSent(applicationContext, now)
                 lastSyncedScreenOn = presence.screenOn
                 lastSyncedFgApp = presence.foregroundAppName
                 lastSyncedBattery = presence.batteryPercent
@@ -804,6 +1125,47 @@ class PartnerSyncService : Service() {
                 lastSyncedAvatarHash = avatarHash
                 lastSyncedPermsHash = permsHash
                 lastFullPresencePushMs = now
+
+                val hbCount = heartbeatLogCounter.incrementAndGet()
+                if (force || recoveryNeeded || hbCount == 1L || hbCount % 10L == 0L) {
+                    SyncDiagnosticLog.record(
+                        component = SyncComponent.HEARTBEAT,
+                        eventType = SyncEventType.PRESENCE_HEARTBEAT_SUCCESS,
+                        success = true,
+                        stage = presence.foregroundAppName,
+                        detail = "screen=${presence.screenOn} reach=${reachability.name}",
+                        context = applicationContext
+                    )
+                }
+                if (presence.foregroundAppName != lastLoggedFgAppDiag) {
+                    lastLoggedFgAppDiag = presence.foregroundAppName
+                    SyncDiagnosticLog.record(
+                        component = SyncComponent.FOREGROUND_APP,
+                        eventType = SyncEventType.FOREGROUND_APP_UPLOAD_SUCCESS,
+                        success = true,
+                        stage = presence.foregroundAppName
+                    )
+                }
+                val connIdForRtt = firstWrittenConnId
+                if (connIdForRtt != null && (lastClockOffsetMeasuredAtMs == 0L || (now - lastClockOffsetMeasuredAtMs) >= 30 * 60_000L)) {
+                    lastClockOffsetMeasuredAtMs = now
+                    serviceScope.launch {
+                        repository.measureServerClockOffsetFromPresenceDoc(connIdForRtt, uid, writeStartMs)
+                    }
+                }
+            } else {
+                val errCat = SyncHealthTracker.getLastBackendErrorCategory().ifBlank { "WRITE_FAILED" }
+                SyncDiagnosticLog.record(
+                    component = SyncComponent.HEARTBEAT,
+                    eventType = SyncEventType.PRESENCE_HEARTBEAT_FAILED,
+                    success = false,
+                    errorCategory = errCat,
+                    stage = presence.foregroundAppName,
+                    context = applicationContext
+                )
+                if (!presence.screenOn) {
+                    SyncWatchdogJobService.scheduleBackoffRecovery(applicationContext, "presence_write_$errCat")
+                }
             }
         }
     }
@@ -823,8 +1185,8 @@ class PartnerSyncService : Service() {
 
         if (category == "all") {
             pushPresenceIfNeeded(force = true, targetConn = conn)
-            coroutineScope {
-                launch {
+            telemetryUploadMutex.withLock {
+                runCatching {
                     val (dateLabel, entries, fg) = collector.collectAppUsageToday()
                     val totalMin = entries.sumOf { it.minutes }
                     cachedTotalScreenTimeMinutes = totalMin
@@ -837,19 +1199,23 @@ class PartnerSyncService : Service() {
                     )
                     repository.sendTelemetryResponseRelay(conn, "usage", RelayJsonCodec.encodeTelemetry("usage", b))
                 }
-                launch {
+                delay(150L)
+                runCatching {
                     val b = TelemetryBundle(installedApps = collector.collectInstalledApps())
                     repository.sendTelemetryResponseRelay(conn, "appList", RelayJsonCodec.encodeTelemetry("appList", b))
                 }
-                launch {
+                delay(150L)
+                runCatching {
                     val b = TelemetryBundle(contacts = if (collector.hasContactsPermission()) collector.collectContacts() else emptyList())
                     repository.sendTelemetryResponseRelay(conn, "contacts", RelayJsonCodec.encodeTelemetry("contacts", b))
                 }
-                launch {
+                delay(150L)
+                runCatching {
                     val b = TelemetryBundle(callLog = if (collector.hasCallLogPermission()) collector.collectCallLogs() else emptyList())
                     repository.sendTelemetryResponseRelay(conn, "callLog", RelayJsonCodec.encodeTelemetry("callLog", b))
                 }
-                launch {
+                delay(150L)
+                runCatching {
                     val b = TelemetryBundle(files = collector.collectInternalStorageFiles())
                     repository.sendTelemetryResponseRelay(conn, "files", RelayJsonCodec.encodeTelemetry("files", b))
                 }
@@ -881,19 +1247,93 @@ class PartnerSyncService : Service() {
             else -> TelemetryBundle()
         }
         val json = RelayJsonCodec.encodeTelemetry(category, bundle)
-        repository.sendTelemetryResponseRelay(conn, category, json)
+        telemetryUploadMutex.withLock {
+            repository.sendTelemetryResponseRelay(conn, category, json)
+        }
+    }
+
+    private fun cancelRealtimeListeners() {
+        listenerJobs.forEach { it.cancel() }
+        listenerJobs.clear()
+        listenerHealthSupervisorJob?.cancel()
+        listenerHealthSupervisorJob = null
+    }
+
+    private fun performSelfHealingCheck(reason: String) {
+        val uid = try {
+            Firebase.auth.currentUser?.uid
+        } catch (_: Throwable) {
+            null
+        }
+        if (uid.isNullOrBlank() || isExplicitlyStopped(applicationContext)) return
+        SyncHealthTracker.clearRecoveryBackoff(applicationContext)
+        SyncWatchdogJobService.schedule(applicationContext)
+        SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
+        scheduleKeepAliveWatchdog(delayMs = 3 * 60_000L, wakeup = true)
+        if (!foregroundStarted) {
+            start(applicationContext)
+            return
+        }
+        if (!loopsStarted) {
+            loopsStarted = true
+            rewardsStore = rewardsStore ?: LocalRewardsStore.get(applicationContext, uid)
+            chatStore = chatStore ?: LocalChatStore.get(applicationContext, uid)
+            startRealtimePartnerListeners(uid)
+            return
+        }
+        val net = collector.assessNetwork()
+        val now = System.currentTimeMillis()
+        val activeConns = activeConnectionsById.values.filter { it.isActive() }
+        val healthy = SyncHealthEvaluator.isPipelineHealthy(
+            nowMs = now,
+            canAttemptBackendSync = net.canAttemptBackendSync,
+            isSharingActive = isSharingActive,
+            hasActiveConnection = activeConns.isNotEmpty(),
+            loopsStarted = loopsStarted && listenerJobs.any { it.isActive },
+            listenersHealthy = SyncHealthTracker.isListenersHealthy(),
+            lastPresenceLoopTickMs = SyncHealthTracker.getLastPresenceLoopTickMs(),
+            lastRelayActivityMs = SyncHealthTracker.getLastRelayActivityMs(),
+            lastServerAckMs = SyncHealthTracker.getLastServerAckMs(),
+            lastHeartbeatSentMs = SyncHealthTracker.getLastHeartbeatSentMs(),
+            consecutiveFailures = SyncHealthTracker.getConsecutiveFailures()
+        )
+        if (!healthy) {
+            ConnectionLog.w("SELF_HEAL_TRIGGERED reason=$reason listenersHealthy=${SyncHealthTracker.isListenersHealthy()} failures=${SyncHealthTracker.getConsecutiveFailures()}")
+            startRealtimePartnerListeners(uid)
+            serviceScope.launch {
+                performFullNetworkRecoveryResync("self_heal_$reason")
+            }
+        } else if (isSharingActive && net.canAttemptBackendSync) {
+            if (presenceWatcherJob?.isActive != true) {
+                updateSharingSyncState(uid, true)
+            } else {
+                wakePresenceWatcher()
+            }
+            val lastHb = SyncHealthTracker.getLastHeartbeatSentMs()
+            if (lastHb == 0L || (now - lastHb) > 45_000L) {
+                serviceScope.launch { pushPresenceIfNeeded(force = true) }
+            }
+        } else if (net.canAttemptBackendSync) {
+            serviceScope.launch {
+                activeConns
+                    .filter { it.initiatorUid == uid || AppForegroundTracker.isAdminUnlocked }
+                    .forEach { conn ->
+                        repository.sendTelemetryRequestRelay(conn, "presence")
+                    }
+            }
+        }
     }
 
     private fun startRealtimePartnerListeners(uid: String) {
+        cancelRealtimeListeners()
         LivePartnerStateHub.ensureLoaded(applicationContext, uid)
         _isRelayActiveFlow.value = true
+        SyncHealthTracker.markLoopTick()
         val primaryConnFlow = repository.observeConnections(uid)
-            .catch { emit(emptyList()) }
         val myProfileFlow = repository.observeUserProfile(uid)
-            .catch { emit(null) }
 
         // Track own minimal profile name & connection code
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             myProfileFlow.collect { mine ->
                 latestMyProfile = mine
                 if (mine != null) {
@@ -904,7 +1344,7 @@ class PartnerSyncService : Service() {
         }
 
         // Push presence immediately whenever local Love Points or avatar change
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             rewardsStore?.state?.collect { state ->
                 val avatarHash = state.avatarBase64.hashCode()
                 if (isSharingActive && (state.lovePoints != lastSyncedLovePoints || avatarHash != lastSyncedAvatarHash)) {
@@ -919,11 +1359,10 @@ class PartnerSyncService : Service() {
         }
 
         // Keep connectionCodes/{myCode} owner slot count synced + toggle Sharer-only sync supervisor
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             combine(myProfileFlow, primaryConnFlow) { mine, list ->
                 (mine?.connectionCode ?: latestMyCode) to list
             }
-                .catch { }
                 .collect { (code, list) ->
                     try {
                         val activeList = list.filter { it.isActive() }
@@ -953,11 +1392,10 @@ class PartnerSyncService : Service() {
         }
 
         // 1) Observe active partner live profile from LivePartnerStateHub and request initial presence
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             combine(primaryConnFlow, LivePartnerStateHub.partnerProfiles) { list, profileMap ->
                 list to profileMap
             }
-                .catch { }
                 .collect { (list, profileMap) ->
                     try {
                         val activeList = list.filter { it.isActive() }
@@ -1001,7 +1439,7 @@ class PartnerSyncService : Service() {
 
         // 1b) Listen to User Notifications in Firestore (Spark-compatible replacement for push server) -> show in device notification bar
         walletRepository?.let { wRepo ->
-            serviceScope.launch {
+            listenerJobs += serviceScope.launch {
                 try {
                     wRepo.observeUserNotifications(uid).collect { notifs ->
                         CoupleConnectFcmManager.maybeShowUserAlertNotifications(applicationContext, uid, notifs)
@@ -1014,7 +1452,7 @@ class PartnerSyncService : Service() {
         }
 
         // 1c) Hourly connected partner billing loop (30 LP / day spread hourly: 1, 1, 1, 2)
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             while (isActive) {
                 delay(5 * 60_000L)
                 if (Firebase.auth.currentUser?.uid != uid) break
@@ -1043,7 +1481,7 @@ class PartnerSyncService : Service() {
         }
 
         // 1d) Call Detection sender stream: when Code Sharer device receives any incoming call (Phone, WhatsApp, Messenger, Telegram, etc.), forward to Code Connector partners
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             CallDetectionEventBus.events.collect { entry ->
                 if (Firebase.auth.currentUser?.uid != uid) return@collect
                 if (!isSharingActive) return@collect
@@ -1068,7 +1506,8 @@ class PartnerSyncService : Service() {
         }
 
         // 1e) 24-hour disappearing chat auto-cleanup loop (local storage + Firestore database)
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
+            delay(15_000L)
             while (isActive) {
                 if (Firebase.auth.currentUser?.uid != uid) break
                 try {
@@ -1087,14 +1526,13 @@ class PartnerSyncService : Service() {
         }
 
         // 2) Ephemeral Relay Listener: ingest PRESENCE & RESP_TELEMETRY and fulfill REQ_TELEMETRY, deleting docs immediately
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             primaryConnFlow
                 .flatMapLatest { list ->
                     val activeList = list.filter { it.isActive() }
                     if (activeList.isEmpty()) flowOf(emptyList())
-                    else merge(*activeList.map { repository.observeRelayPackets(it.id, uid).catch { emit(emptyList()) } }.toTypedArray())
+                    else merge(*activeList.map { repository.observeRelayPackets(it.id, uid) }.toTypedArray())
                 }
-                .catch { emit(emptyList()) }
                 .collect { packets ->
                     try {
                         for (pkt in packets) {
@@ -1132,7 +1570,8 @@ class PartnerSyncService : Service() {
                                             profile = decoded,
                                             context = applicationContext,
                                             ownerUid = uid,
-                                            rawJson = pkt.payloadJson
+                                            rawJson = pkt.payloadJson,
+                                            fromCache = pkt.fromCache
                                         )
                                     }
                                 }
@@ -1187,14 +1626,13 @@ class PartnerSyncService : Service() {
         }
 
         // 3) Listen to incoming partner events (Ring, Nudge, Link) across all active connections -> save locally & delete from Firestore
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             primaryConnFlow
                 .flatMapLatest { list ->
                     val activeList = list.filter { it.isActive() }
                     if (activeList.isEmpty()) flowOf(emptyList())
-                    else merge(*activeList.map { repository.observeEvents(it.id, uid).catch { emit(emptyList()) } }.toTypedArray())
+                    else merge(*activeList.map { repository.observeEvents(it.id, uid) }.toTypedArray())
                 }
-                .catch { emit(emptyList()) }
                 .collect { events ->
                     try {
                         if (events.isNotEmpty()) {
@@ -1204,14 +1642,18 @@ class PartnerSyncService : Service() {
                         }
 
                     val currentRingId = activeRingEventId
-                    if (currentRingId != null && events.none { it.id == currentRingId && !it.acknowledged }) {
-                        activeRingEventId = null
-                        notificationHelper.stopRingtoneAndVibrate()
-                        notificationHelper.cancelRingNotification()
-                        PartnerOverlayManager.dismissRingOverlay(applicationContext)
+                    if (currentRingId != null) {
+                        val explicitlyAcked = events.any { it.id == currentRingId && it.acknowledged }
+                        if (!LiveRingStateHub.isActiveRing(currentRingId) || explicitlyAcked) {
+                            activeRingEventId = null
+                            LiveRingStateHub.clearIncomingRing(currentRingId)
+                            notificationHelper.stopRingtoneAndVibrate()
+                            notificationHelper.cancelRingNotification()
+                            PartnerOverlayManager.dismissRingOverlay(applicationContext)
+                        }
                     }
 
-                    val nowRingCheck = System.currentTimeMillis()
+                    val nowRingCheck = System.currentTimeMillis() - (LivePartnerStateHub.serverClockOffsetMs.value ?: 0L)
                     val latestStopMsByConn = HashMap<String, Long>()
                     for (e in events) {
                         if (e.targetUid == uid && e.eventType == "RING_STOP") {
@@ -1223,9 +1665,90 @@ class PartnerSyncService : Service() {
 
                     for (evt in events) {
                         if (evt.targetUid != uid || evt.acknowledged) continue
-                        if (!HandledEventsTracker.markIfNew(applicationContext, evt.id)) {
-                            if (evt.eventType == "RING_START" || evt.eventType == "RING_STOP") {
+                        if (evt.eventType == "RING_START") {
+                            val evtMs = evt.createdAt?.toDate()?.time ?: 0L
+                            val stopMs = latestStopMsByConn[evt.connectionId] ?: 0L
+                            val isStaleOrStopped = (evtMs > 0L && (nowRingCheck - evtMs) > 120_000L) ||
+                                (evtMs > 0L && stopMs > 0L && evtMs <= stopMs)
+                            if (isStaleOrStopped) {
+                                HandledEventsTracker.markHandled(applicationContext, evt.id)
+                                LiveRingStateHub.clearIncomingRing(evt.id)
                                 chatStore?.markEventAcknowledged(evt.connectionId, evt.id)
+                                repository.acknowledgeEvent(evt.connectionId, evt.id)
+                                continue
+                            }
+                            if (!LiveRingStateHub.tryClaimRingStart(applicationContext, evt)) {
+                                // Only delete if NOT currently actively ringing (meaning it was finished/stopped previously)
+                                if (!LiveRingStateHub.isActiveRing(evt.id)) {
+                                    chatStore?.markEventAcknowledged(evt.connectionId, evt.id)
+                                    repository.acknowledgeEvent(evt.connectionId, evt.id)
+                                }
+                                continue
+                            }
+                            val senderDisplayName = activeConnectionsById[evt.connectionId]?.partnerDisplayNameFor(uid)
+                                ?: evt.senderName
+                            activeRingEventId = evt.id
+                            notificationHelper.startRingtoneAndVibrate(respectDeviceMode = evt.respectDeviceMode)
+                            notificationHelper.showRingNotification(
+                                connectionId = evt.connectionId,
+                                eventId = evt.id,
+                                senderUid = evt.senderId,
+                                senderName = senderDisplayName,
+                                respectDeviceMode = evt.respectDeviceMode
+                            )
+                            val stopCallback: (String) -> Unit = { reason ->
+                                if (activeRingEventId == evt.id || LiveRingStateHub.isActiveRing(evt.id)) {
+                                    activeRingEventId = null
+                                    LiveRingStateHub.clearIncomingRing(evt.id)
+                                    HandledEventsTracker.markHandled(applicationContext, evt.id)
+                                    notificationHelper.stopRingtoneAndVibrate()
+                                    notificationHelper.cancelRingNotification()
+                                    PartnerOverlayManager.dismissRingOverlay(applicationContext)
+                                    chatStore?.markAllPendingRingsAcknowledged(evt.connectionId)
+                                    serviceScope.launch {
+                                        repository.acknowledgeEvent(evt.connectionId, evt.id)
+                                        repository.sendEvent(
+                                            connection = PartnerConnection(
+                                                id = evt.connectionId,
+                                                memberUids = evt.memberUids
+                                            ),
+                                            senderName = latestMyDisplayName,
+                                            targetUid = evt.senderId,
+                                            eventType = "RING_STOP",
+                                            payloadText = reason
+                                        )
+                                    }
+                                }
+                            }
+                            if (!AppForegroundTracker.isForeground && Settings.canDrawOverlays(applicationContext)) {
+                                PartnerOverlayManager.showRingOverlay(
+                                    context = applicationContext,
+                                    senderName = senderDisplayName,
+                                    onStopClicked = { stopCallback("Stopped by partner") }
+                                )
+                            }
+                            serviceScope.launch {
+                                delay(120_000L)
+                                if (activeRingEventId == evt.id || LiveRingStateHub.isActiveRing(evt.id)) {
+                                    stopCallback("Ring stopped automatically (2 min limit)")
+                                }
+                            }
+                            continue
+                        }
+                        if (!HandledEventsTracker.markIfNew(applicationContext, evt.id)) {
+                            if (evt.eventType == "RING_STOP") {
+                                val prevRingId = activeRingEventId
+                                activeRingEventId = null
+                                LiveRingStateHub.clearIncomingRing()
+                                LiveRingStateHub.notifyRingStopReceived(evt)
+                                notificationHelper.stopRingtoneAndVibrate()
+                                notificationHelper.cancelRingNotification()
+                                PartnerOverlayManager.dismissRingOverlay(applicationContext)
+                                chatStore?.markAllPendingRingsAcknowledged(evt.connectionId)
+                                chatStore?.markEventAcknowledged(evt.connectionId, evt.id)
+                                if (prevRingId != null) {
+                                    repository.acknowledgeEvent(evt.connectionId, prevRingId)
+                                }
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                             continue
@@ -1243,68 +1766,19 @@ class PartnerSyncService : Service() {
                                 chatStore?.markEventAcknowledged(evt.connectionId, evt.id)
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
-                            "RING_START" -> {
-                                val evtMs = evt.createdAt?.toDate()?.time ?: 0L
-                                val stopMs = latestStopMsByConn[evt.connectionId] ?: 0L
-                                val isStaleOrStopped = (evtMs > 0L && (nowRingCheck - evtMs) > 120_000L) ||
-                                    (evtMs > 0L && stopMs > 0L && evtMs <= stopMs)
-                                if (isStaleOrStopped) {
-                                    chatStore?.markEventAcknowledged(evt.connectionId, evt.id)
-                                    repository.acknowledgeEvent(evt.connectionId, evt.id)
-                                    continue
-                                }
-                                activeRingEventId = evt.id
-                                notificationHelper.startRingtoneAndVibrate(respectDeviceMode = evt.respectDeviceMode)
-                                notificationHelper.showRingNotification(
-                                    connectionId = evt.connectionId,
-                                    eventId = evt.id,
-                                    senderUid = evt.senderId,
-                                    senderName = senderDisplayName,
-                                    respectDeviceMode = evt.respectDeviceMode
-                                )
-                                val stopCallback: (String) -> Unit = { reason ->
-                                    if (activeRingEventId == evt.id) {
-                                        activeRingEventId = null
-                                        HandledEventsTracker.markHandled(applicationContext, evt.id)
-                                        notificationHelper.stopRingtoneAndVibrate()
-                                        notificationHelper.cancelRingNotification()
-                                        PartnerOverlayManager.dismissRingOverlay(applicationContext)
-                                        chatStore?.markAllPendingRingsAcknowledged(evt.connectionId)
-                                        serviceScope.launch {
-                                            repository.acknowledgeEvent(evt.connectionId, evt.id)
-                                            repository.sendEvent(
-                                                connection = PartnerConnection(
-                                                    id = evt.connectionId,
-                                                    memberUids = evt.memberUids
-                                                ),
-                                                senderName = latestMyDisplayName,
-                                                targetUid = evt.senderId,
-                                                eventType = "RING_STOP",
-                                                payloadText = reason
-                                            )
-                                        }
-                                    }
-                                }
-                                if (!AppForegroundTracker.isForeground && Settings.canDrawOverlays(applicationContext)) {
-                                    PartnerOverlayManager.showRingOverlay(
-                                        context = applicationContext,
-                                        senderName = senderDisplayName,
-                                        onStopClicked = { stopCallback("Stopped by partner") }
-                                    )
-                                }
-                                serviceScope.launch {
-                                    delay(120_000L)
-                                    if (activeRingEventId == evt.id) {
-                                        stopCallback("Ring stopped automatically (2 min limit)")
-                                    }
-                                }
-                            }
                             "RING_STOP" -> {
+                                val prevRingId = activeRingEventId
                                 activeRingEventId = null
+                                LiveRingStateHub.clearIncomingRing()
+                                LiveRingStateHub.notifyRingStopReceived(evt)
                                 notificationHelper.stopRingtoneAndVibrate()
                                 notificationHelper.cancelRingNotification()
                                 PartnerOverlayManager.dismissRingOverlay(applicationContext)
                                 chatStore?.markAllPendingRingsAcknowledged(evt.connectionId)
+                                chatStore?.markEventAcknowledged(evt.connectionId, evt.id)
+                                if (prevRingId != null) {
+                                    repository.acknowledgeEvent(evt.connectionId, prevRingId)
+                                }
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                             "OPEN_LINK" -> {
@@ -1339,7 +1813,7 @@ class PartnerSyncService : Service() {
                                 if (parsed != null && canReceive) {
                                     val enabled = CallDetectionSyncHub.isEnabled(applicationContext, uid)
                                     val shouldVibrate = enabled && isFresh
-                                    CallDetectionSyncHub.recordIncomingCall(
+                                    CallDetectionSyncHub.recordDetectedCall(
                                         context = applicationContext,
                                         uid = uid,
                                         entry = parsed,
@@ -1351,7 +1825,8 @@ class PartnerSyncService : Service() {
                                             partnerName = senderDisplayName,
                                             callerName = parsed.callerName,
                                             phoneNumber = parsed.phoneNumber,
-                                            platform = parsed.platform
+                                            platform = parsed.platform,
+                                            direction = parsed.direction
                                         )
                                         callVibrationTimeoutJob?.cancel()
                                         callVibrationTimeoutJob = serviceScope.launch {
@@ -1386,7 +1861,7 @@ class PartnerSyncService : Service() {
         }
 
         // 4) Listen to incoming partner messages -> save locally, mark delivered, auto-delete from Firestore once read/delivered
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             primaryConnFlow
                 .flatMapLatest { list ->
                     val activeList = list.filter { it.isActive() }
@@ -1397,12 +1872,10 @@ class PartnerSyncService : Service() {
                     } else {
                         merge(*activeList.map { conn ->
                             repository.observeMessages(conn.id, uid)
-                                .catch { emit(emptyList()) }
                                 .map { msgs -> Pair<PartnerConnection?, List<PartnerMessage>>(conn, msgs) }
                         }.toTypedArray())
                     }
                 }
-                .catch { emit(Pair<PartnerConnection?, List<PartnerMessage>>(null, emptyList())) }
                 .collect { (conn, messages) ->
                     if (conn == null) return@collect
                     try {
@@ -1439,14 +1912,13 @@ class PartnerSyncService : Service() {
         }
 
         // 5) Listen to incoming partner file fetch requests across active connections
-        serviceScope.launch {
+        listenerJobs += serviceScope.launch {
             primaryConnFlow
                 .flatMapLatest { list ->
                     val activeList = list.filter { it.isActive() }
                     if (activeList.isEmpty()) flowOf(emptyList())
-                    else merge(*activeList.map { repository.observePendingIncomingFileTransfers(it.id, uid).catch { emit(emptyList()) } }.toTypedArray())
+                    else merge(*activeList.map { repository.observePendingIncomingFileTransfers(it.id, uid) }.toTypedArray())
                 }
-                .catch { emit(emptyList()) }
                 .collect { requests ->
                     for (req in requests) {
                         if (!activeTransfersInFlight.add(req.id)) continue
@@ -1469,12 +1941,56 @@ class PartnerSyncService : Service() {
                                         errorMsg = err.localizedMessage ?: "Failed to read file from partner storage."
                                     )
                                 }
-                                } finally {
+                            } finally {
                                 activeTransfersInFlight.remove(req.id)
                             }
                         }
                     }
                 }
+        }
+
+        // 6) Periodic in-process listener & heartbeat health supervisor (active in both Sharer and Connector modes)
+        listenerHealthSupervisorJob = serviceScope.launch {
+            while (isActive) {
+                delay(45_000L)
+                if (Firebase.auth.currentUser?.uid != uid) break
+                SyncHealthTracker.markSupervisorTick()
+                val net = collector.assessNetwork()
+                val now = System.currentTimeMillis()
+                val activeConns = activeConnectionsById.values.filter { it.isActive() }
+                val healthy = SyncHealthEvaluator.isPipelineHealthy(
+                    nowMs = now,
+                    canAttemptBackendSync = net.canAttemptBackendSync,
+                    isSharingActive = isSharingActive,
+                    hasActiveConnection = activeConns.isNotEmpty(),
+                    loopsStarted = loopsStarted && listenerJobs.any { it.isActive },
+                    listenersHealthy = SyncHealthTracker.isListenersHealthy(),
+                    lastPresenceLoopTickMs = SyncHealthTracker.getLastPresenceLoopTickMs(),
+                    lastRelayActivityMs = SyncHealthTracker.getLastRelayActivityMs(),
+                    lastServerAckMs = SyncHealthTracker.getLastServerAckMs(),
+                    lastHeartbeatSentMs = SyncHealthTracker.getLastHeartbeatSentMs(),
+                    consecutiveFailures = SyncHealthTracker.getConsecutiveFailures()
+                )
+                SyncHealthTracker.setReachabilityState(net.resolveReachabilityState(isDozeOrDegraded = !healthy))
+                if (!healthy && net.canAttemptBackendSync) {
+                    ConnectionLog.w("LISTENER_SUPERVISOR_UNHEALTHY triggering recovery")
+                    performFullNetworkRecoveryResync("supervisor_stalled_pipeline")
+                } else if (net.canAttemptBackendSync) {
+                    val partner = latestPartnerProfile
+                    val partnerAgeMs = partner?.let {
+                        val ref = maxOf(it.lastSyncMillis, it.lastActiveMillis, it.lastRelaySyncMillis)
+                        if (ref > 0L) (now - ref).coerceAtLeast(0L) else Long.MAX_VALUE
+                    } ?: Long.MAX_VALUE
+                    if (partner == null || partnerAgeMs > 28_000L) {
+                        activeConns
+                            .filter { it.initiatorUid == uid || AppForegroundTracker.isAdminUnlocked }
+                            .forEach { conn ->
+                                launch { repository.sendTelemetryRequestRelay(conn, "presence") }
+                            }
+                    }
+                    refreshPartnerNotificationDisplay(force = false)
+                }
+            }
         }
     }
 
@@ -1527,11 +2043,9 @@ class PartnerSyncService : Service() {
         val name = latestPartnerName
         val hideUsage = latestIsCodeSharerMode && !AppForegroundTracker.isAdminUnlocked
         val now = System.currentTimeMillis()
-        val networkDisconnected = partner?.isNetworkDisconnected(
-            now,
-            latestMyProfile,
-            LivePartnerStateHub.serverClockOffsetMs.value
-        ) ?: false
+        val serverOffset = LivePartnerStateHub.serverClockOffsetMs.value
+        val networkDisconnected = partner?.isNetworkDisconnected(now, latestMyProfile, serverOffset) ?: false
+        val syncDegraded = partner?.isSyncDegraded(now, latestMyProfile, serverOffset) ?: false
         val notif = if (name == null || partner == null || hideUsage) {
             notificationHelper.buildLivePartnerNotification(
                 partnerName = name,
@@ -1542,7 +2056,8 @@ class PartnerSyncService : Service() {
                 networkDisconnected = false,
                 lastScreenOnMillis = 0L,
                 lastActiveMillis = 0L,
-                hidePartnerUsage = hideUsage
+                hidePartnerUsage = hideUsage,
+                syncDegraded = false
             )
         } else {
             notificationHelper.buildLivePartnerNotification(
@@ -1554,7 +2069,8 @@ class PartnerSyncService : Service() {
                 networkDisconnected = networkDisconnected,
                 lastScreenOnMillis = partner.lastScreenOnMillis,
                 lastActiveMillis = partner.lastActiveMillis,
-                hidePartnerUsage = false
+                hidePartnerUsage = false,
+                syncDegraded = syncDegraded
             )
         }
         try {
@@ -1573,15 +2089,13 @@ class PartnerSyncService : Service() {
         val name = latestPartnerName
         val hideUsage = latestIsCodeSharerMode && !AppForegroundTracker.isAdminUnlocked
         val now = System.currentTimeMillis()
-        val networkDisconnected = partner?.isNetworkDisconnected(
-            now,
-            latestMyProfile,
-            LivePartnerStateHub.serverClockOffsetMs.value
-        ) ?: false
+        val serverOffset = LivePartnerStateHub.serverClockOffsetMs.value
+        val networkDisconnected = partner?.isNetworkDisconnected(now, latestMyProfile, serverOffset) ?: false
+        val syncDegraded = partner?.isSyncDegraded(now, latestMyProfile, serverOffset) ?: false
         val signature = if (name == null || partner == null || hideUsage) {
             "IDLE|$hideUsage|${name.orEmpty()}"
         } else {
-            val minuteBucket = if (!partner.screenOn || networkDisconnected) {
+            val minuteBucket = if (!partner.screenOn || networkDisconnected || syncDegraded) {
                 val ref = if (!partner.screenOn && partner.lastScreenOnMillis > 0L) {
                     partner.lastScreenOnMillis
                 } else {
@@ -1591,7 +2105,7 @@ class PartnerSyncService : Service() {
             } else {
                 0L
             }
-            "LIVE|$name|${partner.screenOn}|${partner.foregroundAppName}|${partner.batteryPercent}|${partner.batteryCharging}|$networkDisconnected|$minuteBucket"
+            "LIVE|$name|${partner.screenOn}|${partner.foregroundAppName}|${partner.batteryPercent}|${partner.batteryCharging}|$networkDisconnected|$syncDegraded|$minuteBucket"
         }
 
         if (!force && signature == lastRenderedNotificationSignature) return
@@ -1607,7 +2121,8 @@ class PartnerSyncService : Service() {
                 networkDisconnected = false,
                 lastScreenOnMillis = 0L,
                 lastActiveMillis = 0L,
-                hidePartnerUsage = hideUsage
+                hidePartnerUsage = hideUsage,
+                syncDegraded = false
             )
         } else {
             notificationHelper.updateLivePartnerNotification(
@@ -1619,7 +2134,8 @@ class PartnerSyncService : Service() {
                 networkDisconnected = networkDisconnected,
                 lastScreenOnMillis = partner.lastScreenOnMillis,
                 lastActiveMillis = partner.lastActiveMillis,
-                hidePartnerUsage = false
+                hidePartnerUsage = false,
+                syncDegraded = syncDegraded
             )
         }
     }
@@ -1645,11 +2161,14 @@ class PartnerSyncService : Service() {
     }
 
     private fun handleForegroundTimeout(startId: Int) {
+        foregroundStarted = false
+        releasePresenceWakeLock()
         try {
             if (!isExplicitlyStopped(applicationContext) && Firebase.auth.currentUser != null) {
                 SyncWatchdogJobService.schedule(applicationContext)
-                SyncWatchdogJobService.scheduleImmediateRecovery(applicationContext)
-                scheduleKeepAliveWatchdog(delayMs = 2_500L, wakeup = true)
+                SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
+                SyncWatchdogJobService.scheduleBackoffRecovery(applicationContext, "fgs_timeout")
+                scheduleKeepAliveWatchdog(delayMs = 5_000L, wakeup = true)
             }
         } catch (_: Throwable) {
         }
@@ -1737,6 +2256,8 @@ class PartnerSyncService : Service() {
 
     override fun onDestroy() {
         _isRelayActiveFlow.value = false
+        foregroundStarted = false
+        loopsStarted = false
         if (activeInstance === this) {
             activeInstance = null
         }
@@ -1758,6 +2279,9 @@ class PartnerSyncService : Service() {
             } catch (_: Exception) {
             }
         }
+        networkLossDebounceJob?.cancel()
+        networkLossDebounceJob = null
+        cancelRealtimeListeners()
         releasePresenceWakeLock()
         unregisterTelemetryObservers()
         screenReceiver?.let {
@@ -1766,6 +2290,7 @@ class PartnerSyncService : Service() {
             } catch (_: Exception) {
             }
         }
+        screenReceiver = null
         networkCallback?.let { cb ->
             try {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -1773,10 +2298,12 @@ class PartnerSyncService : Service() {
             } catch (_: Exception) {
             }
         }
+        networkCallback = null
         serviceScope.cancel()
         try {
             if (!isExplicitlyStopped(applicationContext) && Firebase.auth.currentUser != null) {
                 SyncWatchdogJobService.schedule(applicationContext)
+                SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
                 SyncWatchdogJobService.scheduleImmediateRecovery(applicationContext)
                 scheduleKeepAliveWatchdog(delayMs = 2_500L, wakeup = true)
             }

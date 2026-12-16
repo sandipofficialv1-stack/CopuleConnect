@@ -47,6 +47,7 @@ class RingActionReceiver : BroadcastReceiver() {
 
         val connectionId = intent.getStringExtra(EXTRA_CONNECTION_ID)?.takeIf { it.isNotBlank() } ?: return
         val eventId = intent.getStringExtra(EXTRA_EVENT_ID)?.takeIf { it.isNotBlank() } ?: return
+        LiveRingStateHub.clearIncomingRing(eventId)
         val senderUid = intent.getStringExtra(EXTRA_SENDER_UID)?.takeIf { it.isNotBlank() } ?: return
         HandledEventsTracker.markHandled(appCtx, eventId)
         val currentUser = try {

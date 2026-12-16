@@ -79,6 +79,7 @@ import com.example.ui.components.PremiumIconBadge
 import com.example.ui.components.PremiumProgressBar
 import com.example.ui.components.PremiumSectionHeader
 import com.example.ui.components.StatusPill
+import com.example.ui.theme.AmberGold
 import com.example.ui.theme.BgSurface
 import com.example.ui.theme.BorderRose
 import com.example.ui.theme.DividerWine
@@ -181,6 +182,7 @@ fun DeviceInformationScreen(
         } else {
             val partnerName = activeConnection.partnerDisplayNameFor(currentUserId)
             val isNetworkDisconnected = partnerProfile?.isNetworkDisconnected(nowMs, myProfile, serverClockOffsetMs) ?: false
+            val isSyncDegraded = partnerProfile?.isSyncDegraded(nowMs, myProfile, serverClockOffsetMs) ?: false
             val isCharging = partnerProfile?.batteryCharging == true
             val isOnline = (partnerProfile?.onlineStatus == "ONLINE") && !isNetworkDisconnected
             val battery = partnerProfile?.batteryPercent
@@ -230,12 +232,14 @@ fun DeviceInformationScreen(
                             text = when {
                                 partnerProfile == null -> "Syncing..."
                                 isNetworkDisconnected -> "Disconnected"
+                                isSyncDegraded -> "Sync Delayed"
                                 isOnline -> "Online"
                                 else -> "Recent"
                             },
                             tone = when {
                                 partnerProfile == null -> PillTone.AMBER
                                 isNetworkDisconnected -> PillTone.RED
+                                isSyncDegraded -> PillTone.AMBER
                                 isOnline -> PillTone.GREEN
                                 else -> PillTone.AMBER
                             }
@@ -246,10 +250,13 @@ fun DeviceInformationScreen(
 
             CopuleCard {
                 InfoKeyValueRow("Partner Nickname", partnerName)
-                InfoKeyValueRow(
-                    "Live Presence",
-                    if (partnerProfile == null) "Syncing..." else if (!partnerProfile.screenOn) "Screen Off" else "Using: ${partnerProfile.foregroundAppName}"
-                )
+                val livePresenceValue = when {
+                    partnerProfile == null -> "Syncing..."
+                    !partnerProfile.screenOn -> "Screen Off"
+                    !partnerProfile.usageAccessGranted || partnerProfile.foregroundAppName == "Usage Access Needed" -> "Usage Access Needed"
+                    else -> "Using: ${partnerProfile.foregroundAppName.ifBlank { "CopuleConnect" }}"
+                }
+                InfoKeyValueRow("Live Presence", livePresenceValue)
                 InfoKeyValueRow("Device Name", partnerProfile?.deviceName?.ifBlank { "Android Device" } ?: "Syncing...")
                 InfoKeyValueRow("Device Model", partnerProfile?.deviceModel?.ifBlank { "Syncing..." } ?: "Syncing...")
                 InfoKeyValueRow("Android Version", partnerProfile?.androidVersion?.ifBlank { "Android" } ?: "Syncing...")
@@ -349,12 +356,14 @@ fun DeviceInformationScreen(
                         text = when {
                             partnerProfile == null -> "Syncing..."
                             isNetworkDisconnected -> "Disconnected"
+                            isSyncDegraded -> "Connected (Delayed)"
                             else -> "Connected"
                         },
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                         color = when {
                             partnerProfile == null -> TextSecondary
                             isNetworkDisconnected -> RedAlert
+                            isSyncDegraded -> AmberGold
                             else -> GreenActive
                         }
                     )
@@ -457,20 +466,32 @@ fun AppUsageScreen(
                         )
                     }
                 }
+                val liveForegroundLabel = when {
+                    partnerProfile == null -> partnerTelemetry.foregroundAppName.ifBlank { "Syncing..." }
+                    !partnerProfile.screenOn -> "Screen Off"
+                    !partnerProfile.usageAccessGranted || partnerProfile.foregroundAppName == "Usage Access Needed" -> "Usage Access Needed"
+                    partnerProfile.foregroundAppName.isNotBlank() -> partnerProfile.foregroundAppName
+                    else -> partnerTelemetry.foregroundAppName.ifBlank { "Syncing..." }
+                }
                 InfoKeyValueRow("Total Screen Time", formatMinutesDuration(partnerTelemetry.totalScreenTimeMinutes))
-                InfoKeyValueRow("Current Foreground App", partnerTelemetry.foregroundAppName)
+                InfoKeyValueRow("Current Foreground App", liveForegroundLabel)
                 InfoKeyValueRow("Used Apps Today", "${partnerTelemetry.usageApps.size}")
             }
 
             if (partnerTelemetry.usageApps.isEmpty()) {
+                val usageGranted = partnerProfile?.usageAccessGranted ?: true
                 CopuleCard {
                     Text(
-                        text = "Waiting for Usage Access",
+                        text = if (usageGranted) "Syncing App Usage..." else "Waiting for Usage Access",
                         style = MaterialTheme.typography.titleMedium,
                         color = TextPrimary
                     )
                     Text(
-                        text = "Have $pName grant Usage Access in CopuleConnect Permissions to view app activity.",
+                        text = if (usageGranted) {
+                            "$pName has Usage Access enabled. Usage history will appear once today's summary finishes syncing."
+                        } else {
+                            "Have $pName grant Usage Access in CopuleConnect Permissions to view app activity."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = TextSecondary
                     )

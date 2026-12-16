@@ -2,7 +2,6 @@ package com.example.admin
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +58,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -84,16 +84,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.R
 import kotlinx.coroutines.launch
 
 enum class SuperAdminSection(val title: String, val icon: ImageVector) {
@@ -171,6 +168,13 @@ fun SuperAdminLoginDialog(
                     }
                     if (!errorText.isNullOrBlank()) {
                         Text(errorText, style = MaterialTheme.typography.bodySmall, color = AdminRedNeon)
+                    }
+                    if (isBusy) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = AdminGreenNeon,
+                            trackColor = AdminBorderNeon
+                        )
                     }
                     AdminNeonButton(
                         text = if (isBusy) "Verifying Key..." else "Unlock Super Admin",
@@ -280,12 +284,21 @@ fun SuperAdminRoot(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Image(
-                                painter = painterResource(id = R.drawable.ic_coupleconnect_official_logo),
-                                contentDescription = "CoupleConnect Official Logo",
-                                contentScale = ContentScale.Fit,
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = AdminGreenNeon.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, AdminGreenNeon.copy(alpha = 0.6f)),
                                 modifier = Modifier.size(44.dp)
-                            )
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AdminPanelSettings,
+                                        contentDescription = "Super Admin",
+                                        tint = AdminGreenNeon,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
                             Column {
                                 Text("SUPER ADMIN", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.ExtraBold), color = AdminGreenNeon)
                                 Text("Operator: ${session.keyAuthUsername}", style = MaterialTheme.typography.labelSmall, color = AdminRedNeon)

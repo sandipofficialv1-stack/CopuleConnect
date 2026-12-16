@@ -1,23 +1,37 @@
 package com.example
 
+import android.app.NotificationManager
+import android.media.AudioManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import com.example.data.CallDetectionCodec
 import com.example.data.CallDetectionEntry
+import com.example.data.ConnectionFirestoreGateway
+import com.example.data.CopuleConnectRepository
+import com.example.data.FirestoreTimeouts
 import com.example.data.LocalChatStore
 import com.example.data.MILLIS_PER_DAY
+import com.example.data.PartnerConnection
 import com.example.data.PartnerEvent
 import com.example.data.PartnerMessage
 import com.example.data.PermissionKey
+import com.example.data.RemoteSnapshotData
 import com.example.data.UserProfile
 import com.example.data.creditExpiryMillisForCoins
 import com.example.data.deductExpiryMillisForCoins
+import com.example.device.RingAudioAction
+import com.example.device.RingAudioRoutingPolicy
 import com.example.ui.theme.AppAppearanceState
 import com.example.ui.theme.DEFAULT_ACCENT_COLOR_ARGB
 import com.example.ui.theme.LauncherAppPreset
 import com.example.update.AppUpdateManager
 import com.google.firebase.Timestamp
 import java.util.Date
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -34,14 +48,14 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun versionCheck_matches321() {
-    assertEquals("3.2.1", BuildConfig.VERSION_NAME)
-    assertEquals(15, BuildConfig.VERSION_CODE)
-    assertEquals(0 to "v3.2.1", AppUpdateManager.compareRemoteVersion("3.2.1"))
-    assertEquals(0 to "v3.2.1", AppUpdateManager.compareRemoteVersion("v3.2.1"))
-    assertEquals(0 to "v3.2.1", AppUpdateManager.compareRemoteVersion("v.3.2.1"))
-    assertTrue(AppUpdateManager.compareRemoteVersion("2.8.9").first < 0)
-    assertTrue(AppUpdateManager.compareRemoteVersion("3.3.0").first > 0)
+  fun versionCheck_matches353() {
+    assertEquals("3.5.3", BuildConfig.VERSION_NAME)
+    assertEquals(17, BuildConfig.VERSION_CODE)
+    assertEquals(0 to "v3.5.3", AppUpdateManager.compareRemoteVersion("3.5.3"))
+    assertEquals(0 to "v3.5.3", AppUpdateManager.compareRemoteVersion("v3.5.3"))
+    assertEquals(0 to "v3.5.3", AppUpdateManager.compareRemoteVersion("v.3.5.3"))
+    assertTrue(AppUpdateManager.compareRemoteVersion("3.4.9").first < 0)
+    assertTrue(AppUpdateManager.compareRemoteVersion("3.6.0").first > 0)
   }
 
   @Test
@@ -190,7 +204,33 @@ class ExampleUnitTest {
     assertEquals("+8801711223344", decoded?.phoneNumber)
     assertEquals("WhatsApp", decoded?.platform)
     assertEquals("RINGING", decoded?.status)
+    assertEquals("INCOMING", decoded?.direction)
     assertEquals(1_750_000_000_123L, decoded?.timestampMillis)
+  }
+
+  @Test
+  fun callDetectionCodec_preservesOutgoingDirectionAndDefaultsLegacyToIncoming() {
+    val outgoing = CallDetectionEntry(
+      callId = "sim_out_1",
+      callerName = "Friend",
+      phoneNumber = "+8801911002233",
+      platform = "Phone Call",
+      status = "RINGING",
+      direction = "OUTGOING",
+      timestampMillis = 1_750_000_111_000L
+    )
+    val encoded = CallDetectionCodec.encode(outgoing)
+    assertTrue(encoded.length <= 500)
+    val decoded = CallDetectionCodec.decode(encoded)
+    assertEquals("OUTGOING", decoded?.direction)
+    assertEquals("Friend", decoded?.callerName)
+    assertEquals("+8801911002233", decoded?.phoneNumber)
+
+    val legacyJson = """{"id":"legacy_1","name":"Mom","num":"+8801700000000","plat":"Messenger","st":"RINGING","ts":1750000000000}"""
+    val legacyDecoded = CallDetectionCodec.decode(legacyJson)
+    assertEquals("INCOMING", legacyDecoded?.direction)
+    assertEquals("Messenger", legacyDecoded?.platform)
+    assertEquals("Mom", legacyDecoded?.callerName)
   }
 
   @Test
@@ -234,5 +274,212 @@ class ExampleUnitTest {
   fun partnerEvent_respectDeviceMode_defaultsTrue() {
     val evt = PartnerEvent(id = "ring_1", eventType = "RING_START")
     assertTrue(evt.respectDeviceMode)
+  }
+
+  @Test
+  fun ringAudioRouting_toggleOn_followsNormalVibrateSilentAndDnd() {
+    // Toggle ON + Normal mode + non-zero ring volume -> plays ringtone & vibrates
+    assertEquals(
+      RingAudioAction.PLAY_RESPECT_RINGTONE_AND_VIBRATE,
+      RingAudioRoutingPolicy.resolve(
+        respectDeviceMode = true,
+        interruptionFilter = NotificationManager.INTERRUPTION_FILTER_ALL,
+        ringerMode = AudioManager.RINGER_MODE_NORMAL,
+        ringStreamVolume = 5,
+        hasDndAccess = false,
+        alarmStreamVolumeAfterMax = 7
+      )
+    )
+
+    // Toggle ON + Vibrate mode -> vibrate only
+    assertEquals(
+      RingAudioAction.VIBRATE_ONLY,
+      RingAudioRoutingPolicy.resolve(
+        respectDeviceMode = true,
+        interruptionFilter = NotificationManager.INTERRUPTION_FILTER_ALL,
+        ringerMode = AudioManager.RINGER_MODE_VIBRATE,
+        ringStreamVolume = 0,
+        hasDndAccess = false,
+        alarmStreamVolumeAfterMax = 7
+      )
+    )
+
+    // Toggle ON + Normal mode with 0 ring volume -> vibrate only
+    assertEquals(
+      RingAudioAction.VIBRATE_ONLY,
+      RingAudioRoutingPolicy.resolve(
+        respectDeviceMode = true,
+        interruptionFilter = NotificationManager.INTERRUPTION_FILTER_ALL,
+        ringerMode = AudioManager.RINGER_MODE_NORMAL,
+        ringStreamVolume = 0,
+        hasDndAccess = false,
+        alarmStreamVolumeAfterMax = 7
+      )
+    )
+
+    // Toggle ON + Silent mode -> silent
+    assertEquals(
+      RingAudioAction.SILENT_NO_AUDIO_NO_VIBRATE,
+      RingAudioRoutingPolicy.resolve(
+        respectDeviceMode = true,
+        interruptionFilter = NotificationManager.INTERRUPTION_FILTER_ALL,
+        ringerMode = AudioManager.RINGER_MODE_SILENT,
+        ringStreamVolume = 0,
+        hasDndAccess = false,
+        alarmStreamVolumeAfterMax = 7
+      )
+    )
+
+    // Toggle ON + DND active -> silent
+    assertEquals(
+      RingAudioAction.SILENT_NO_AUDIO_NO_VIBRATE,
+      RingAudioRoutingPolicy.resolve(
+        respectDeviceMode = true,
+        interruptionFilter = NotificationManager.INTERRUPTION_FILTER_PRIORITY,
+        ringerMode = AudioManager.RINGER_MODE_NORMAL,
+        ringStreamVolume = 5,
+        hasDndAccess = true,
+        alarmStreamVolumeAfterMax = 7
+      )
+    )
+  }
+
+  @Test
+  fun ringAudioRouting_toggleOff_forcesFullVolumeInAllModes() {
+    // Toggle OFF + Silent / Vibrate / Normal / Priority DND -> forces Alarm full volume + vibrate
+    listOf(
+      AudioManager.RINGER_MODE_SILENT,
+      AudioManager.RINGER_MODE_VIBRATE,
+      AudioManager.RINGER_MODE_NORMAL
+    ).forEach { mode ->
+      assertEquals(
+        RingAudioAction.PLAY_FORCE_ALARM_FULL_AND_VIBRATE,
+        RingAudioRoutingPolicy.resolve(
+          respectDeviceMode = false,
+          interruptionFilter = NotificationManager.INTERRUPTION_FILTER_PRIORITY,
+          ringerMode = mode,
+          ringStreamVolume = 0,
+          hasDndAccess = false,
+          alarmStreamVolumeAfterMax = 7
+        )
+      )
+    }
+
+    // Total Silence DND without DND access -> falls back to Media full volume + vibrate
+    assertEquals(
+      RingAudioAction.PLAY_FORCE_MEDIA_FULL_AND_VIBRATE,
+      RingAudioRoutingPolicy.resolve(
+        respectDeviceMode = false,
+        interruptionFilter = NotificationManager.INTERRUPTION_FILTER_NONE,
+        ringerMode = AudioManager.RINGER_MODE_SILENT,
+        ringStreamVolume = 0,
+        hasDndAccess = false,
+        alarmStreamVolumeAfterMax = 7
+      )
+    )
+
+    // Alarm stream blocked at 0 -> falls back to Media full volume + vibrate
+    assertEquals(
+      RingAudioAction.PLAY_FORCE_MEDIA_FULL_AND_VIBRATE,
+      RingAudioRoutingPolicy.resolve(
+        respectDeviceMode = false,
+        interruptionFilter = NotificationManager.INTERRUPTION_FILTER_ALL,
+        ringerMode = AudioManager.RINGER_MODE_SILENT,
+        ringStreamVolume = 0,
+        hasDndAccess = true,
+        alarmStreamVolumeAfterMax = 0
+      )
+    )
+  }
+
+  @Test
+  fun connectByCode_confirmsServerOrRetriesAfterStreamResetOnWriteTimeout() = runBlocking {
+    val bobCode = "CC-xuf6xg4tts8jdaik62jcjs5sci0t"
+    val aliceUid = "alice_uid_1"
+    val bobUid = "bob_uid_2"
+    val connId = "${aliceUid}_${bobUid}"
+    val ts = Timestamp(Date(System.currentTimeMillis() - 10_000L))
+
+    // Case 1: commit succeeded on server right before client timeout -> server probe confirms and succeeds
+    val confirmedGateway = object : ConnectionFirestoreGateway {
+      override suspend fun getUserDoc(uid: String) = RemoteSnapshotData(uid, false)
+      override suspend fun commitEnsureProfileBatch(uid: String, userPayload: Map<String, Any?>?, code: String, codePayload: Map<String, Any?>?) = Unit
+      override suspend fun queryOwnedActiveConnections(uid: String) = emptyList<RemoteSnapshotData>()
+      override suspend fun deleteLegacyTelemetryDoc(uid: String, category: String) = Unit
+      override suspend fun getConnectionCodeDoc(code: String, fromServer: Boolean): RemoteSnapshotData {
+        val committed = connExists
+        return RemoteSnapshotData(
+          id = code,
+          exists = true,
+          data = mapOf(
+            "code" to code,
+            "ownerUid" to bobUid,
+            "ownerName" to "Maaaa",
+            "activeOwnerCount" to if (committed) 1L else 0L,
+            "activeOwnerInitiatorUid" to if (committed) aliceUid else null,
+            "createdAt" to ts
+          )
+        )
+      }
+      var connExists = false
+      override suspend fun getConnectionDoc(connIdArg: String, fromServer: Boolean) =
+        RemoteSnapshotData(
+          id = connIdArg,
+          exists = connExists,
+          data = if (connExists) mapOf("status" to "ACTIVE", "initiatorUid" to aliceUid, "ownerUid" to bobUid, "createdAt" to ts) else emptyMap()
+        )
+      override suspend fun commitConnectBatch(connId: String, connPayload: Map<String, Any?>, code: String, codeUpdates: Map<String, Any?>) {
+        connExists = true
+        delay(600L)
+      }
+      override suspend fun commitSetConnectionStatusBatch(connId: String, connUpdates: Map<String, Any?>, code: String?, codeUpdates: Map<String, Any?>?) = Unit
+      override suspend fun updateConnectionCodeOwnerStatus(code: String, uid: String, activeOwnerCount: Int, activeInitiatorUid: String?) = true
+      override suspend fun hasConnectionOnServer(uid: String, requireActive: Boolean) = false
+      override fun observeUserProfile(uid: String): Flow<UserProfile?> = flowOf(null)
+      override fun observeConnections(uid: String): Flow<List<PartnerConnection>> = flowOf(emptyList())
+    }
+    val repo1 = CopuleConnectRepository(
+      authProvider = { aliceUid },
+      gateway = confirmedGateway,
+      timeouts = FirestoreTimeouts(readTimeoutMs = 400L, writeTimeoutMs = 120L, profileSyncTimeoutMs = 300L)
+    )
+    val res1 = repo1.connectByCode(bobCode, "Maaaa", UserProfile(userId = aliceUid, displayName = "Alice", connectionCode = "CC-alice1234567890"), 0)
+    assertTrue("Expected server confirmation on commit timeout", res1.isSuccess)
+    assertEquals(connId, res1.getOrNull())
+
+    // Case 2: first commit stalled on wedged stream -> resetNetworkStream called -> retry succeeds
+    val attempts = AtomicInteger(0)
+    val resets = AtomicInteger(0)
+    val retryGateway = object : ConnectionFirestoreGateway {
+      override suspend fun getUserDoc(uid: String) = RemoteSnapshotData(uid, false)
+      override suspend fun commitEnsureProfileBatch(uid: String, userPayload: Map<String, Any?>?, code: String, codePayload: Map<String, Any?>?) = Unit
+      override suspend fun queryOwnedActiveConnections(uid: String) = emptyList<RemoteSnapshotData>()
+      override suspend fun deleteLegacyTelemetryDoc(uid: String, category: String) = Unit
+      override suspend fun getConnectionCodeDoc(code: String, fromServer: Boolean) =
+        RemoteSnapshotData(code, true, mapOf("code" to code, "ownerUid" to bobUid, "ownerName" to "Maaaa", "activeOwnerCount" to 0L, "createdAt" to ts))
+      override suspend fun getConnectionDoc(connIdArg: String, fromServer: Boolean) = RemoteSnapshotData(connIdArg, false)
+      override suspend fun commitConnectBatch(connId: String, connPayload: Map<String, Any?>, code: String, codeUpdates: Map<String, Any?>) {
+        if (attempts.incrementAndGet() == 1) {
+          delay(600L)
+        }
+      }
+      override suspend fun resetNetworkStream() {
+        resets.incrementAndGet()
+      }
+      override suspend fun commitSetConnectionStatusBatch(connId: String, connUpdates: Map<String, Any?>, code: String?, codeUpdates: Map<String, Any?>?) = Unit
+      override suspend fun updateConnectionCodeOwnerStatus(code: String, uid: String, activeOwnerCount: Int, activeInitiatorUid: String?) = true
+      override suspend fun hasConnectionOnServer(uid: String, requireActive: Boolean) = false
+      override fun observeUserProfile(uid: String): Flow<UserProfile?> = flowOf(null)
+      override fun observeConnections(uid: String): Flow<List<PartnerConnection>> = flowOf(emptyList())
+    }
+    val repo2 = CopuleConnectRepository(
+      authProvider = { aliceUid },
+      gateway = retryGateway,
+      timeouts = FirestoreTimeouts(readTimeoutMs = 400L, writeTimeoutMs = 120L, profileSyncTimeoutMs = 300L)
+    )
+    val res2 = repo2.connectByCode(bobCode, "Maaaa", UserProfile(userId = aliceUid, displayName = "Alice", connectionCode = "CC-alice1234567890"), 0)
+    assertTrue("Expected retry after stream reset to succeed", res2.isSuccess)
+    assertEquals(1, resets.get())
+    assertEquals(2, attempts.get())
   }
 }

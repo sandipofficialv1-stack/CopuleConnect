@@ -1525,9 +1525,93 @@ test("v3.2.1: Call Detection events (CALL_DETECTED / CALL_ENDED) allow active me
   );
 });
 
+test("v3.5.3: Legacy wallets without accountStatus or balance allow reward claims, avatar merge, and active connection re-pairing", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const createdTs = pastDate(10000);
 
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("wallets").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      balance: 20,
+      createdAt: createdTs,
+      updatedAt: createdTs,
+    });
+    await db.collection("connectionCodes").doc(BOB_CODE).set({
+      code: BOB_CODE,
+      ownerUid: BOB_UID,
+      ownerName: "Snehuu",
+      activeOwnerCount: 1,
+      activeOwnerInitiatorUid: ALICE_UID,
+      createdAt: createdTs,
+      updatedAt: createdTs,
+    });
+    await db.collection("connections").doc(CONN_ID).set({
+      initiatorUid: ALICE_UID,
+      initiatorName: "Alice",
+      ownerUid: BOB_UID,
+      ownerName: "Snehuu",
+      partnerNickname: "Snehuu",
+      ownerPartnerNickname: "",
+      ownerCode: BOB_CODE,
+      memberUids: [ALICE_UID, BOB_UID],
+      status: "ACTIVE",
+      createdAt: createdTs,
+      updatedAt: createdTs,
+    });
+  });
 
+  // Legacy wallet without accountStatus allows owner to set accountStatus='ACTIVE' during reward claim
+  await assertSucceeds(
+    aliceDb.collection("wallets").doc(ALICE_UID).set(
+      {
+        userId: ALICE_UID,
+        balance: 30,
+        accountStatus: "ACTIVE",
+        migratedFromLocal: true,
+        updatedAt: pastDate(),
+      },
+      { merge: true }
+    )
+  );
 
+  // Avatar merge update succeeds on wallet
+  await assertSucceeds(
+    aliceDb.collection("wallets").doc(ALICE_UID).set(
+      {
+        userId: ALICE_UID,
+        balance: 30,
+        avatarBase64: "ZHVtbXlfaW1hZ2VfZGF0YQ==",
+        avatarUpdatedAtMillis: Date.now(),
+        updatedAt: pastDate(),
+      },
+      { merge: true }
+    )
+  );
 
-
-
+  // Re-pairing an already ACTIVE connection with the same initiator succeeds cleanly
+  const batch = aliceDb.batch();
+  batch.set(aliceDb.collection("connections").doc(CONN_ID), {
+    initiatorUid: ALICE_UID,
+    initiatorName: "Alice",
+    ownerUid: BOB_UID,
+    ownerName: "Snehuu",
+    partnerNickname: "Maaaa ❤️",
+    ownerPartnerNickname: "",
+    ownerCode: BOB_CODE,
+    memberUids: [ALICE_UID, BOB_UID],
+    status: "ACTIVE",
+    disconnectRequestStatus: "NONE",
+    disconnectRequestedBy: "",
+    disconnectRequestedAtMillis: 0,
+    disconnectRespondedAtMillis: 0,
+    createdAt: createdTs,
+    updatedAt: pastDate(),
+  });
+  batch.update(aliceDb.collection("connectionCodes").doc(BOB_CODE), {
+    activeOwnerCount: 1,
+    activeOwnerInitiatorUid: ALICE_UID,
+    updatedAt: pastDate(),
+  });
+  await assertSucceeds(batch.commit());
+});

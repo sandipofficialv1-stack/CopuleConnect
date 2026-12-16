@@ -5,13 +5,19 @@ import android.os.Build
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import androidx.core.os.UserManagerCompat
 import com.example.data.CallDetectionEntry
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class CallDetectionNotificationListenerService : NotificationListenerService() {
 
     private val activeNotifCalls = ConcurrentHashMap<String, CallDetectionEntry>()
+    private val answeredIncomingKeys = ConcurrentHashMap.newKeySet<String>()
+    private val lastRecoveryCheckMs = AtomicLong(0L)
     private lateinit var collector: DeviceTelemetryCollector
 
     companion object {
@@ -52,7 +58,36 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
         collector = DeviceTelemetryCollector(applicationContext)
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        ensureSyncServiceRecovered("nls_connected", forceCheck = true)
+    }
+
+    private fun ensureSyncServiceRecovered(reason: String, forceCheck: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val prev = lastRecoveryCheckMs.get()
+        if (!forceCheck && (now - prev) < 60_000L) return
+        if (!lastRecoveryCheckMs.compareAndSet(prev, now)) return
+        try {
+            if (!UserManagerCompat.isUserUnlocked(applicationContext)) return
+            val signedIn = try {
+                Firebase.auth.currentUser != null
+            } catch (_: Throwable) {
+                false
+            }
+            if (!signedIn || PartnerSyncService.isExplicitlyStopped(applicationContext)) return
+            if (!PartnerSyncService.isRunning() || !SyncHealthTracker.isListenersHealthy()) {
+                SyncWatchdogJobService.schedule(applicationContext)
+                SyncWatchdogJobService.scheduleNetworkRecovery(applicationContext)
+                SyncWatchdogJobService.scheduleImmediateRecovery(applicationContext)
+                PartnerSyncService.recoverOrStart(applicationContext, reason)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        ensureSyncServiceRecovered("nls_notification_wakeup")
         if (sbn == null) return
         val pkg = sbn.packageName ?: return
         if (pkg == packageName || pkg == "android" || pkg == "com.android.systemui") return
@@ -72,12 +107,22 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
             .joinToString(" ")
         val lower = combinedText.lowercase(Locale.US)
 
-        val actionTitles = notif.actions?.mapNotNull { it.title?.toString()?.lowercase(Locale.US) }.orEmpty()
+        val actionTitles = notif.actions?.mapNotNull { it.title?.toString()?.lowercase(Locale.US)?.trim() }.orEmpty()
         val hasAnswerAction = actionTitles.any {
             it.contains("answer") || it.contains("accept") || it.contains("pick up") || it.contains("join")
         }
         val hasDeclineAction = actionTitles.any {
             it.contains("decline") || it.contains("reject") || it.contains("dismiss") || it.contains("ignore")
+        }
+        val isCategoryCall = notif.category == Notification.CATEGORY_CALL
+        val hasHangupAction = actionTitles.any {
+            it.contains("hang up") ||
+                it.contains("hangup") ||
+                it.contains("end call") ||
+                it == "end" ||
+                it.contains("cancel call") ||
+                it.contains("disconnect") ||
+                (isCategoryCall && it.contains("cancel"))
         }
         val hasIncomingActions = hasAnswerAction || (hasAnswerAction && hasDeclineAction)
 
@@ -86,15 +131,22 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
             lower.contains("declined") ||
             lower.contains("cancelled") ||
             lower.contains("canceled") ||
-            lower.contains("voicemail")
+            lower.contains("voicemail") ||
+            lower.contains("no answer") ||
+            lower.contains("did not answer") ||
+            lower.contains("didn't answer") ||
+            lower.contains("busy")
 
         val isOngoingCall = lower.contains("ongoing call") ||
             lower.contains("in call") ||
             lower.contains("call in progress") ||
             lower.contains("tap to return") ||
-            lower.contains("return to call")
+            lower.contains("return to call") ||
+            lower.contains("ongoing voice call") ||
+            lower.contains("ongoing video call")
 
         if (isMissedOrEnded && !hasAnswerAction) {
+            answeredIncomingKeys.remove(sbn.key)
             val prev = activeNotifCalls.remove(sbn.key)
             if (prev != null) {
                 CallDetectionEventBus.emit(
@@ -104,7 +156,23 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
             return
         }
 
+        // If an active INCOMING call notification drops its Answer action (user answered it), end ringing vibration without triggering Outgoing
+        val existingForKey = activeNotifCalls[sbn.key]
+        if (existingForKey != null && existingForKey.direction == "INCOMING" && !hasAnswerAction && (hasHangupAction || isOngoingCall)) {
+            answeredIncomingKeys.add(sbn.key)
+            activeNotifCalls.remove(sbn.key)
+            CallDetectionEventBus.emit(
+                existingForKey.copy(status = "ENDED", timestampMillis = System.currentTimeMillis())
+            )
+            return
+        }
+
+        if (answeredIncomingKeys.contains(sbn.key)) {
+            return
+        }
+
         if (isOngoingCall && !hasAnswerAction) {
+            // Keep existing active outgoing call alive until call ends; ignore 1-second timer updates
             return
         }
 
@@ -116,18 +184,41 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
             pkg.contains("telegram", ignoreCase = true) ||
             pkg.contains("messenger", ignoreCase = true)
 
-        val isCategoryCall = notif.category == Notification.CATEGORY_CALL
-        val hasCallKeywords = lower.contains("incoming") ||
-            lower.contains("is calling") ||
-            lower.contains("calling...") ||
+        val isCallStyleIncoming = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            extras.getInt("android.callType", 0) == Notification.CallStyle.CALL_TYPE_INCOMING
+        } else {
+            false
+        }
+        val isCallStyleOngoing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            extras.getInt("android.callType", 0) == Notification.CallStyle.CALL_TYPE_ONGOING
+        } else {
+            false
+        }
+
+        val hasIncomingKeywords = lower.contains("incoming") ||
+            lower.contains("is calling")
+
+        val hasGenericCallKeywords = lower.contains("calling...") ||
             lower.contains("ringing") ||
             lower.contains("voice call") ||
             lower.contains("video call") ||
             lower.contains("audio call")
 
+        val hasOutgoingKeywords = lower.contains("outgoing") ||
+            lower.contains("dialing") ||
+            lower.contains("dialling") ||
+            lower.contains("calling...") ||
+            lower.contains("calling ") ||
+            lower.startsWith("calling") ||
+            lower.contains("ringing") ||
+            lower.contains("waiting for")
+
+        val isOngoingFlag = (notif.flags and Notification.FLAG_ONGOING_EVENT) != 0
+
         val isIncomingCall = when {
-            isCategoryCall && (hasIncomingActions || notif.fullScreenIntent != null || hasCallKeywords) -> true
-            isKnownPkg && (hasIncomingActions || (hasCallKeywords && notif.fullScreenIntent != null)) -> true
+            isCallStyleIncoming -> true
+            isCategoryCall && (hasIncomingActions || (!hasHangupAction && notif.fullScreenIntent != null) || hasIncomingKeywords) -> true
+            isKnownPkg && (hasIncomingActions || (!hasHangupAction && (hasIncomingKeywords || (hasGenericCallKeywords && notif.fullScreenIntent != null)))) -> true
             isKnownPkg && (lower.contains("incoming call") ||
                 lower.contains("incoming voice") ||
                 lower.contains("incoming video") ||
@@ -136,8 +227,15 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
             else -> false
         }
 
-        if (!isIncomingCall) return
+        val isOutgoingCall = !isIncomingCall &&
+            !hasAnswerAction &&
+            !isOngoingCall &&
+            (isCategoryCall || isCallStyleOngoing || (isKnownPkg && (isOngoingFlag || hasHangupAction))) &&
+            (hasHangupAction || hasOutgoingKeywords || isCallStyleOngoing)
 
+        if (!isIncomingCall && !isOutgoingCall) return
+
+        val direction = if (isOutgoingCall) "OUTGOING" else "INCOMING"
         val platform = resolvePlatformName(pkg)
         val rawCandidate = extractCallerName(
             title = title.ifBlank { bigTitle },
@@ -152,22 +250,32 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
             collector.resolveContactNameForNumber(extractedNumber)
         } else ""
 
+        val defaultCallerLabel = if (direction == "OUTGOING") "Outgoing Call" else "Unknown Caller"
         val finalCallerName = when {
             resolvedNameFromContacts.isNotBlank() -> resolvedNameFromContacts
             rawCandidate.isNotBlank() -> rawCandidate
             extractedNumber.isNotBlank() -> extractedNumber
-            else -> "Unknown Caller"
+            else -> defaultCallerLabel
         }
 
         val finalNumber = when {
             extractedNumber.isNotBlank() -> extractedNumber
-            finalCallerName != "Unknown Caller" -> {
+            finalCallerName != defaultCallerLabel -> {
                 collector.resolvePhoneNumberForContactName(finalCallerName).ifBlank { "App Call ($platform)" }
             }
             else -> "App Call ($platform)"
         }
 
-        val callId = activeNotifCalls[sbn.key]?.callId
+        // Ignore duration timer updates on an already-tracked call unless name/number meaningfully improved
+        if (existingForKey != null &&
+            existingForKey.direction == direction &&
+            existingForKey.callerName == finalCallerName.take(80) &&
+            existingForKey.phoneNumber == finalNumber.take(40)
+        ) {
+            return
+        }
+
+        val callId = existingForKey?.callId
             ?: "notif_${pkg.hashCode().toUInt().toString(16)}_${System.currentTimeMillis()}"
 
         val entry = CallDetectionEntry(
@@ -176,7 +284,8 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
             phoneNumber = finalNumber.take(40),
             platform = platform.take(40),
             status = "RINGING",
-            timestampMillis = System.currentTimeMillis()
+            timestampMillis = System.currentTimeMillis(),
+            direction = direction
         )
         activeNotifCalls[sbn.key] = entry
         CallDetectionEventBus.emit(entry)
@@ -184,6 +293,7 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
+        answeredIncomingKeys.remove(sbn.key)
         val prev = activeNotifCalls.remove(sbn.key) ?: return
         CallDetectionEventBus.emit(
             prev.copy(status = "ENDED", timestampMillis = System.currentTimeMillis())
@@ -231,10 +341,17 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
             if (cleaned.isNotBlank() &&
                 !cleaned.equals(platform, ignoreCase = true) &&
                 !cleaned.equals("incoming call", ignoreCase = true) &&
+                !cleaned.equals("outgoing call", ignoreCase = true) &&
                 !cleaned.equals("incoming voice call", ignoreCase = true) &&
+                !cleaned.equals("outgoing voice call", ignoreCase = true) &&
                 !cleaned.equals("incoming video call", ignoreCase = true) &&
+                !cleaned.equals("outgoing video call", ignoreCase = true) &&
                 !cleaned.equals("voice call", ignoreCase = true) &&
-                !cleaned.equals("video call", ignoreCase = true)
+                !cleaned.equals("video call", ignoreCase = true) &&
+                !cleaned.equals("calling", ignoreCase = true) &&
+                !cleaned.equals("dialing", ignoreCase = true) &&
+                !cleaned.equals("dialling", ignoreCase = true) &&
+                !cleaned.equals("ringing", ignoreCase = true)
             ) {
                 return cleaned
             }
@@ -245,9 +362,10 @@ class CallDetectionNotificationListenerService : NotificationListenerService() {
     private fun cleanCallerString(raw: String, platform: String): String {
         return raw
             .replace(Regex("""(?i)\s+is\s+(calling|video calling|voice calling).*"""), "")
-            .replace(Regex("""(?i)^(incoming\s+(voice|video|audio)?\s*call\s*(from|:|-)?\s*)"""), "")
-            .replace(Regex("""(?i)\s*(incoming\s+)?(voice|video|audio)\s+call$"""), "")
+            .replace(Regex("""(?i)^((incoming|outgoing)\s+(voice|video|audio)?\s*call\s*(from|to|:|-)?\s*)"""), "")
+            .replace(Regex("""(?i)^(calling|dialing|dialling)\s+(to\s+)?"""), "")
+            .replace(Regex("""(?i)\s*((incoming|outgoing)\s+)?(voice|video|audio)\s+call$"""), "")
             .replace(platform, "", ignoreCase = true)
-            .trim(' ', '-', ':', '•', '|')
+            .trim(' ', '-', ':', '•', '|', '.')
     }
 }

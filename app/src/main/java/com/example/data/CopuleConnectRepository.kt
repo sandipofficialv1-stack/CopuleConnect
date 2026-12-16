@@ -5,8 +5,15 @@ import android.util.Log
 import com.example.BuildConfig
 import com.example.R
 import com.example.device.AppForegroundTracker
+import com.example.device.ClockOffsetEstimator
 import com.example.device.HeartbeatSnapshot
 import com.example.device.LivePresenceSnapshot
+import com.example.device.SyncBackoffPolicy
+import com.example.device.SyncComponent
+import com.example.device.SyncDiagnosticLog
+import com.example.device.SyncEventType
+import com.example.device.SyncHealthTracker
+import com.example.device.SyncReconnectBus
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -19,13 +26,17 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -61,9 +72,9 @@ object ConnectionLog {
 }
 
 data class FirestoreTimeouts(
-    val readTimeoutMs: Long = 10_000L,
-    val writeTimeoutMs: Long = 12_000L,
-    val profileSyncTimeoutMs: Long = 10_000L
+    val readTimeoutMs: Long = 15_000L,
+    val writeTimeoutMs: Long = 25_000L,
+    val profileSyncTimeoutMs: Long = 15_000L
 )
 
 internal class ConnectionOperationTimeoutException(
@@ -114,6 +125,7 @@ internal interface ConnectionFirestoreGateway {
         activeInitiatorUid: String?
     ): Boolean
     suspend fun hasConnectionOnServer(uid: String, requireActive: Boolean): Boolean
+    suspend fun resetNetworkStream() {}
     fun observeUserProfile(uid: String): Flow<UserProfile?>
     fun observeConnections(uid: String): Flow<List<PartnerConnection>>
 }
@@ -242,13 +254,25 @@ private class FirebaseConnectionFirestoreGateway(
         if (!snap.exists() || snap.getString("ownerUid") != uid) return false
         val cleanName = snap.getString("ownerName")?.takeIf { it.isNotBlank() } ?: "Partner"
         val existingCreated = snap.getTimestamp("createdAt")
+        val normalizedCount = activeOwnerCount.coerceAtLeast(0)
+        val existingCount = (snap.getLong("activeOwnerCount") ?: -1L).toInt()
+        val existingInitiator = snap.getString("activeOwnerInitiatorUid")?.takeIf { it.isNotBlank() }
+        val targetInitiator = activeInitiatorUid?.takeIf { it.isNotBlank() }
+        if (existingCreated != null &&
+            snap.getString("code") == code &&
+            snap.getString("ownerName") == cleanName &&
+            existingCount == normalizedCount &&
+            existingInitiator == targetInitiator
+        ) {
+            return true
+        }
         codeRef.set(
             hashMapOf<String, Any?>(
                 "code" to code,
                 "ownerUid" to uid,
                 "ownerName" to cleanName,
-                "activeOwnerCount" to activeOwnerCount.coerceAtLeast(0),
-                "activeOwnerInitiatorUid" to activeInitiatorUid,
+                "activeOwnerCount" to normalizedCount,
+                "activeOwnerInitiatorUid" to targetInitiator,
                 "createdAt" to (existingCreated ?: FieldValue.serverTimestamp()),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -268,43 +292,104 @@ private class FirebaseConnectionFirestoreGateway(
         }
     }
 
-    override fun observeUserProfile(uid: String): Flow<UserProfile?> = flow {
-        val path = "users/$uid"
-        emitAll(
-            db.collection("users").document(uid)
-                .snapshots()
-                .map { it.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE) }
-                .catch { error ->
-                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fe == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        errorHandler(fe ?: error, OperationType.GET, path)
-                    }
-                    throw error
+    override suspend fun resetNetworkStream() {
+        withTimeoutOrNull(3_000L) {
+            try {
+                auth.currentUser?.getIdToken(false)?.await()
+            } catch (_: Throwable) {
+            }
+            try {
+                db.disableNetwork().await()
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    db.enableNetwork().await()
+                } catch (_: Throwable) {
                 }
-        )
+            }
+        }
     }
 
-    override fun observeConnections(uid: String): Flow<List<PartnerConnection>> = flow {
-        val path = "connections"
-        emitAll(
-            db.collection(path)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun observeUserProfile(uid: String): Flow<UserProfile?> = SyncReconnectBus.reconnectGeneration
+        .flatMapLatest {
+            db.collection("users").document(uid)
+                .snapshots()
+                .map { snap ->
+                    if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()) {
+                        SyncHealthTracker.markServerSuccess()
+                    }
+                    snap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .retryWhen { error, attempt ->
+                    if (error is CancellationException) throw error
+                    if (auth.currentUser?.uid != uid) return@retryWhen false
+                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                    val codeName = fe?.code?.name ?: error::class.java.simpleName
+                    val category = SyncDiagnosticLog.classifyThrowable(fe ?: error)
+                    SyncHealthTracker.markStreamFailure(healthy = false, errorCategory = category)
+                    SyncDiagnosticLog.record(
+                        component = SyncComponent.FIRESTORE,
+                        eventType = SyncEventType.FIRESTORE_LISTENER_ERROR,
+                        success = false,
+                        errorCategory = category,
+                        retryCount = attempt.toInt(),
+                        stage = "users/$uid",
+                        detail = codeName
+                    )
+                    ConnectionLog.w("STREAM_RETRY path=users/$uid attempt=$attempt code=$codeName")
+                    errorHandler(fe ?: error, OperationType.GET, "users/$uid")
+                    delay(SyncBackoffPolicy.computeDelayMs(attempt.toInt()))
+                    auth.currentUser?.uid == uid
+                }
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    override fun observeConnections(uid: String): Flow<List<PartnerConnection>> = SyncReconnectBus.reconnectGeneration
+        .flatMapLatest {
+            var loggedConnected = false
+            db.collection("connections")
                 .whereArrayContains("memberUids", uid)
                 .snapshots()
                 .map { snap ->
+                    if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()) {
+                        SyncHealthTracker.markServerSuccess()
+                        if (!loggedConnected) {
+                            loggedConnected = true
+                            SyncDiagnosticLog.record(
+                                component = SyncComponent.FIRESTORE,
+                                eventType = SyncEventType.FIRESTORE_LISTENER_CONNECTED,
+                                success = true,
+                                stage = "connections",
+                                detail = "docs=${snap.size()}"
+                            )
+                        }
+                    }
                     snap.toObjects(PartnerConnection::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedByDescending { it.updatedAt ?: Timestamp(0, 0) }
                 }
-                .catch { error ->
+                .retryWhen { error, attempt ->
+                    if (error is CancellationException) throw error
+                    if (auth.currentUser?.uid != uid) return@retryWhen false
                     val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fe == null && error is CancellationException) throw error
-                    if (auth.currentUser?.uid == uid) {
-                        errorHandler(fe ?: error, OperationType.LIST, path)
-                    }
-                    throw error
+                    val codeName = fe?.code?.name ?: error::class.java.simpleName
+                    val category = SyncDiagnosticLog.classifyThrowable(fe ?: error)
+                    SyncHealthTracker.markStreamFailure(healthy = false, errorCategory = category)
+                    SyncDiagnosticLog.record(
+                        component = SyncComponent.FIRESTORE,
+                        eventType = SyncEventType.FIRESTORE_LISTENER_ERROR,
+                        success = false,
+                        errorCategory = category,
+                        retryCount = attempt.toInt(),
+                        stage = "connections",
+                        detail = codeName
+                    )
+                    ConnectionLog.w("STREAM_RETRY path=connections attempt=$attempt code=$codeName")
+                    errorHandler(fe ?: error, OperationType.LIST, "connections")
+                    delay(SyncBackoffPolicy.computeDelayMs(attempt.toInt()))
+                    auth.currentUser?.uid == uid
                 }
-        )
-    }
+        }
 }
 
 class CopuleConnectRepository private constructor(
@@ -704,7 +789,8 @@ class CopuleConnectRepository private constructor(
             batteryCharging = heartbeat.batteryCharging,
             screenOn = heartbeat.screenOn,
             networkStatus = heartbeat.networkStatus.ifBlank { "Connected" },
-            onlineStatus = "ONLINE",
+            onlineStatus = if (heartbeat.networkStatus.equals("Connected", ignoreCase = true)) "ONLINE" else "OFFLINE",
+            hasValidatedInternet = heartbeat.hasValidatedInternet,
             foregroundAppName = heartbeat.foregroundAppName.ifBlank { "CopuleConnect" },
             totalScreenTimeMinutes = heartbeat.totalScreenTimeMinutes,
             usedAppsCount = heartbeat.usedAppsCount,
@@ -1014,33 +1100,79 @@ class CopuleConnectRepository private constructor(
                 codeUpdates["ownerName"] = ownerName
             }
 
-            withBoundedTimeout(
-                timeoutMs = timeouts.writeTimeoutMs,
-                stage = "CONNECTION_BATCH_COMMIT",
-                timeoutMessage = "Connection timeout. Could not confirm connection with server—please check your internet connection and try again."
-            ) {
-                gateway.commitConnectBatch(
-                    connId = connId,
-                    connPayload = connPayload,
-                    code = canonicalCode,
-                    codeUpdates = codeUpdates
-                )
+            try {
+                withBoundedTimeout(
+                    timeoutMs = timeouts.writeTimeoutMs,
+                    stage = "CONNECTION_BATCH_COMMIT",
+                    timeoutMessage = "Connection timeout. Could not confirm connection with server—please check your internet connection and try again."
+                ) {
+                    gateway.commitConnectBatch(
+                        connId = connId,
+                        connPayload = connPayload,
+                        code = canonicalCode,
+                        codeUpdates = codeUpdates
+                    )
+                }
+            } catch (timeoutErr: ConnectionOperationTimeoutException) {
+                ConnectionLog.w("CONNECTION_BATCH_TIMEOUT_PROBING_SERVER connId=$connId")
+                val serverConn = withTimeoutOrNull(timeouts.readTimeoutMs) {
+                    runCatching { gateway.getConnectionDoc(connId, fromServer = true) }.getOrNull()
+                }
+                val serverCode = withTimeoutOrNull(timeouts.readTimeoutMs) {
+                    runCatching { gateway.getConnectionCodeDoc(canonicalCode, fromServer = true) }.getOrNull()
+                }
+                val serverCodeLockUid = serverCode?.getString("activeOwnerInitiatorUid")?.takeIf { it.isNotBlank() }
+                val serverCodeLockCount = (serverCode?.getLong("activeOwnerCount") ?: 0L).toInt()
+                if (serverConn?.exists == true &&
+                    serverConn.getString("status") == "ACTIVE" &&
+                    serverCodeLockUid == uid
+                ) {
+                    ConnectionLog.d("CONNECTION_BATCH_CONFIRMED_ON_SERVER_AFTER_TIMEOUT")
+                    return Result.success(connId)
+                }
+                if (!serverCodeLockUid.isNullOrBlank() && serverCodeLockUid != uid && serverCodeLockCount >= 1) {
+                    return Result.failure(
+                        IllegalStateException(
+                            "Already connected to another user. This partner's code is locked until they disconnect."
+                        )
+                    )
+                }
+                ConnectionLog.w("CONNECTION_BATCH_RESETTING_STREAM_AND_RETRYING")
+                gateway.resetNetworkStream()
+                try {
+                    withBoundedTimeout(
+                        timeoutMs = timeouts.writeTimeoutMs,
+                        stage = "CONNECTION_BATCH_COMMIT",
+                        timeoutMessage = "Connection timeout. Could not confirm connection with server—please check your internet connection and try again."
+                    ) {
+                        gateway.commitConnectBatch(
+                            connId = connId,
+                            connPayload = connPayload,
+                            code = canonicalCode,
+                            codeUpdates = codeUpdates
+                        )
+                    }
+                } catch (retryTimeout: ConnectionOperationTimeoutException) {
+                    val postRetryConn = withTimeoutOrNull(timeouts.readTimeoutMs) {
+                        runCatching { gateway.getConnectionDoc(connId, fromServer = true) }.getOrNull()
+                    }
+                    val postRetryCode = withTimeoutOrNull(timeouts.readTimeoutMs) {
+                        runCatching { gateway.getConnectionCodeDoc(canonicalCode, fromServer = true) }.getOrNull()
+                    }
+                    if (postRetryConn?.exists == true &&
+                        postRetryConn.getString("status") == "ACTIVE" &&
+                        postRetryCode?.getString("activeOwnerInitiatorUid") == uid
+                    ) {
+                        ConnectionLog.d("CONNECTION_BATCH_CONFIRMED_ON_SERVER_AFTER_RETRY_TIMEOUT")
+                        return Result.success(connId)
+                    }
+                    throw retryTimeout
+                }
             }
             ConnectionLog.d("CONNECTION_BATCH_COMMITTED")
             Result.success(connId)
         } catch (e: CancellationException) {
-            if (e is TimeoutCancellationException) {
-                val err = ConnectionOperationTimeoutException(
-                    stage,
-                    "Connection timeout. Please check your internet connection and try again.",
-                    e
-                )
-                ConnectionLog.e("CONNECTION_FAILED stage=$stage firebaseCode=TIMEOUT", err)
-                errorReporter(err, OperationType.WRITE, "connections/$activeCode")
-                Result.failure(err)
-            } else {
-                throw e
-            }
+            throw e
         } catch (e: Exception) {
             val (codeName, mapped) = mapConnectionFailure(
                 error = e,
@@ -1535,6 +1667,9 @@ class CopuleConnectRepository private constructor(
                             runCatching { updateConnectionCodeOwnerStatus(conn.ownerCode, 0, null) }
                         }
                     }
+                    runCatching {
+                        deletePresenceRelay(conn.id, uid)
+                    }
                 }
             } catch (_: Exception) {
             }
@@ -1543,6 +1678,7 @@ class CopuleConnectRepository private constructor(
 
     // --- Ephemeral Relay Channel (Live Presence & On-Demand Telemetry) ---
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun observeRelayPackets(connectionId: String, userId: String): Flow<List<RelayPacket>> = flow {
         val uid = authProvider()
         val firestore = db
@@ -1552,29 +1688,176 @@ class CopuleConnectRepository private constructor(
         }
         val path = "connections/$connectionId/relay"
         emitAll(
-            firestore.collection("connections").document(connectionId).collection("relay")
-                .whereArrayContains("memberUids", uid)
-                .snapshots()
-                .map { snap ->
-                    if (!snap.metadata.hasPendingWrites() && !snap.metadata.isFromCache) {
-                        val newestServerMs = snap.documents.mapNotNull { doc ->
-                            doc.getTimestamp("updatedAt")?.toDate()?.time
-                        }.maxOrNull()
-                        if (newestServerMs != null && newestServerMs > 0L) {
-                            LivePartnerStateHub.updateServerClockOffset(newestServerMs)
+            SyncReconnectBus.reconnectGeneration.flatMapLatest {
+                var streamConnectedLogged = false
+                firestore.collection("connections").document(connectionId).collection("relay")
+                    .whereArrayContains("memberUids", uid)
+                    .snapshots()
+                    .map { snap ->
+                        val fromCache = snap.metadata.isFromCache
+                        if (!snap.metadata.hasPendingWrites() && !fromCache) {
+                            SyncHealthTracker.markServerSuccess()
+                            SyncHealthTracker.markRelayActivity()
+                            if (!streamConnectedLogged) {
+                                streamConnectedLogged = true
+                                SyncDiagnosticLog.record(
+                                    component = SyncComponent.RELAY,
+                                    eventType = SyncEventType.RELAY_CONNECTED,
+                                    success = true,
+                                    stage = path,
+                                    detail = "packets=${snap.size()}"
+                                )
+                            }
                         }
+                        snap.toObjects(RelayPacket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .map { pkt -> if (fromCache) pkt.copy(fromCache = true) else pkt }
                     }
-                    snap.toObjects(RelayPacket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                }
-                .catch { error ->
-                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fe == null && error is CancellationException) throw error
-                    if (authProvider() == uid) {
+                    .retryWhen { error, attempt ->
+                        if (error is CancellationException) throw error
+                        if (authProvider() != uid) return@retryWhen false
+                        val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                        val codeName = fe?.code?.name ?: error::class.java.simpleName
+                        val category = SyncDiagnosticLog.classifyThrowable(fe ?: error)
+                        SyncHealthTracker.markStreamFailure(healthy = false, errorCategory = category)
+                        SyncDiagnosticLog.record(
+                            component = SyncComponent.RELAY,
+                            eventType = SyncEventType.FIRESTORE_LISTENER_ERROR,
+                            success = false,
+                            errorCategory = category,
+                            retryCount = attempt.toInt(),
+                            stage = path,
+                            detail = codeName
+                        )
+                        ConnectionLog.w("STREAM_RETRY path=$path attempt=$attempt code=$codeName")
                         errorReporter(fe ?: error, OperationType.LIST, path)
+                        delay(SyncBackoffPolicy.computeDelayMs(attempt.toInt()))
+                        authProvider() == uid
                     }
-                    emit(emptyList())
-                }
+            }
         )
+    }
+
+    /**
+     * Measures true server clock offset using a bounded Source.SERVER read right after a fast
+     * presence write so old/cached packets in Firestore never corrupt presence age calculations.
+     */
+    suspend fun measureServerClockOffsetFromPresenceDoc(
+        connectionId: String,
+        senderUid: String,
+        writeStartMs: Long
+    ): Long? {
+        if (connectionId.isBlank() || senderUid.isBlank() || writeStartMs <= 0L) return null
+        val firestore = db ?: return null
+        return try {
+            val snap = withTimeoutOrNull(6_000L) {
+                firestore.collection("connections").document(connectionId)
+                    .collection("relay").document("presence_$senderUid")
+                    .get(Source.SERVER)
+                    .await()
+            } ?: return null
+            val roundTripEndMs = System.currentTimeMillis()
+            val serverTsMs = snap.getTimestamp("updatedAt")?.toDate()?.time ?: return null
+            val offset = ClockOffsetEstimator.estimateFromRoundTrip(
+                writeStartMs = writeStartMs,
+                roundTripEndMs = roundTripEndMs,
+                serverTimestampMs = serverTsMs
+            ) ?: return null
+            val localMidpoint = writeStartMs + ((roundTripEndMs - writeStartMs) / 2L)
+            LivePartnerStateHub.updateServerClockOffset(
+                serverTimeMs = serverTsMs,
+                localNowMs = localMidpoint
+            )
+            SyncHealthTracker.markServerSuccess(roundTripEndMs)
+            SyncDiagnosticLog.record(
+                component = SyncComponent.FIRESTORE,
+                eventType = SyncEventType.CLOCK_OFFSET_MEASURED,
+                success = true,
+                stage = "presence_rtt",
+                detail = "offsetMs=$offset rttMs=${roundTripEndMs - writeStartMs}"
+            )
+            offset
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) null else throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun fetchConnectionsOnce(uid: String): List<PartnerConnection> {
+        val firestore = db ?: return emptyList()
+        return try {
+            val serverSnap = withTimeoutOrNull(8_000L) {
+                firestore.collection("connections")
+                    .whereArrayContains("memberUids", uid)
+                    .get(Source.SERVER)
+                    .await()
+            }
+            val snap = serverSnap ?: withTimeoutOrNull(4_000L) {
+                firestore.collection("connections")
+                    .whereArrayContains("memberUids", uid)
+                    .get(Source.DEFAULT)
+                    .await()
+            } ?: return emptyList()
+            if (!snap.metadata.isFromCache) {
+                SyncHealthTracker.markServerSuccess()
+            }
+            snap.toObjects(PartnerConnection::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .sortedByDescending { it.updatedAt ?: Timestamp(0, 0) }
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) emptyList() else throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun fetchRelayPacketsOnce(connectionId: String, uid: String): List<RelayPacket> {
+        if (connectionId.isBlank() || uid.isBlank()) return emptyList()
+        val firestore = db ?: return emptyList()
+        return try {
+            val snap = withTimeoutOrNull(8_000L) {
+                firestore.collection("connections").document(connectionId)
+                    .collection("relay")
+                    .whereArrayContains("memberUids", uid)
+                    .get(Source.SERVER)
+                    .await()
+            } ?: return emptyList()
+            val fromCache = snap.metadata.isFromCache
+            if (!fromCache) {
+                SyncHealthTracker.markServerSuccess()
+                SyncHealthTracker.markRelayActivity()
+            }
+            snap.toObjects(RelayPacket::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .map { pkt -> if (fromCache) pkt.copy(fromCache = true) else pkt }
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) emptyList() else throw e
+        } catch (e: Exception) {
+            SyncHealthTracker.markSyncFailure(SyncDiagnosticLog.classifyThrowable(e))
+            emptyList()
+        }
+    }
+
+    suspend fun fetchEventsOnce(connectionId: String, uid: String): List<PartnerEvent> {
+        if (connectionId.isBlank() || uid.isBlank()) return emptyList()
+        val firestore = db ?: return emptyList()
+        return try {
+            val snap = withTimeoutOrNull(8_000L) {
+                firestore.collection("connections").document(connectionId)
+                    .collection("events")
+                    .whereArrayContains("memberUids", uid)
+                    .get(Source.SERVER)
+                    .await()
+            } ?: return emptyList()
+            if (!snap.metadata.isFromCache) {
+                SyncHealthTracker.markServerSuccess()
+                SyncHealthTracker.markRelayActivity()
+            }
+            snap.toObjects(PartnerEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) emptyList() else throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     suspend fun sendPresenceRelay(
@@ -1587,7 +1870,16 @@ class CopuleConnectRepository private constructor(
         usedAppsCount: Int,
         permissionsMap: Map<String, Boolean>,
         rewards: LocalRewardsState,
-        displayName: String = ""
+        displayName: String = "",
+        onlineStatus: String? = null,
+        serviceHealthy: Boolean = true,
+        heartbeatSeq: Long = SyncHealthTracker.nextHeartbeatSeq(),
+        sessionId: String = SyncHealthTracker.currentSessionId,
+        deviceId: String = "",
+        lastServerSyncMs: Long = SyncHealthTracker.getLastServerAckMs(),
+        networkReachability: String = "",
+        lastForegroundAppSyncMillis: Long = System.currentTimeMillis(),
+        lastDeviceTelemetrySyncMillis: Long = SyncHealthTracker.getLastTelemetrySyncedMs()
     ): Result<Unit> {
         if (FirestoreQuotaGuard.isWriteCoolingDown()) {
             return Result.failure(IllegalStateException("Database quota cooldown active."))
@@ -1596,6 +1888,7 @@ class CopuleConnectRepository private constructor(
             val uid = requireUserId()
             val targetUid = connection.partnerUidFor(uid)
             if (targetUid.isBlank() || targetUid == uid) return Result.success(Unit)
+            val nowMs = System.currentTimeMillis()
             val json = RelayJsonCodec.encodePresence(
                 presence = presence,
                 deviceName = deviceName,
@@ -1605,33 +1898,55 @@ class CopuleConnectRepository private constructor(
                 usedAppsCount = usedAppsCount,
                 permissionsMap = permissionsMap,
                 rewards = rewards,
-                displayName = displayName
+                displayName = displayName,
+                nowMs = nowMs,
+                onlineStatus = onlineStatus,
+                serviceHealthy = serviceHealthy,
+                heartbeatSeq = heartbeatSeq,
+                sessionId = sessionId,
+                deviceId = deviceId,
+                lastServerSyncMs = lastServerSyncMs,
+                networkReachability = networkReachability,
+                lastForegroundAppSyncMillis = lastForegroundAppSyncMillis,
+                lastDeviceTelemetrySyncMillis = lastDeviceTelemetrySyncMillis
             )
             val firestore = requireFirestore()
             val ref = firestore.collection("connections").document(connection.id)
                 .collection("relay").document("presence_$uid")
-            ref.set(
-                mapOf(
-                    "connectionId" to connection.id,
-                    "senderId" to uid,
-                    "targetUid" to targetUid,
-                    "memberUids" to connection.memberUids,
-                    "packetType" to "PRESENCE",
-                    "category" to "presence",
-                    "batchId" to "presence_$uid",
-                    "chunkIndex" to 0,
-                    "totalChunks" to 1,
-                    "payloadJson" to json,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            withBoundedTimeout(
+                timeoutMs = 8_500L,
+                stage = "PRESENCE_WRITE",
+                timeoutMessage = "Presence heartbeat write timed out."
+            ) {
+                ref.set(
+                    mapOf(
+                        "connectionId" to connection.id,
+                        "senderId" to uid,
+                        "targetUid" to targetUid,
+                        "memberUids" to connection.memberUids,
+                        "packetType" to "PRESENCE",
+                        "category" to "presence",
+                        "batchId" to "presence_$uid",
+                        "chunkIndex" to 0,
+                        "totalChunks" to 1,
+                        "payloadJson" to json,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
             FirestoreQuotaGuard.clearCooldown()
+            SyncHealthTracker.markServerSuccess()
+            SyncHealthTracker.markForegroundAppSynced()
             Result.success(Unit)
+        } catch (e: ConnectionOperationTimeoutException) {
+            SyncHealthTracker.markSyncFailure("TIMEOUT")
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             FirestoreQuotaGuard.recordErrorIfQuotaExceeded(e)
+            SyncHealthTracker.markSyncFailure(SyncDiagnosticLog.classifyThrowable(e))
             Result.failure(e)
         }
     }
@@ -1648,26 +1963,37 @@ class CopuleConnectRepository private constructor(
             if (targetUid.isBlank() || targetUid == uid) return Result.success(Unit)
             val ref = firestore.collection("connections").document(connection.id)
                 .collection("relay").document("req_${uid}_$category")
-            ref.set(
-                mapOf(
-                    "connectionId" to connection.id,
-                    "senderId" to uid,
-                    "targetUid" to targetUid,
-                    "memberUids" to connection.memberUids,
-                    "packetType" to "REQ_TELEMETRY",
-                    "category" to category,
-                    "batchId" to "req_${System.currentTimeMillis()}",
-                    "chunkIndex" to 0,
-                    "totalChunks" to 1,
-                    "payloadJson" to "{}",
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "REQ_TELEMETRY",
+                timeoutMessage = "Telemetry request write timed out."
+            ) {
+                ref.set(
+                    mapOf(
+                        "connectionId" to connection.id,
+                        "senderId" to uid,
+                        "targetUid" to targetUid,
+                        "memberUids" to connection.memberUids,
+                        "packetType" to "REQ_TELEMETRY",
+                        "category" to category,
+                        "batchId" to "req_${System.currentTimeMillis()}",
+                        "chunkIndex" to 0,
+                        "totalChunks" to 1,
+                        "payloadJson" to "{}",
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            SyncHealthTracker.markServerSuccess()
             Result.success(Unit)
+        } catch (e: ConnectionOperationTimeoutException) {
+            SyncHealthTracker.markSyncFailure("TIMEOUT")
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            SyncHealthTracker.markSyncFailure(SyncDiagnosticLog.classifyThrowable(e))
             Result.failure(e)
         }
     }
@@ -1695,29 +2021,44 @@ class CopuleConnectRepository private constructor(
                 } else {
                     "resp_${uid}_${batchId}_$idx"
                 }
-                relayCol.document(docId).set(
-                    mapOf(
-                        "connectionId" to connection.id,
-                        "senderId" to uid,
-                        "targetUid" to targetUid,
-                        "memberUids" to connection.memberUids,
-                        "packetType" to "RESP_TELEMETRY",
-                        "category" to category,
-                        "batchId" to batchId,
-                        "chunkIndex" to idx,
-                        "totalChunks" to chunks.size,
-                        "payloadJson" to chunk,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+                withBoundedTimeout(
+                    timeoutMs = timeouts.writeTimeoutMs,
+                    stage = "RESP_TELEMETRY_$category",
+                    timeoutMessage = "Telemetry response upload timed out."
+                ) {
+                    relayCol.document(docId).set(
+                        mapOf(
+                            "connectionId" to connection.id,
+                            "senderId" to uid,
+                            "targetUid" to targetUid,
+                            "memberUids" to connection.memberUids,
+                            "packetType" to "RESP_TELEMETRY",
+                            "category" to category,
+                            "batchId" to batchId,
+                            "chunkIndex" to idx,
+                            "totalChunks" to chunks.size,
+                            "payloadJson" to chunk,
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
             }
             FirestoreQuotaGuard.clearCooldown()
+            SyncHealthTracker.markServerSuccess()
+            SyncHealthTracker.markTelemetrySynced()
+            if (category == "usage" || category == "all") {
+                SyncHealthTracker.markForegroundAppSynced()
+            }
             Result.success(Unit)
+        } catch (e: ConnectionOperationTimeoutException) {
+            SyncHealthTracker.markSyncFailure("TIMEOUT")
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             FirestoreQuotaGuard.recordErrorIfQuotaExceeded(e)
+            SyncHealthTracker.markSyncFailure(SyncDiagnosticLog.classifyThrowable(e))
             Result.failure(e)
         }
     }
@@ -1726,9 +2067,13 @@ class CopuleConnectRepository private constructor(
         if (connectionId.isBlank() || packetId.isBlank()) return
         val firestore = db ?: return
         try {
-            firestore.collection("connections").document(connectionId)
-                .collection("relay").document(packetId)
-                .delete().await()
+            withTimeoutOrNull(5_000L) {
+                firestore.collection("connections").document(connectionId)
+                    .collection("relay").document(packetId)
+                    .delete().await()
+            }
+        } catch (e: CancellationException) {
+            if (e is TimeoutCancellationException) Unit else throw e
         } catch (_: Exception) {
         }
     }
@@ -1738,23 +2083,35 @@ class CopuleConnectRepository private constructor(
         val firestore = db ?: return
         val connRef = firestore.collection("connections").document(connectionId)
         try {
-            val relayDocs = connRef.collection("relay").whereArrayContains("memberUids", uid).get().await()
-            relayDocs.documents.forEach { doc ->
-                try { doc.reference.delete().await() } catch (_: Exception) {}
+            val relayDocs = withTimeoutOrNull(6_000L) {
+                connRef.collection("relay").whereArrayContains("memberUids", uid).get().await()
+            }
+            relayDocs?.documents?.forEach { doc ->
+                withTimeoutOrNull(3_000L) {
+                    try { doc.reference.delete().await() } catch (_: Exception) {}
+                }
             }
         } catch (_: Exception) {
         }
         try {
-            val msgDocs = connRef.collection("messages").whereArrayContains("memberUids", uid).get().await()
-            msgDocs.documents.forEach { doc ->
-                try { doc.reference.delete().await() } catch (_: Exception) {}
+            val msgDocs = withTimeoutOrNull(6_000L) {
+                connRef.collection("messages").whereArrayContains("memberUids", uid).get().await()
+            }
+            msgDocs?.documents?.forEach { doc ->
+                withTimeoutOrNull(3_000L) {
+                    try { doc.reference.delete().await() } catch (_: Exception) {}
+                }
             }
         } catch (_: Exception) {
         }
         try {
-            val evtDocs = connRef.collection("events").whereArrayContains("memberUids", uid).get().await()
-            evtDocs.documents.forEach { doc ->
-                try { doc.reference.delete().await() } catch (_: Exception) {}
+            val evtDocs = withTimeoutOrNull(6_000L) {
+                connRef.collection("events").whereArrayContains("memberUids", uid).get().await()
+            }
+            evtDocs?.documents?.forEach { doc ->
+                withTimeoutOrNull(3_000L) {
+                    try { doc.reference.delete().await() } catch (_: Exception) {}
+                }
             }
         } catch (_: Exception) {
         }
@@ -1762,6 +2119,7 @@ class CopuleConnectRepository private constructor(
 
     // --- Ephemeral 24-Hour Disappearing Messages Channel (Auto-purged from device & Firestore after 24h) ---
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun observeMessages(connectionId: String, userId: String): Flow<List<PartnerMessage>> = flow {
         val uid = authProvider()
         val firestore = db
@@ -1771,23 +2129,42 @@ class CopuleConnectRepository private constructor(
         }
         val path = "connections/$connectionId/messages"
         emitAll(
-            firestore.collection("connections").document(connectionId).collection("messages")
-                .whereArrayContains("memberUids", uid)
-                .snapshots()
-                .map { snap ->
-                    val nowMs = System.currentTimeMillis()
-                    snap.toObjects(PartnerMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .filterNot { LocalChatStore.isMessageExpired(it, nowMs) }
-                        .sortedBy { it.createdAt ?: Timestamp(0, 0) }
-                }
-                .catch { error ->
-                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fe == null && error is CancellationException) throw error
-                    if (authProvider() == uid) {
-                        errorReporter(fe ?: error, OperationType.LIST, path)
+            SyncReconnectBus.reconnectGeneration.flatMapLatest {
+                firestore.collection("connections").document(connectionId).collection("messages")
+                    .whereArrayContains("memberUids", uid)
+                    .snapshots()
+                    .map { snap ->
+                        if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()) {
+                            SyncHealthTracker.markServerSuccess()
+                            SyncHealthTracker.markRelayActivity()
+                        }
+                        val nowMs = System.currentTimeMillis()
+                        snap.toObjects(PartnerMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .filterNot { LocalChatStore.isMessageExpired(it, nowMs) }
+                            .sortedBy { it.createdAt ?: Timestamp(0, 0) }
                     }
-                    emit(emptyList())
-                }
+                    .retryWhen { error, attempt ->
+                        if (error is CancellationException) throw error
+                        if (authProvider() != uid) return@retryWhen false
+                        val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                        val codeName = fe?.code?.name ?: error::class.java.simpleName
+                        val category = SyncDiagnosticLog.classifyThrowable(fe ?: error)
+                        SyncHealthTracker.markStreamFailure(healthy = false, errorCategory = category)
+                        SyncDiagnosticLog.record(
+                            component = SyncComponent.FIRESTORE,
+                            eventType = SyncEventType.FIRESTORE_LISTENER_ERROR,
+                            success = false,
+                            errorCategory = category,
+                            retryCount = attempt.toInt(),
+                            stage = path,
+                            detail = codeName
+                        )
+                        ConnectionLog.w("STREAM_RETRY path=$path attempt=$attempt code=$codeName")
+                        errorReporter(fe ?: error, OperationType.LIST, path)
+                        delay(SyncBackoffPolicy.computeDelayMs(attempt.toInt()))
+                        authProvider() == uid
+                    }
+            }
         )
     }
 
@@ -1804,7 +2181,9 @@ class CopuleConnectRepository private constructor(
         val firestore = db ?: return 0
         return try {
             val col = firestore.collection("connections").document(connectionId).collection("messages")
-            val snap = col.whereArrayContains("memberUids", uid).get().await()
+            val snap = withTimeoutOrNull(8_000L) {
+                col.whereArrayContains("memberUids", uid).get().await()
+            } ?: return 0
             val expiredRefs = snap.documents.mapNotNull { doc ->
                 val createdMs = (doc.getTimestamp("createdAt") ?: doc.getTimestamp("updatedAt"))
                     ?.toDate()?.time ?: return@mapNotNull null
@@ -1818,11 +2197,11 @@ class CopuleConnectRepository private constructor(
             expiredRefs.chunked(400).forEach { chunk ->
                 val batch = firestore.batch()
                 chunk.forEach { ref -> batch.delete(ref) }
-                batch.commit().await()
+                withTimeoutOrNull(8_000L) { batch.commit().await() }
             }
             expiredRefs.size
         } catch (e: CancellationException) {
-            throw e
+            if (e is TimeoutCancellationException) 0 else throw e
         } catch (_: Exception) {
             0
         }
@@ -1837,19 +2216,26 @@ class CopuleConnectRepository private constructor(
             val ref = firestore.collection("connections").document(connection.id).collection("messages").document()
             val safeName = senderName.take(80)
             val safeText = clean.take(1500)
-            ref.set(
-                mapOf(
-                    "connectionId" to connection.id,
-                    "senderId" to uid,
-                    "senderName" to safeName,
-                    "memberUids" to connection.memberUids,
-                    "text" to safeText,
-                    "deliveredAtMillis" to 0L,
-                    "readAtMillis" to 0L,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "SEND_MESSAGE",
+                timeoutMessage = "Sending message timed out. Please check your connection."
+            ) {
+                ref.set(
+                    mapOf(
+                        "connectionId" to connection.id,
+                        "senderId" to uid,
+                        "senderName" to safeName,
+                        "memberUids" to connection.memberUids,
+                        "text" to safeText,
+                        "deliveredAtMillis" to 0L,
+                        "readAtMillis" to 0L,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            SyncHealthTracker.markServerSuccess()
             val nowTs = Timestamp.now()
             Result.success(
                 PartnerMessage(
@@ -1865,9 +2251,14 @@ class CopuleConnectRepository private constructor(
                     updatedAt = nowTs
                 )
             )
+        } catch (e: ConnectionOperationTimeoutException) {
+            SyncHealthTracker.markSyncFailure("TIMEOUT")
+            errorReporter(e, OperationType.CREATE, "connections/${connection.id}/messages")
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            SyncHealthTracker.markSyncFailure(SyncDiagnosticLog.classifyThrowable(e))
             errorReporter(e, OperationType.CREATE, "connections/${connection.id}/messages")
             Result.failure(e)
         }
@@ -1885,12 +2276,14 @@ class CopuleConnectRepository private constructor(
             val col = firestore.collection("connections").document(connectionId).collection("messages")
             for (msgId in messageIds) {
                 try {
-                    col.document(msgId).update(
-                        mapOf(
-                            "deliveredAtMillis" to timestampMs,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
+                    withTimeoutOrNull(4_500L) {
+                        col.document(msgId).update(
+                            mapOf(
+                                "deliveredAtMillis" to timestampMs,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -1918,7 +2311,9 @@ class CopuleConnectRepository private constructor(
                     updates["deliveredAtMillis"] = timestampMs
                 }
                 try {
-                    col.document(msg.id).update(updates).await()
+                    withTimeoutOrNull(4_500L) {
+                        col.document(msg.id).update(updates).await()
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -1939,13 +2334,15 @@ class CopuleConnectRepository private constructor(
             val col = firestore.collection("connections").document(connectionId).collection("messages")
             for (msgId in messageIds) {
                 try {
-                    col.document(msgId).update(
-                        mapOf(
-                            "deliveredAtMillis" to timestampMs,
-                            "readAtMillis" to timestampMs,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
+                    withTimeoutOrNull(4_500L) {
+                        col.document(msgId).update(
+                            mapOf(
+                                "deliveredAtMillis" to timestampMs,
+                                "readAtMillis" to timestampMs,
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
+                        ).await()
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -1957,15 +2354,18 @@ class CopuleConnectRepository private constructor(
         if (connectionId.isBlank() || messageId.isBlank()) return
         val firestore = db ?: return
         try {
-            firestore.collection("connections").document(connectionId)
-                .collection("messages").document(messageId)
-                .delete().await()
+            withTimeoutOrNull(5_000L) {
+                firestore.collection("connections").document(connectionId)
+                    .collection("messages").document(messageId)
+                    .delete().await()
+            }
         } catch (_: Exception) {
         }
     }
 
     // --- Ephemeral Events Channel (Deleted immediately once delivered & saved locally) ---
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun observeEvents(connectionId: String, userId: String): Flow<List<PartnerEvent>> = flow {
         val uid = authProvider()
         val firestore = db
@@ -1975,21 +2375,40 @@ class CopuleConnectRepository private constructor(
         }
         val path = "connections/$connectionId/events"
         emitAll(
-            firestore.collection("connections").document(connectionId).collection("events")
-                .whereArrayContains("memberUids", uid)
-                .snapshots()
-                .map { snap ->
-                    snap.toObjects(PartnerEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-                }
-                .catch { error ->
-                    val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
-                    if (fe == null && error is CancellationException) throw error
-                    if (authProvider() == uid) {
-                        errorReporter(fe ?: error, OperationType.LIST, path)
+            SyncReconnectBus.reconnectGeneration.flatMapLatest {
+                firestore.collection("connections").document(connectionId).collection("events")
+                    .whereArrayContains("memberUids", uid)
+                    .snapshots()
+                    .map { snap ->
+                        if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()) {
+                            SyncHealthTracker.markServerSuccess()
+                            SyncHealthTracker.markRelayActivity()
+                        }
+                        snap.toObjects(PartnerEvent::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
                     }
-                    emit(emptyList())
-                }
+                    .retryWhen { error, attempt ->
+                        if (error is CancellationException) throw error
+                        if (authProvider() != uid) return@retryWhen false
+                        val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                        val codeName = fe?.code?.name ?: error::class.java.simpleName
+                        val category = SyncDiagnosticLog.classifyThrowable(fe ?: error)
+                        SyncHealthTracker.markStreamFailure(healthy = false, errorCategory = category)
+                        SyncDiagnosticLog.record(
+                            component = SyncComponent.FIRESTORE,
+                            eventType = SyncEventType.FIRESTORE_LISTENER_ERROR,
+                            success = false,
+                            errorCategory = category,
+                            retryCount = attempt.toInt(),
+                            stage = path,
+                            detail = codeName
+                        )
+                        ConnectionLog.w("STREAM_RETRY path=$path attempt=$attempt code=$codeName")
+                        errorReporter(fe ?: error, OperationType.LIST, path)
+                        delay(SyncBackoffPolicy.computeDelayMs(attempt.toInt()))
+                        authProvider() == uid
+                    }
+            }
         )
     }
 
@@ -2025,7 +2444,14 @@ class CopuleConnectRepository private constructor(
             if (safeUrl != null) {
                 payload["url"] = safeUrl
             }
-            ref.set(payload).await()
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "SEND_EVENT_$eventType",
+                timeoutMessage = "Sending partner command timed out. Please try again."
+            ) {
+                ref.set(payload).await()
+            }
+            SyncHealthTracker.markServerSuccess()
             val nowTs = Timestamp.now()
             Result.success(
                 PartnerEvent(
@@ -2044,9 +2470,14 @@ class CopuleConnectRepository private constructor(
                     updatedAt = nowTs
                 )
             )
+        } catch (e: ConnectionOperationTimeoutException) {
+            SyncHealthTracker.markSyncFailure("TIMEOUT")
+            errorReporter(e, OperationType.CREATE, "connections/${connection.id}/events")
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            SyncHealthTracker.markSyncFailure(SyncDiagnosticLog.classifyThrowable(e))
             errorReporter(e, OperationType.CREATE, "connections/${connection.id}/events")
             Result.failure(e)
         }
@@ -2056,13 +2487,15 @@ class CopuleConnectRepository private constructor(
         return try {
             requireUserId()
             val firestore = db ?: return Result.success(Unit)
-            firestore.collection("connections").document(connectionId)
-                .collection("events").document(eventId)
-                .delete().await()
+            withTimeoutOrNull(5_000L) {
+                firestore.collection("connections").document(connectionId)
+                    .collection("events").document(eventId)
+                    .delete().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
+            if (e is TimeoutCancellationException) Result.success(Unit) else throw e
+        } catch (_: Exception) {
             // Best-effort cleanup if delete raced or offline
             Result.success(Unit)
         }
@@ -2080,24 +2513,33 @@ class CopuleConnectRepository private constructor(
             val targetUid = connection.partnerUidFor(uid)
             val ref = firestore.collection("connections").document(connection.id)
                 .collection("fileTransfers").document()
-            ref.set(
-                mapOf(
-                    "connectionId" to connection.id,
-                    "requesterUid" to uid,
-                    "targetUid" to targetUid,
-                    "memberUids" to connection.memberUids,
-                    "fileId" to file.id.ifBlank { "file_${System.currentTimeMillis()}" }.take(128),
-                    "fileName" to file.name.ifBlank { "file" }.take(200),
-                    "pathOrUri" to file.pathOrUri.take(800),
-                    "mimeType" to file.mimeType.ifBlank { "application/octet-stream" }.take(120),
-                    "sizeBytes" to file.sizeBytes.coerceAtLeast(0L),
-                    "status" to "REQUESTED",
-                    "chunkCount" to 0,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "REQ_FILE_TRANSFER",
+                timeoutMessage = "File request timed out. Please try again."
+            ) {
+                ref.set(
+                    mapOf(
+                        "connectionId" to connection.id,
+                        "requesterUid" to uid,
+                        "targetUid" to targetUid,
+                        "memberUids" to connection.memberUids,
+                        "fileId" to file.id.ifBlank { "file_${System.currentTimeMillis()}" }.take(128),
+                        "fileName" to file.name.ifBlank { "file" }.take(200),
+                        "pathOrUri" to file.pathOrUri.take(800),
+                        "mimeType" to file.mimeType.ifBlank { "application/octet-stream" }.take(120),
+                        "sizeBytes" to file.sizeBytes.coerceAtLeast(0L),
+                        "status" to "REQUESTED",
+                        "chunkCount" to 0,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
             Result.success(ref.id)
+        } catch (e: ConnectionOperationTimeoutException) {
+            errorReporter(e, OperationType.CREATE, "connections/${connection.id}/fileTransfers")
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2128,6 +2570,7 @@ class CopuleConnectRepository private constructor(
         )
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun observePendingIncomingFileTransfers(connectionId: String, myUid: String): Flow<List<FileTransferRequest>> = flow {
         val uid = authProvider()
         val firestore = db
@@ -2135,19 +2578,40 @@ class CopuleConnectRepository private constructor(
             emit(emptyList())
             return@flow
         }
+        val path = "connections/$connectionId/fileTransfers"
         emitAll(
-            firestore.collection("connections").document(connectionId)
-                .collection("fileTransfers")
-                .whereArrayContains("memberUids", uid)
-                .snapshots()
-                .map { snap ->
-                    snap.toObjects(FileTransferRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .filter { it.targetUid == uid && it.status == "REQUESTED" }
-                }
-                .catch { error ->
-                    if (error is CancellationException) throw error
-                    emit(emptyList())
-                }
+            SyncReconnectBus.reconnectGeneration.flatMapLatest {
+                firestore.collection("connections").document(connectionId)
+                    .collection("fileTransfers")
+                    .whereArrayContains("memberUids", uid)
+                    .snapshots()
+                    .map { snap ->
+                        if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()) {
+                            SyncHealthTracker.markServerSuccess()
+                        }
+                        snap.toObjects(FileTransferRequest::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                            .filter { it.targetUid == uid && it.status == "REQUESTED" }
+                    }
+                    .retryWhen { error, attempt ->
+                        if (error is CancellationException) throw error
+                        if (authProvider() != uid) return@retryWhen false
+                        val fe = generateSequence(error) { it.cause }.filterIsInstance<FirebaseFirestoreException>().firstOrNull()
+                        val category = SyncDiagnosticLog.classifyThrowable(fe ?: error)
+                        SyncHealthTracker.markStreamFailure(healthy = false, errorCategory = category)
+                        SyncDiagnosticLog.record(
+                            component = SyncComponent.FIRESTORE,
+                            eventType = SyncEventType.FIRESTORE_LISTENER_ERROR,
+                            success = false,
+                            errorCategory = category,
+                            retryCount = attempt.toInt(),
+                            stage = path,
+                            detail = fe?.code?.name ?: error::class.java.simpleName
+                        )
+                        ConnectionLog.w("STREAM_RETRY path=$path attempt=$attempt code=${fe?.code?.name ?: error::class.java.simpleName}")
+                        delay(SyncBackoffPolicy.computeDelayMs(attempt.toInt()))
+                        authProvider() == uid
+                    }
+            }
         )
     }
 
@@ -2164,35 +2628,55 @@ class CopuleConnectRepository private constructor(
             val firestore = requireFirestore()
             val transferRef = firestore.collection("connections").document(connectionId)
                 .collection("fileTransfers").document(transferId)
-            transferRef.update(
-                mapOf(
-                    "status" to "UPLOADING",
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-
-            val chunksCol = transferRef.collection("chunks")
-            for ((index, data) in chunks.withIndex()) {
-                chunksCol.document(index.toString()).set(
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "FILE_UPLOAD_START",
+                timeoutMessage = "File upload initialization timed out."
+            ) {
+                transferRef.update(
                     mapOf(
-                        "index" to index,
-                        "memberUids" to memberUids,
-                        "data" to data,
-                        "createdAt" to FieldValue.serverTimestamp()
+                        "status" to "UPLOADING",
+                        "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
             }
 
-            transferRef.update(
-                mapOf(
-                    "status" to "READY",
-                    "chunkCount" to chunks.size,
-                    "mimeType" to mimeType.ifBlank { "application/octet-stream" }.take(120),
-                    "sizeBytes" to sizeBytes.coerceAtLeast(0L),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val chunksCol = transferRef.collection("chunks")
+            for ((index, data) in chunks.withIndex()) {
+                withBoundedTimeout(
+                    timeoutMs = timeouts.writeTimeoutMs,
+                    stage = "FILE_UPLOAD_CHUNK_$index",
+                    timeoutMessage = "File chunk upload timed out."
+                ) {
+                    chunksCol.document(index.toString()).set(
+                        mapOf(
+                            "index" to index,
+                            "memberUids" to memberUids,
+                            "data" to data,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            }
+
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "FILE_UPLOAD_READY",
+                timeoutMessage = "Finalizing file upload timed out."
+            ) {
+                transferRef.update(
+                    mapOf(
+                        "status" to "READY",
+                        "chunkCount" to chunks.size,
+                        "mimeType" to mimeType.ifBlank { "application/octet-stream" }.take(120),
+                        "sizeBytes" to sizeBytes.coerceAtLeast(0L),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
             Result.success(Unit)
+        } catch (e: ConnectionOperationTimeoutException) {
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2204,16 +2688,24 @@ class CopuleConnectRepository private constructor(
         return try {
             requireUserId()
             val firestore = requireFirestore()
-            firestore.collection("connections").document(connectionId)
-                .collection("fileTransfers").document(transferId)
-                .update(
-                    mapOf(
-                        "status" to "ERROR",
-                        "errorMessage" to errorMsg.take(300),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+            withBoundedTimeout(
+                timeoutMs = timeouts.writeTimeoutMs,
+                stage = "FILE_FAIL_UPDATE",
+                timeoutMessage = "Updating file error state timed out."
+            ) {
+                firestore.collection("connections").document(connectionId)
+                    .collection("fileTransfers").document(transferId)
+                    .update(
+                        mapOf(
+                            "status" to "ERROR",
+                            "errorMessage" to errorMsg.take(300),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+            }
             Result.success(Unit)
+        } catch (e: ConnectionOperationTimeoutException) {
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2233,12 +2725,20 @@ class CopuleConnectRepository private constructor(
                 .collection("fileTransfers").document(transferId)
             val result = ArrayList<String>(chunkCount)
             for (i in 0 until chunkCount) {
-                val snap = transferRef.collection("chunks").document(i.toString()).get().await()
+                val snap = withBoundedTimeout(
+                    timeoutMs = timeouts.readTimeoutMs,
+                    stage = "FILE_DOWNLOAD_CHUNK_$i",
+                    timeoutMessage = "Downloading file chunk $i timed out."
+                ) {
+                    transferRef.collection("chunks").document(i.toString()).get().await()
+                }
                 val data = snap.getString("data")
                     ?: return Result.failure(IllegalStateException("Missing chunk $i during download."))
                 result.add(data)
             }
             Result.success(result)
+        } catch (e: ConnectionOperationTimeoutException) {
+            Result.failure(e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2252,12 +2752,16 @@ class CopuleConnectRepository private constructor(
             val transferRef = firestore.collection("connections").document(connectionId)
                 .collection("fileTransfers").document(transferId)
             for (i in 0 until chunkCount) {
-                try {
-                    transferRef.collection("chunks").document(i.toString()).delete().await()
-                } catch (_: Exception) {
+                withTimeoutOrNull(3_000L) {
+                    try {
+                        transferRef.collection("chunks").document(i.toString()).delete().await()
+                    } catch (_: Exception) {
+                    }
                 }
             }
-            transferRef.delete().await()
+            withTimeoutOrNull(4_000L) {
+                transferRef.delete().await()
+            }
         } catch (_: Exception) {
         }
     }

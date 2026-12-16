@@ -17,8 +17,32 @@ object RelayJsonCodec {
         permissionsMap: Map<String, Boolean>,
         rewards: LocalRewardsState,
         displayName: String = "",
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        onlineStatus: String? = null,
+        serviceHealthy: Boolean = true,
+        heartbeatSeq: Long = 0L,
+        sessionId: String = "",
+        deviceId: String = "",
+        lastServerSyncMs: Long = nowMs,
+        networkReachability: String = "",
+        lastForegroundAppSyncMillis: Long = nowMs,
+        lastDeviceTelemetrySyncMillis: Long = 0L
     ): String {
+        val netLabel = presence.networkStatus.ifBlank { "Connected" }.take(40)
+        val hasNetwork = netLabel.equals("Connected", ignoreCase = true)
+        val resolvedReachability = networkReachability.ifBlank {
+            when {
+                !hasNetwork -> "NO_NETWORK"
+                !presence.hasValidatedInternet -> "SYNC_DEGRADED"
+                else -> "BACKEND_CONNECTED"
+            }
+        }
+        val resolvedOnlineStatus = onlineStatus?.takeIf { it.isNotBlank() } ?: when {
+            !hasNetwork -> "OFFLINE"
+            resolvedReachability == "BACKEND_UNREACHABLE" || resolvedReachability == "SYNC_DEGRADED" -> "DEGRADED"
+            !presence.hasValidatedInternet -> "DEGRADED"
+            else -> "ONLINE"
+        }
         val obj = JSONObject()
         if (displayName.isNotBlank()) {
             obj.put("displayName", displayName.trim().take(80))
@@ -33,8 +57,17 @@ object RelayJsonCodec {
         obj.put("batteryCharging", presence.batteryCharging)
         obj.put("screenOn", presence.screenOn)
         obj.put("lastScreenOnMillis", presence.lastScreenOnMillis.coerceAtLeast(0L))
-        obj.put("networkStatus", presence.networkStatus.ifBlank { "Connected" }.take(40))
-        obj.put("onlineStatus", "ONLINE")
+        obj.put("networkStatus", netLabel)
+        obj.put("onlineStatus", resolvedOnlineStatus)
+        obj.put("hasNetwork", hasNetwork)
+        obj.put("hasValidatedInternet", presence.hasValidatedInternet)
+        obj.put("serviceHealthy", serviceHealthy)
+        obj.put("usageAccessGranted", presence.usageAccessGranted)
+        obj.put("networkReachability", resolvedReachability.take(32))
+        if (heartbeatSeq > 0L) obj.put("heartbeatSeq", heartbeatSeq)
+        if (sessionId.isNotBlank()) obj.put("sessionId", sessionId.take(48))
+        if (deviceId.isNotBlank()) obj.put("deviceId", deviceId.take(48))
+        if (lastServerSyncMs > 0L) obj.put("lastServerSyncMs", lastServerSyncMs)
         obj.put("foregroundAppName", presence.foregroundAppName.ifBlank { "CopuleConnect" }.take(100))
         obj.put("totalScreenTimeMinutes", totalScreenTimeMinutes.coerceAtLeast(0))
         obj.put("usedAppsCount", usedAppsCount.coerceAtLeast(0))
@@ -42,6 +75,8 @@ object RelayJsonCodec {
         obj.put("lovePointsExpiresAtMillis", rewards.lovePointsExpiresAtMillis.coerceAtLeast(0L))
         obj.put("lastActiveMillis", nowMs)
         obj.put("lastSyncMillis", nowMs)
+        if (lastForegroundAppSyncMillis > 0L) obj.put("lastForegroundAppSyncMillis", lastForegroundAppSyncMillis)
+        if (lastDeviceTelemetrySyncMillis > 0L) obj.put("lastDeviceTelemetrySyncMillis", lastDeviceTelemetrySyncMillis)
 
         val permObj = JSONObject()
         permissionsMap.forEach { (k, v) -> permObj.put(k, v) }
@@ -74,6 +109,30 @@ object RelayJsonCodec {
                 jsonDisplayName.ifBlank { displayName }
             }
             val nowMs = System.currentTimeMillis()
+            val rawNetwork = obj.optString("networkStatus", "Connected")
+            val hasNetwork = obj.optBoolean("hasNetwork", rawNetwork.equals("Connected", ignoreCase = true))
+            val hasValidated = obj.optBoolean("hasValidatedInternet", hasNetwork)
+            val reachability = obj.optString(
+                "networkReachability",
+                if (hasNetwork) "INTERNET_VALIDATED" else "NO_NETWORK"
+            ).ifBlank { if (hasNetwork) "INTERNET_VALIDATED" else "NO_NETWORK" }
+            val effectiveNetwork = if (hasNetwork && rawNetwork.equals("Connected", ignoreCase = true)) {
+                "Connected"
+            } else {
+                "Disconnected"
+            }
+            val rawOnline = obj.optString("onlineStatus", if (hasNetwork) "ONLINE" else "OFFLINE")
+            val effectiveOnline = when {
+                !hasNetwork || !effectiveNetwork.equals("Connected", ignoreCase = true) -> "OFFLINE"
+                rawOnline.equals("ONLINE", ignoreCase = true) && !hasValidated -> "DEGRADED"
+                else -> rawOnline
+            }
+            val usageGranted = obj.optBoolean(
+                "usageAccessGranted",
+                permsMap["usage_access"] ?: true
+            )
+            val serverMs = serverUpdatedAt?.toDate()?.time ?: nowMs
+            val lastActive = obj.optLong("lastActiveMillis", serverMs).coerceAtLeast(0L)
             UserProfile(
                 id = partnerUid,
                 userId = partnerUid,
@@ -86,17 +145,28 @@ object RelayJsonCodec {
                 batteryCharging = obj.optBoolean("batteryCharging", false),
                 screenOn = obj.optBoolean("screenOn", true),
                 lastScreenOnMillis = obj.optLong("lastScreenOnMillis", 0L).coerceAtLeast(0L),
-                networkStatus = obj.optString("networkStatus", "Connected"),
-                onlineStatus = obj.optString("onlineStatus", "ONLINE"),
+                networkStatus = effectiveNetwork,
+                onlineStatus = effectiveOnline,
+                hasValidatedInternet = hasValidated,
+                serviceHealthy = obj.optBoolean("serviceHealthy", true),
+                heartbeatSeq = obj.optLong("heartbeatSeq", 0L).coerceAtLeast(0L),
+                sessionId = obj.optString("sessionId", ""),
+                lastServerSyncMs = obj.optLong("lastServerSyncMs", 0L).coerceAtLeast(0L),
+                deviceId = obj.optString("deviceId", ""),
+                usageAccessGranted = usageGranted,
+                networkReachability = reachability,
                 foregroundAppName = obj.optString("foregroundAppName", "CopuleConnect"),
                 totalScreenTimeMinutes = obj.optInt("totalScreenTimeMinutes", 0).coerceAtLeast(0),
                 usedAppsCount = obj.optInt("usedAppsCount", 0).coerceAtLeast(0),
                 permissionsGrantedMap = permsMap,
                 lovePoints = obj.optInt("lovePoints", 0).coerceIn(0, 100_000),
                 lovePointsExpiresAtMillis = obj.optLong("lovePointsExpiresAtMillis", 0L).coerceAtLeast(0L),
-                lastActiveMillis = obj.optLong("lastActiveMillis", nowMs).coerceAtLeast(0L),
-                lastSyncMillis = obj.optLong("lastSyncMillis", nowMs).coerceAtLeast(0L),
-                updatedAt = serverUpdatedAt ?: Timestamp.now()
+                lastActiveMillis = lastActive,
+                lastSyncMillis = obj.optLong("lastSyncMillis", serverMs).coerceAtLeast(0L),
+                lastForegroundAppSyncMillis = obj.optLong("lastForegroundAppSyncMillis", lastActive).coerceAtLeast(0L),
+                lastDeviceTelemetrySyncMillis = obj.optLong("lastDeviceTelemetrySyncMillis", 0L).coerceAtLeast(0L),
+                lastRelaySyncMillis = nowMs,
+                updatedAt = serverUpdatedAt
             )
         } catch (_: Exception) {
             null

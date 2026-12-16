@@ -26,6 +26,7 @@ import com.google.firebase.messaging.FirebaseMessaging
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 
 object CoupleConnectFcmManager {
@@ -116,24 +117,28 @@ object CoupleConnectFcmManager {
         explicitToken: String? = null
     ) {
         val token = explicitToken
-            ?: runCatching { FirebaseMessaging.getInstance().token.await() }.getOrNull()
+            ?: withTimeoutOrNull(4_000L) {
+                runCatching { FirebaseMessaging.getInstance().token.await() }.getOrNull()
+            }
             ?: return
         val devId = stableDeviceId(context)
-        runCatching {
-            db.collection("adminDevices").document(devId).set(
-                mapOf(
-                    "deviceId" to devId,
-                    "adminUid" to adminUid,
-                    "sessionId" to sessionId,
-                    "fcmToken" to token,
-                    "active" to true,
-                    "deviceModel" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-                    "appVersion" to BuildConfig.VERSION_NAME,
-                    "platform" to "android",
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ),
-                SetOptions.merge()
-            ).await()
+        withTimeoutOrNull(4_000L) {
+            runCatching {
+                db.collection("adminDevices").document(devId).set(
+                    mapOf(
+                        "deviceId" to devId,
+                        "adminUid" to adminUid,
+                        "sessionId" to sessionId,
+                        "fcmToken" to token,
+                        "active" to true,
+                        "deviceModel" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                        "appVersion" to BuildConfig.VERSION_NAME,
+                        "platform" to "android",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                ).await()
+            }
         }
     }
 
@@ -142,14 +147,16 @@ object CoupleConnectFcmManager {
         db: FirebaseFirestore
     ) {
         val devId = stableDeviceId(context)
-        runCatching {
-            db.collection("adminDevices").document(devId).set(
-                mapOf(
-                    "active" to false,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ),
-                SetOptions.merge()
-            ).await()
+        withTimeoutOrNull(3_000L) {
+            runCatching {
+                db.collection("adminDevices").document(devId).set(
+                    mapOf(
+                        "active" to false,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                ).await()
+            }
         }
     }
 

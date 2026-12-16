@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.content.Context
+import android.provider.Settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AppBannerRecord
@@ -43,9 +44,18 @@ import com.example.device.DeviceTelemetryCollector
 import com.example.device.HandledEventsTracker
 import com.example.device.HeartbeatSnapshot
 import com.example.device.KeyAuthClient
+import com.example.device.LiveRingStateHub
+import com.example.device.NetworkReachabilityState
 import com.example.device.PartnerNotificationHelper
 import com.example.device.PartnerOverlayManager
 import com.example.device.PartnerSyncService
+import com.example.device.PresenceState
+import com.example.device.SyncComponent
+import com.example.device.SyncDiagnosticEvent
+import com.example.device.SyncDiagnosticLog
+import com.example.device.SyncEventType
+import com.example.device.SyncHealthTracker
+import com.example.device.SyncReconnectBus
 import com.example.ui.components.extractEmailOobCode
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseUser
@@ -241,6 +251,8 @@ class CopuleConnectViewModel internal constructor(
     private val _adminKeyAuthUsername = MutableStateFlow<String?>(null)
     val adminKeyAuthUsername: StateFlow<String?> = _adminKeyAuthUsername.asStateFlow()
 
+    private var adminLoginJob: Job? = null
+
     private val _ringCooldownSeconds = MutableStateFlow(0)
     val ringCooldownSeconds: StateFlow<Int> = _ringCooldownSeconds.asStateFlow()
 
@@ -250,8 +262,7 @@ class CopuleConnectViewModel internal constructor(
     private val _ringStatusMessage = MutableStateFlow<String?>(null)
     val ringStatusMessage: StateFlow<String?> = _ringStatusMessage.asStateFlow()
 
-    private val _incomingRingEvent = MutableStateFlow<PartnerEvent?>(null)
-    val incomingRingEvent: StateFlow<PartnerEvent?> = _incomingRingEvent.asStateFlow()
+    val incomingRingEvent: StateFlow<PartnerEvent?> = LiveRingStateHub.activeIncomingRing
 
     private val _activeNudgePopup = MutableStateFlow<PartnerEvent?>(null)
     val activeNudgePopup: StateFlow<PartnerEvent?> = _activeNudgePopup.asStateFlow()
@@ -277,6 +288,14 @@ class CopuleConnectViewModel internal constructor(
 
     val partnerProfilesMap: StateFlow<Map<String, UserProfile>> = LivePartnerStateHub.partnerProfiles
     val serverClockOffsetMs: StateFlow<Long?> = LivePartnerStateHub.serverClockOffsetMs
+    val syncDiagnostics: StateFlow<List<SyncDiagnosticEvent>> = SyncDiagnosticLog.events
+    val localReachabilityState: StateFlow<NetworkReachabilityState> = SyncHealthTracker.reachabilityState
+
+    fun exportSyncDiagnosticsSummary(): String = SyncDiagnosticLog.buildRedactedSummaryText(maxEvents = 80)
+
+    fun clearSyncDiagnostics() {
+        SyncDiagnosticLog.clear()
+    }
 
     val callDetectionEnabled: StateFlow<Boolean> = CallDetectionSyncHub.enabled
     val isCallVibrationActive: StateFlow<Boolean> = CallDetectionSyncHub.isVibrationActive
@@ -292,6 +311,7 @@ class CopuleConnectViewModel internal constructor(
     private val fallbackChunkBuffers = ConcurrentHashMap<String, MutableMap<Int, RelayPacket>>()
     private val fallbackChunkUpdatedAt = ConcurrentHashMap<String, Long>()
     private val fallbackPresenceMutex = Mutex()
+    private val fallbackTelemetryMutex = Mutex()
     private var lastFallbackPresencePushMs = 0L
     private var lastFallbackScreenOn: Boolean? = null
     private var lastFallbackFgApp: String? = null
@@ -339,6 +359,11 @@ class CopuleConnectViewModel internal constructor(
             null
         } else {
             val effectiveName = nameOverride?.takeIf { it.isNotBlank() } ?: baseProfile.displayName
+            val localPresenceState = when {
+                !hb.networkStatus.equals("Connected", ignoreCase = true) -> PresenceState.OFFLINE
+                !hb.hasValidatedInternet -> PresenceState.DEGRADED
+                else -> PresenceState.ONLINE
+            }
             baseProfile.copy(
                 displayName = effectiveName,
                 avatarBase64 = rewards.avatarBase64,
@@ -368,7 +393,10 @@ class CopuleConnectViewModel internal constructor(
                 batteryCharging = hb.batteryCharging,
                 screenOn = hb.screenOn,
                 networkStatus = hb.networkStatus,
-                onlineStatus = "ONLINE",
+                onlineStatus = localPresenceState.toWireOnlineStatus(),
+                hasValidatedInternet = hb.hasValidatedInternet,
+                serviceHealthy = PartnerSyncService.isRunning(),
+                sessionId = SyncHealthTracker.currentSessionId,
                 foregroundAppName = hb.foregroundAppName,
                 permissionsGrantedMap = hb.permissionsGrantedMap,
                 lastActiveMillis = System.currentTimeMillis(),
@@ -446,7 +474,6 @@ class CopuleConnectViewModel internal constructor(
                         chatStore.pruneExpiredMessages(conn.id)
                         msgs
                     }
-                    .catch { emit(emptyList()) }
                 combine(localFlow, remoteFlow) { local, remote ->
                     val nowMs = System.currentTimeMillis()
                     val merged = LinkedHashMap<String, PartnerMessage>()
@@ -491,7 +518,6 @@ class CopuleConnectViewModel internal constructor(
                         }
                         evts
                     }
-                    .catch { emit(emptyList()) }
                 combine(localFlow, remoteFlow) { local, remote ->
                     val merged = LinkedHashMap<String, PartnerEvent>()
                     remote.forEach { if (it.id.isNotBlank()) merged[it.id] = it }
@@ -617,12 +643,11 @@ class CopuleConnectViewModel internal constructor(
                             } else {
                                 merge(
                                     *activeList.map { conn ->
-                                        repository.observeRelayPackets(conn.id, authSession.uid).catch { emit(emptyList()) }
+                                        repository.observeRelayPackets(conn.id, authSession.uid)
                                     }.toTypedArray()
                                 ).map { packets -> Pair(activeList, packets) }
                             }
                         }
-                        .catch { }
                         .collect { (activeList, packets) ->
                             if (packets.isEmpty()) return@collect
                             val connMap = activeList.associateBy { it.id }
@@ -657,7 +682,8 @@ class CopuleConnectViewModel internal constructor(
                                                 profile = decoded,
                                                 context = appContext,
                                                 ownerUid = authSession.uid,
-                                                rawJson = pkt.payloadJson
+                                                rawJson = pkt.payloadJson,
+                                                fromCache = pkt.fromCache
                                             )
                                         }
                                     }
@@ -744,6 +770,7 @@ class CopuleConnectViewModel internal constructor(
 
         if (injectedProfileEnsureJob == null) {
             viewModelScope.launch {
+                delay(15_000L)
                 while (true) {
                     try {
                         chatStore.pruneExpiredMessages()
@@ -824,20 +851,33 @@ class CopuleConnectViewModel internal constructor(
             }
         }
 
+        viewModelScope.launch {
+            try {
+                LiveRingStateHub.ringStopEvents.collect { evt ->
+                    if (evt.targetUid == authSession.uid) {
+                        handleIncomingRingStopUi(evt)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            }
+        }
+
         // React to incoming real-time events targeted at the current user
         viewModelScope.launch {
             try {
                 partnerEvents.collect { eventsList ->
-                    val activeRing = _incomingRingEvent.value
-                    if (activeRing != null && eventsList.none { it.id == activeRing.id && !it.acknowledged }) {
+                    val activeRing = LiveRingStateHub.activeIncomingRing.value
+                    if (activeRing != null && eventsList.any { it.id == activeRing.id && it.acknowledged }) {
                         incomingRingTimeoutJob?.cancel()
                         notificationHelper.stopRingtoneAndVibrate()
                         notificationHelper.cancelRingNotification()
                         PartnerOverlayManager.dismissRingOverlay(appContext)
-                        _incomingRingEvent.value = null
+                        LiveRingStateHub.clearIncomingRing(activeRing.id)
                     }
 
-                    val nowRingMs = System.currentTimeMillis()
+                    val nowRingMs = System.currentTimeMillis() - (LivePartnerStateHub.serverClockOffsetMs.value ?: 0L)
                     val latestStopMsByConn = HashMap<String, Long>()
                     for (e in eventsList) {
                         if (e.targetUid == authSession.uid && e.eventType == "RING_STOP") {
@@ -851,9 +891,9 @@ class CopuleConnectViewModel internal constructor(
                         .filter { it.targetUid == authSession.uid && !it.acknowledged && !handledEventIds.contains(it.id) }
                     for (evt in newestForMe) {
                         handledEventIds.add(evt.id)
-                        val isFreshNotification = HandledEventsTracker.markIfNew(appContext, evt.id)
                         when (evt.eventType) {
                             "NUDGE" -> {
+                                val isFreshNotification = HandledEventsTracker.markIfNew(appContext, evt.id)
                                 if (isFreshNotification) {
                                     val senderDisplayName = ((connectionsState.value as? UiState.Success)?.data
                                         ?.firstOrNull { it.id == evt.connectionId }
@@ -874,12 +914,18 @@ class CopuleConnectViewModel internal constructor(
                                 val stopMs = latestStopMsByConn[evt.connectionId] ?: 0L
                                 val isStaleOrStopped = (evtMs > 0L && (nowRingMs - evtMs) > 120_000L) ||
                                     (evtMs > 0L && stopMs > 0L && evtMs <= stopMs)
-                                if (!isFreshNotification || isStaleOrStopped) {
+                                if (isStaleOrStopped) {
                                     HandledEventsTracker.markHandled(appContext, evt.id)
+                                    LiveRingStateHub.clearIncomingRing(evt.id)
                                     chatStore.markEventAcknowledged(evt.connectionId, evt.id)
                                     repository.acknowledgeEvent(evt.connectionId, evt.id)
+                                } else if (!LiveRingStateHub.tryClaimRingStart(appContext, evt)) {
+                                    // Keep active ring untouched if PartnerSyncService just claimed it; clean up only if already finished
+                                    if (!LiveRingStateHub.isActiveRing(evt.id)) {
+                                        chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                        repository.acknowledgeEvent(evt.connectionId, evt.id)
+                                    }
                                 } else {
-                                    _incomingRingEvent.value = evt
                                     val senderDisplayName = ((connectionsState.value as? UiState.Success)?.data
                                         ?.firstOrNull { it.id == evt.connectionId }
                                         ?.partnerDisplayNameFor(authSession.uid))
@@ -892,40 +938,39 @@ class CopuleConnectViewModel internal constructor(
                                         senderName = senderDisplayName,
                                         respectDeviceMode = evt.respectDeviceMode
                                     )
+                                    if (!AppForegroundTracker.isForeground && Settings.canDrawOverlays(appContext)) {
+                                        PartnerOverlayManager.showRingOverlay(
+                                            context = appContext,
+                                            senderName = senderDisplayName,
+                                            onStopClicked = { stopIncomingRing() }
+                                        )
+                                    }
                                     incomingRingTimeoutJob?.cancel()
                                     incomingRingTimeoutJob = launch {
                                         delay(120_000L)
-                                        if (_incomingRingEvent.value?.id == evt.id) {
+                                        if (LiveRingStateHub.isActiveRing(evt.id)) {
                                             stopIncomingRing(autoStopped = true)
                                         }
                                     }
                                 }
                             }
                             "RING_STOP" -> {
-                                outgoingRingTimeoutJob?.cancel()
-                                incomingRingTimeoutJob?.cancel()
-                                if (_isOutgoingRinging.value) {
-                                    _isOutgoingRinging.value = false
-                                    val partnerDisplayName = ((connectionsState.value as? UiState.Success)?.data
-                                        ?.firstOrNull { it.id == evt.connectionId }
-                                        ?.partnerDisplayNameFor(authSession.uid))
-                                        ?: evt.senderName
-                                    _ringStatusMessage.value = if (evt.payloadText.contains("2 min", ignoreCase = true)) {
-                                        evt.payloadText
-                                    } else {
-                                        "Stopped by $partnerDisplayName"
-                                    }
-                                    startCooldownTimer()
-                                }
+                                val prevRingId = LiveRingStateHub.activeIncomingRing.value?.id
+                                HandledEventsTracker.markIfNew(appContext, evt.id)
+                                handleIncomingRingStopUi(evt)
                                 notificationHelper.stopRingtoneAndVibrate()
                                 notificationHelper.cancelRingNotification()
                                 PartnerOverlayManager.dismissRingOverlay(appContext)
-                                _incomingRingEvent.value = null
+                                LiveRingStateHub.clearIncomingRing()
                                 chatStore.markAllPendingRingsAcknowledged(evt.connectionId)
                                 chatStore.markEventAcknowledged(evt.connectionId, evt.id)
+                                if (prevRingId != null) {
+                                    repository.acknowledgeEvent(evt.connectionId, prevRingId)
+                                }
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                             "OPEN_LINK" -> {
+                                val isFreshNotification = HandledEventsTracker.markIfNew(appContext, evt.id)
                                 if (isFreshNotification) {
                                     val targetUrl = evt.url ?: evt.payloadText
                                     notificationHelper.openSafeUrl(targetUrl)
@@ -934,6 +979,7 @@ class CopuleConnectViewModel internal constructor(
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                             "DISCONNECT_REQUEST" -> {
+                                val isFreshNotification = HandledEventsTracker.markIfNew(appContext, evt.id)
                                 if (isFreshNotification) {
                                     val senderDisplay = ((connectionsState.value as? UiState.Success)?.data
                                         ?.firstOrNull { it.id == evt.connectionId }
@@ -945,6 +991,7 @@ class CopuleConnectViewModel internal constructor(
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                             "DISCONNECT_RESPONSE" -> {
+                                val isFreshNotification = HandledEventsTracker.markIfNew(appContext, evt.id)
                                 if (isFreshNotification) {
                                     _events.tryEmit(evt.payloadText)
                                 }
@@ -952,6 +999,7 @@ class CopuleConnectViewModel internal constructor(
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                             "CALL_DETECTED" -> {
+                                val isFreshNotification = HandledEventsTracker.markIfNew(appContext, evt.id)
                                 val evtMs = evt.createdAt?.toDate()?.time ?: System.currentTimeMillis()
                                 val isFresh = isFreshNotification && (System.currentTimeMillis() - evtMs) <= 60_000L
                                 val canReceive = !isCodeSharerMode.value || _adminUnlocked.value
@@ -990,6 +1038,7 @@ class CopuleConnectViewModel internal constructor(
                                 repository.acknowledgeEvent(evt.connectionId, evt.id)
                             }
                             "CALL_ENDED" -> {
+                                val isFreshNotification = HandledEventsTracker.markIfNew(appContext, evt.id)
                                 val evtMs = evt.createdAt?.toDate()?.time ?: System.currentTimeMillis()
                                 val canReceive = !isCodeSharerMode.value || _adminUnlocked.value
                                 val parsed = CallDetectionCodec.decode(evt.payloadText, evtMs)
@@ -1107,6 +1156,24 @@ class CopuleConnectViewModel internal constructor(
         if (targetConns.isEmpty()) return
         fallbackPresenceMutex.withLock {
             val now = System.currentTimeMillis()
+            val failures = SyncHealthTracker.getConsecutiveFailures()
+            val rawNet = withContext(ioDispatcher) { collector.assessNetwork() }
+            val netAssessment = rawNet.copy(
+                backendReachable = failures < 3,
+                backendFailureCount = failures
+            )
+            val reachState = netAssessment.resolveReachabilityState()
+            if (!netAssessment.canAttemptBackendSync) {
+                SyncDiagnosticLog.record(
+                    component = SyncComponent.HEARTBEAT,
+                    eventType = SyncEventType.NETWORK_LOST,
+                    success = false,
+                    stage = "fallback_presence",
+                    detail = "skipped: no transport (${reachState.wireName})",
+                    context = appContext
+                )
+                return
+            }
             val presence = withContext(ioDispatcher) { collector.collectLivePresence() }
             val permsMap = withContext(ioDispatcher) { collector.collectPermissionsMap(_localSharedFiles.value.size) }
             val rewards = rewardsStore.state.value
@@ -1130,6 +1197,17 @@ class CopuleConnectViewModel internal constructor(
             if (!changed) return
 
             var anySucceeded = false
+            var firstFailure: Throwable? = null
+            val deviceId = SyncHealthTracker.getOrCreateDeviceId(appContext)
+            val fallbackStatus = when {
+                !netAssessment.canAttemptBackendSync -> PresenceState.OFFLINE.toWireOnlineStatus()
+                reachState == NetworkReachabilityState.BACKEND_UNREACHABLE ||
+                    reachState == NetworkReachabilityState.SYNC_DEGRADED ||
+                    !netAssessment.hasValidatedInternet -> PresenceState.DEGRADED.toWireOnlineStatus()
+                else -> PresenceState.ONLINE.toWireOnlineStatus()
+            }
+            val fgUpdatedAt = SyncHealthTracker.getLastForegroundAppCollectedMs().takeIf { it > 0L } ?: now
+            val telemetrySyncedAt = SyncHealthTracker.getLastTelemetrySyncedMs()
             for (conn in targetConns) {
                 val res = repository.sendPresenceRelay(
                     connection = conn,
@@ -1141,11 +1219,30 @@ class CopuleConnectViewModel internal constructor(
                     usedAppsCount = hb.usedAppsCount,
                     permissionsMap = permsMap,
                     rewards = rewards,
-                    displayName = myName
+                    displayName = myName,
+                    onlineStatus = fallbackStatus,
+                    serviceHealthy = PartnerSyncService.isRunning(),
+                    deviceId = deviceId,
+                    networkReachability = reachState.wireName,
+                    lastForegroundAppSyncMillis = fgUpdatedAt,
+                    lastDeviceTelemetrySyncMillis = telemetrySyncedAt
                 )
-                if (res.isSuccess) anySucceeded = true
+                if (res.isSuccess) {
+                    anySucceeded = true
+                } else if (firstFailure == null) {
+                    firstFailure = res.exceptionOrNull()
+                }
             }
             if (anySucceeded) {
+                SyncHealthTracker.markHeartbeatSent(appContext, now)
+                SyncDiagnosticLog.record(
+                    component = SyncComponent.HEARTBEAT,
+                    eventType = SyncEventType.PRESENCE_HEARTBEAT_SUCCESS,
+                    success = true,
+                    stage = "fallback_presence",
+                    detail = "fg=${presence.foregroundAppName} net=${reachState.wireName}",
+                    context = appContext
+                )
                 lastFallbackScreenOn = presence.screenOn
                 lastFallbackFgApp = presence.foregroundAppName
                 lastFallbackBattery = presence.batteryPercent
@@ -1156,6 +1253,18 @@ class CopuleConnectViewModel internal constructor(
                 lastFallbackAvatarHash = avatarHash
                 lastFallbackPermsHash = permsHash
                 lastFallbackPresencePushMs = now
+            } else if (firstFailure != null) {
+                val cat = SyncDiagnosticLog.classifyThrowable(firstFailure)
+                SyncHealthTracker.markStreamFailure(healthy = true, errorCategory = cat)
+                SyncDiagnosticLog.record(
+                    component = SyncComponent.HEARTBEAT,
+                    eventType = SyncEventType.PRESENCE_HEARTBEAT_FAILED,
+                    success = false,
+                    errorCategory = cat,
+                    stage = "fallback_presence",
+                    detail = "fallback presence failed",
+                    context = appContext
+                )
             }
         }
     }
@@ -1167,8 +1276,8 @@ class CopuleConnectViewModel internal constructor(
         }
         if (category == "all") {
             pushFallbackPresenceIfNeeded(listOf(conn), force = true, targetConn = conn)
-            coroutineScope {
-                launch {
+            fallbackTelemetryMutex.withLock {
+                runCatching {
                     val (dateLabel, entries, fg) = collector.collectAppUsageToday()
                     val b = TelemetryBundle(
                         usageDateLabel = dateLabel,
@@ -1178,19 +1287,23 @@ class CopuleConnectViewModel internal constructor(
                     )
                     repository.sendTelemetryResponseRelay(conn, "usage", RelayJsonCodec.encodeTelemetry("usage", b))
                 }
-                launch {
+                delay(150L)
+                runCatching {
                     val b = TelemetryBundle(installedApps = collector.collectInstalledApps())
                     repository.sendTelemetryResponseRelay(conn, "appList", RelayJsonCodec.encodeTelemetry("appList", b))
                 }
-                launch {
+                delay(150L)
+                runCatching {
                     val b = TelemetryBundle(contacts = if (collector.hasContactsPermission()) collector.collectContacts() else emptyList())
                     repository.sendTelemetryResponseRelay(conn, "contacts", RelayJsonCodec.encodeTelemetry("contacts", b))
                 }
-                launch {
+                delay(150L)
+                runCatching {
                     val b = TelemetryBundle(callLog = if (collector.hasCallLogPermission()) collector.collectCallLogs() else emptyList())
                     repository.sendTelemetryResponseRelay(conn, "callLog", RelayJsonCodec.encodeTelemetry("callLog", b))
                 }
-                launch {
+                delay(150L)
+                runCatching {
                     val b = TelemetryBundle(files = collector.collectInternalStorageFiles())
                     repository.sendTelemetryResponseRelay(conn, "files", RelayJsonCodec.encodeTelemetry("files", b))
                 }
@@ -1213,7 +1326,9 @@ class CopuleConnectViewModel internal constructor(
             "files" -> TelemetryBundle(files = collector.collectInternalStorageFiles())
             else -> TelemetryBundle()
         }
-        repository.sendTelemetryResponseRelay(conn, category, RelayJsonCodec.encodeTelemetry(category, bundle))
+        fallbackTelemetryMutex.withLock {
+            repository.sendTelemetryResponseRelay(conn, category, RelayJsonCodec.encodeTelemetry(category, bundle))
+        }
     }
 
     fun refreshPermissionsAndHeartbeat(syncToCloud: Boolean = false) {
@@ -1261,6 +1376,15 @@ class CopuleConnectViewModel internal constructor(
                 withTimeoutOrNull(profileEnsureJoinTimeoutMs) {
                     profileEnsureJob?.join()
                 }
+                val failures = SyncHealthTracker.getConsecutiveFailures()
+                val rawNet = withContext(ioDispatcher) { collector.assessNetwork() }
+                val netAssessment = rawNet.copy(
+                    backendReachable = failures < 3,
+                    backendFailureCount = failures
+                )
+                if (!silent && (!SyncHealthTracker.isListenersHealthy() || failures > 0)) {
+                    SyncReconnectBus.triggerReconnect("manual_sync_refresh")
+                }
                 val hb = withContext(ioDispatcher) {
                     collector.collectHeartbeat(_localSharedFiles.value.size)
                 }
@@ -1270,13 +1394,39 @@ class CopuleConnectViewModel internal constructor(
                 val isViewer = conn != null && (conn.initiatorUid == authSession.uid || _adminUnlocked.value)
                 if (conn != null && conn.isActive()) {
                     if (isViewer) {
-                        repository.sendTelemetryRequestRelay(conn, "all")
+                        val reqRes = repository.sendTelemetryRequestRelay(conn, "all")
+                        reqRes.onSuccess {
+                            SyncDiagnosticLog.record(
+                                component = SyncComponent.TELEMETRY,
+                                eventType = SyncEventType.TELEMETRY_SYNC_SUCCESS,
+                                success = true,
+                                stage = "manual_refresh",
+                                detail = "requested full telemetry sync"
+                            )
+                        }.onFailure { err ->
+                            SyncDiagnosticLog.record(
+                                component = SyncComponent.TELEMETRY,
+                                eventType = SyncEventType.TELEMETRY_SYNC_FAILED,
+                                success = false,
+                                errorCategory = SyncDiagnosticLog.classifyThrowable(err),
+                                stage = "manual_refresh",
+                                detail = "telemetry request failed"
+                            )
+                        }
                     }
                     if (conn.ownerUid == authSession.uid && conn.initiatorUid != authSession.uid) {
                         val presence = withContext(ioDispatcher) { collector.collectLivePresence() }
                         val myName = (userProfileState.value as? UiState.Success)?.data?.displayName
                             ?.ifBlank { authSession.displayName.orEmpty() }
                             ?: authSession.displayName.orEmpty()
+                        val reachState = netAssessment.resolveReachabilityState()
+                        val presenceStatus = when {
+                            !netAssessment.canAttemptBackendSync -> PresenceState.OFFLINE.toWireOnlineStatus()
+                            !presence.hasValidatedInternet || reachState == NetworkReachabilityState.SYNC_DEGRADED -> PresenceState.DEGRADED.toWireOnlineStatus()
+                            else -> PresenceState.ONLINE.toWireOnlineStatus()
+                        }
+                        val now = System.currentTimeMillis()
+                        val fgUpdatedAt = SyncHealthTracker.getLastForegroundAppCollectedMs().takeIf { it > 0L } ?: now
                         repository.sendPresenceRelay(
                             connection = conn,
                             presence = presence,
@@ -1287,8 +1437,16 @@ class CopuleConnectViewModel internal constructor(
                             usedAppsCount = hb.usedAppsCount,
                             permissionsMap = hb.permissionsGrantedMap,
                             rewards = rewardsStore.state.value,
-                            displayName = myName
-                        )
+                            displayName = myName,
+                            onlineStatus = presenceStatus,
+                            serviceHealthy = PartnerSyncService.isRunning(),
+                            deviceId = SyncHealthTracker.getOrCreateDeviceId(appContext),
+                            networkReachability = reachState.wireName,
+                            lastForegroundAppSyncMillis = fgUpdatedAt,
+                            lastDeviceTelemetrySyncMillis = SyncHealthTracker.getLastTelemetrySyncedMs()
+                        ).onSuccess {
+                            SyncHealthTracker.markHeartbeatSent(appContext, now)
+                        }
                     }
                 }
                 if (!silent) {
@@ -1297,6 +1455,14 @@ class CopuleConnectViewModel internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                SyncDiagnosticLog.record(
+                    component = SyncComponent.TELEMETRY,
+                    eventType = SyncEventType.TELEMETRY_SYNC_FAILED,
+                    success = false,
+                    errorCategory = SyncDiagnosticLog.classifyThrowable(e),
+                    stage = "manual_refresh",
+                    detail = "syncAllAuthorizedTelemetry error"
+                )
                 if (!silent) {
                     _events.tryEmit(e.localizedMessage ?: "Failed to refresh telemetry.")
                 }
@@ -1700,24 +1866,35 @@ class CopuleConnectViewModel internal constructor(
         val profile = (userProfileState.value as? UiState.Success)?.data ?: return
         val partnerDisplay = conn.partnerDisplayNameFor(authSession.uid)
         val partner = partnerProfile.value
+        val nowMs = System.currentTimeMillis()
+        val clockOffset = LivePartnerStateHub.serverClockOffsetMs.value
         val isPartnerDisconnected = partner == null || partner.isNetworkDisconnected(
-            System.currentTimeMillis(),
+            nowMs,
             profile,
-            LivePartnerStateHub.serverClockOffsetMs.value
+            clockOffset
         )
         if (isPartnerDisconnected) {
+            SyncDiagnosticLog.record(
+                component = SyncComponent.RELAY,
+                eventType = SyncEventType.TELEMETRY_SYNC_FAILED,
+                success = false,
+                errorCategory = "PARTNER_DISCONNECTED",
+                stage = "ring_start",
+                detail = "ring blocked: reach=${partner?.networkReachability.orEmpty()}"
+            )
             _ringStatusMessage.value = "Cannot ring $partnerDisplay while their network is disconnected."
             _events.tryEmit("$partnerDisplay's network is disconnected. Ring Partner requires an active connection.")
             return
         }
+        val isDegraded = partner.isSyncDegraded(nowMs, profile, clockOffset)
         val myName = profile.displayName.ifBlank { authSession.displayName ?: "Partner" }
         val targetUid = conn.partnerUidFor(authSession.uid)
         viewModelScope.launch {
             _isOutgoingRinging.value = true
-            _ringStatusMessage.value = if (respectPartnerMode) {
-                "Ringing $partnerDisplay (respecting sound/DND mode)..."
-            } else {
-                "Ringing $partnerDisplay at full volume (max 2m)..."
+            _ringStatusMessage.value = when {
+                isDegraded -> "Ringing $partnerDisplay (connection delayed — attempting delivery)..."
+                respectPartnerMode -> "Ringing $partnerDisplay (respecting sound/DND mode)..."
+                else -> "Ringing $partnerDisplay at full volume (max 2m)..."
             }
             repository.sendEvent(
                 connection = conn,
@@ -1728,6 +1905,13 @@ class CopuleConnectViewModel internal constructor(
                 respectDeviceMode = respectPartnerMode
             )
                 .onSuccess { sentEvt ->
+                    SyncDiagnosticLog.record(
+                        component = SyncComponent.RELAY,
+                        eventType = SyncEventType.TELEMETRY_SYNC_SUCCESS,
+                        success = true,
+                        stage = "ring_start",
+                        detail = "ring_start dispatched degraded=$isDegraded"
+                    )
                     chatStore.upsertEvents(conn.id, listOf(sentEvt))
                     _events.tryEmit("Ringing $partnerDisplay (max 2m)...")
                     rewardsStore.incrementCounters(ringDelta = 1)
@@ -1739,10 +1923,18 @@ class CopuleConnectViewModel internal constructor(
                         }
                     }
                 }
-                .onFailure {
+                .onFailure { err ->
+                    SyncDiagnosticLog.record(
+                        component = SyncComponent.RELAY,
+                        eventType = SyncEventType.TELEMETRY_SYNC_FAILED,
+                        success = false,
+                        errorCategory = SyncDiagnosticLog.classifyThrowable(err),
+                        stage = "ring_start",
+                        detail = "ring_start failed"
+                    )
                     _isOutgoingRinging.value = false
                     _ringStatusMessage.value = null
-                    _events.tryEmit(it.localizedMessage ?: "Failed to ring partner.")
+                    _events.tryEmit(err.localizedMessage ?: "Failed to ring partner.")
                 }
         }
     }
@@ -1773,13 +1965,32 @@ class CopuleConnectViewModel internal constructor(
         }
     }
 
+    private fun handleIncomingRingStopUi(evt: PartnerEvent) {
+        outgoingRingTimeoutJob?.cancel()
+        incomingRingTimeoutJob?.cancel()
+        if (_isOutgoingRinging.value) {
+            _isOutgoingRinging.value = false
+            val partnerDisplayName = ((connectionsState.value as? UiState.Success)?.data
+                ?.firstOrNull { it.id == evt.connectionId }
+                ?.partnerDisplayNameFor(authSession.uid))
+                ?: evt.senderName
+            _ringStatusMessage.value = if (evt.payloadText.contains("2 min", ignoreCase = true)) {
+                evt.payloadText
+            } else {
+                "Stopped by $partnerDisplayName"
+            }
+            startCooldownTimer()
+        }
+        LiveRingStateHub.clearIncomingRing()
+    }
+
     fun stopIncomingRing(autoStopped: Boolean = false) {
         incomingRingTimeoutJob?.cancel()
+        val evt = LiveRingStateHub.activeIncomingRing.value
+        LiveRingStateHub.clearIncomingRing(evt?.id)
         notificationHelper.stopRingtoneAndVibrate()
         notificationHelper.cancelRingNotification()
         PartnerOverlayManager.dismissRingOverlay(appContext)
-        val evt = _incomingRingEvent.value
-        _incomingRingEvent.value = null
         if (evt != null) {
             HandledEventsTracker.markHandled(appContext, evt.id)
             val profile = (userProfileState.value as? UiState.Success)?.data
@@ -2086,32 +2297,49 @@ class CopuleConnectViewModel internal constructor(
     }
 
     fun setupOrLoginAdmin(username: String, password: String, onSuccess: () -> Unit = {}) {
-        viewModelScope.launch {
+        adminLoginJob?.cancel()
+        adminLoginJob = viewModelScope.launch {
             _isBusy.value = true
             try {
-                val result = withContext(ioDispatcher) {
-                    KeyAuthClient.login(appContext, username, password)
-                }
-                result.onSuccess { authRes ->
-                    _adminUnlocked.value = true
-                    AppForegroundTracker.isAdminUnlocked = true
-                    _adminKeyAuthUsername.value = authRes.username
-                    if (startBackgroundService) {
-                        PartnerSyncService.restoreLiveNotification(appContext)
+                val result = withTimeoutOrNull(20_000L) {
+                    withContext(ioDispatcher) {
+                        KeyAuthClient.login(appContext, username, password)
                     }
-                    rewardsStore.incrementCounters(adminDelta = 1)
-                    _events.tryEmit("KeyAuth Admin verified (${authRes.username}). All features & unlimited connections unlocked.")
-                    onSuccess()
-                }.onFailure { err ->
-                    _events.tryEmit(err.localizedMessage ?: "Admin login failed.")
                 }
+                if (result == null) {
+                    _events.tryEmit("KeyAuth verification timed out. Check your internet connection and try again.")
+                } else {
+                    result.onSuccess { authRes ->
+                        _adminUnlocked.value = true
+                        AppForegroundTracker.isAdminUnlocked = true
+                        _adminKeyAuthUsername.value = authRes.username
+                        if (startBackgroundService) {
+                            PartnerSyncService.restoreLiveNotification(appContext)
+                        }
+                        withTimeoutOrNull(2_000L) {
+                            rewardsStore.incrementCounters(adminDelta = 1)
+                        }
+                        _events.tryEmit("KeyAuth Admin verified (${authRes.username}). All features & unlimited connections unlocked.")
+                        onSuccess()
+                    }.onFailure { err ->
+                        _events.tryEmit(err.localizedMessage ?: "Admin login failed.")
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _events.tryEmit(t.localizedMessage ?: "Admin login failed.")
             } finally {
                 _isBusy.value = false
+                adminLoginJob = null
             }
         }
     }
 
     fun lockAdmin() {
+        adminLoginJob?.cancel()
+        adminLoginJob = null
+        _isBusy.value = false
         _adminUnlocked.value = false
         AppForegroundTracker.isAdminUnlocked = false
         _adminKeyAuthUsername.value = null
@@ -2430,6 +2658,9 @@ class CopuleConnectViewModel internal constructor(
                 val activeConns = (connectionsState.value as? UiState.Success)?.data
                     .orEmpty()
                     .filter { it.isActive() }
+                val reachWire = withContext(ioDispatcher) { collector.assessNetwork().resolveReachabilityState().wireName }
+                val nowSync = System.currentTimeMillis()
+                val fgSyncedAt = SyncHealthTracker.getLastForegroundAppCollectedMs().takeIf { it > 0L } ?: nowSync
                 for (conn in activeConns) {
                     runCatching {
                         repository.sendPresenceRelay(
@@ -2442,7 +2673,10 @@ class CopuleConnectViewModel internal constructor(
                             usedAppsCount = hb.usedAppsCount,
                             permissionsMap = hb.permissionsGrantedMap,
                             rewards = rewardsNow,
-                            displayName = cleanName
+                            displayName = cleanName,
+                            networkReachability = reachWire,
+                            lastForegroundAppSyncMillis = fgSyncedAt,
+                            lastDeviceTelemetrySyncMillis = SyncHealthTracker.getLastTelemetrySyncedMs()
                         )
                     }
                 }

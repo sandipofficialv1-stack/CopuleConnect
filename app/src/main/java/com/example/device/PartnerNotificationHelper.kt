@@ -7,21 +7,32 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.RemoteInput
 import androidx.core.content.FileProvider
 import com.example.MainActivity
 import com.example.R
+import com.example.data.PartnerEvent
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.Collections
 
@@ -101,7 +112,89 @@ object HandledEventsTracker {
     }
 }
 
+object LiveRingStateHub {
+    private val _activeIncomingRing = MutableStateFlow<PartnerEvent?>(null)
+    val activeIncomingRing: StateFlow<PartnerEvent?> = _activeIncomingRing.asStateFlow()
+
+    private val _ringStopEvents = MutableSharedFlow<PartnerEvent>(extraBufferCapacity = 16)
+    val ringStopEvents: SharedFlow<PartnerEvent> = _ringStopEvents.asSharedFlow()
+
+    @Synchronized
+    fun tryClaimRingStart(context: Context, event: PartnerEvent): Boolean {
+        if (event.id.isBlank()) return false
+        if (!HandledEventsTracker.markIfNew(context, event.id)) {
+            return false
+        }
+        _activeIncomingRing.value = event
+        return true
+    }
+
+    fun startIncomingRing(event: PartnerEvent) {
+        _activeIncomingRing.value = event
+    }
+
+    fun isActiveRing(eventId: String): Boolean {
+        val cur = _activeIncomingRing.value ?: return false
+        return eventId.isNotBlank() && cur.id == eventId
+    }
+
+    fun clearIncomingRing(eventId: String? = null) {
+        val cur = _activeIncomingRing.value ?: return
+        if (eventId.isNullOrBlank() || cur.id == eventId) {
+            _activeIncomingRing.value = null
+        }
+    }
+
+    fun notifyRingStopReceived(event: PartnerEvent) {
+        _ringStopEvents.tryEmit(event)
+    }
+}
+
+enum class RingAudioAction {
+    SILENT_NO_AUDIO_NO_VIBRATE,
+    VIBRATE_ONLY,
+    PLAY_RESPECT_RINGTONE_AND_VIBRATE,
+    PLAY_FORCE_ALARM_FULL_AND_VIBRATE,
+    PLAY_FORCE_MEDIA_FULL_AND_VIBRATE
+}
+
+object RingAudioRoutingPolicy {
+    fun resolve(
+        respectDeviceMode: Boolean,
+        interruptionFilter: Int,
+        ringerMode: Int,
+        ringStreamVolume: Int,
+        hasDndAccess: Boolean,
+        alarmStreamVolumeAfterMax: Int
+    ): RingAudioAction {
+        if (respectDeviceMode) {
+            if (interruptionFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
+                return RingAudioAction.SILENT_NO_AUDIO_NO_VIBRATE
+            }
+            return when (ringerMode) {
+                AudioManager.RINGER_MODE_SILENT -> RingAudioAction.SILENT_NO_AUDIO_NO_VIBRATE
+                AudioManager.RINGER_MODE_VIBRATE -> RingAudioAction.VIBRATE_ONLY
+                else -> if (ringStreamVolume <= 0) {
+                    RingAudioAction.VIBRATE_ONLY
+                } else {
+                    RingAudioAction.PLAY_RESPECT_RINGTONE_AND_VIBRATE
+                }
+            }
+        }
+
+        val blockedByTotalSilence =
+            interruptionFilter == NotificationManager.INTERRUPTION_FILTER_NONE && !hasDndAccess
+        return if (alarmStreamVolumeAfterMax > 0 && !blockedByTotalSilence) {
+            RingAudioAction.PLAY_FORCE_ALARM_FULL_AND_VIBRATE
+        } else {
+            RingAudioAction.PLAY_FORCE_MEDIA_FULL_AND_VIBRATE
+        }
+    }
+}
+
 object ActiveAudioController {
+    private const val TAG = "ActiveAudioController"
+
     @Volatile
     private var activeMediaPlayer: MediaPlayer? = null
 
@@ -115,7 +208,25 @@ object ActiveAudioController {
     private var previousAlarmVolume: Int? = null
 
     @Volatile
+    private var previousAlarmMuted: Boolean? = null
+
+    @Volatile
+    private var previousMusicVolume: Int? = null
+
+    @Volatile
+    private var previousMusicMuted: Boolean? = null
+
+    @Volatile
     private var previousRingerMode: Int? = null
+
+    @Volatile
+    private var activeAudioFocusRequest: Any? = null
+
+    @Volatile
+    private var activeAudioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
+
+    @Volatile
+    private var ringWakeLock: PowerManager.WakeLock? = null
 
     fun startRingtoneAndVibrate(context: Context, respectDeviceMode: Boolean = false) {
         stopRingtoneAndVibrate(context)
@@ -124,31 +235,18 @@ object ActiveAudioController {
         val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-        if (respectDeviceMode) {
-            val currentFilter = nm?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
-            if (currentFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
-                return
-            }
-            when (am?.ringerMode) {
-                AudioManager.RINGER_MODE_SILENT -> return
-                AudioManager.RINGER_MODE_VIBRATE -> {
-                    triggerVibration(appCtx, longArrayOf(0, 500, 300, 500), 0)
-                    return
-                }
-            }
-            val ringVol = am?.getStreamVolume(AudioManager.STREAM_RING) ?: 1
-            if (ringVol <= 0) {
-                triggerVibration(appCtx, longArrayOf(0, 500, 300, 500), 0)
-                return
-            }
-        } else {
-            val hasDndAccess = nm?.isNotificationPolicyAccessGranted == true
+        val initialFilter = nm?.currentInterruptionFilter ?: NotificationManager.INTERRUPTION_FILTER_ALL
+        val hasDndAccess = nm?.isNotificationPolicyAccessGranted == true
+        val initialRingerMode = am?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+        val initialRingVol = am?.getStreamVolume(AudioManager.STREAM_RING) ?: 1
+
+        var alarmVolAfterMax = 1
+        if (!respectDeviceMode) {
             if (hasDndAccess) {
                 try {
-                    val currentFilter = nm.currentInterruptionFilter
-                    if (currentFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
-                        previousInterruptionFilter = currentFilter
-                        nm.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
+                    if (initialFilter != NotificationManager.INTERRUPTION_FILTER_ALL) {
+                        previousInterruptionFilter = initialFilter
+                        nm?.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_ALL)
                     }
                 } catch (_: Exception) {
                 }
@@ -169,65 +267,227 @@ object ActiveAudioController {
                 try {
                     val curVol = am.getStreamVolume(AudioManager.STREAM_ALARM)
                     val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        previousAlarmMuted = runCatching { am.isStreamMute(AudioManager.STREAM_ALARM) }.getOrNull()
+                        runCatching { am.adjustStreamVolume(AudioManager.STREAM_ALARM, AudioManager.ADJUST_UNMUTE, 0) }
+                    }
                     if (maxVol > 0) {
                         previousAlarmVolume = curVol
                         am.setStreamVolume(AudioManager.STREAM_ALARM, maxVol, 0)
                     }
-                } catch (_: Exception) {
+                    alarmVolAfterMax = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed raising alarm stream volume: ${e.message}")
+                    alarmVolAfterMax = 0
                 }
             }
         }
 
-        val ringUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-
-        val audioUsage = if (respectDeviceMode) {
-            AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+        val effectiveFilter = if (!respectDeviceMode && hasDndAccess) {
+            nm?.currentInterruptionFilter ?: initialFilter
         } else {
-            AudioAttributes.USAGE_ALARM
+            initialFilter
+        }
+        val action = RingAudioRoutingPolicy.resolve(
+            respectDeviceMode = respectDeviceMode,
+            interruptionFilter = effectiveFilter,
+            ringerMode = initialRingerMode,
+            ringStreamVolume = initialRingVol,
+            hasDndAccess = hasDndAccess,
+            alarmStreamVolumeAfterMax = alarmVolAfterMax
+        )
+
+        when (action) {
+            RingAudioAction.SILENT_NO_AUDIO_NO_VIBRATE -> return
+            RingAudioAction.VIBRATE_ONLY -> {
+                triggerVibration(
+                    context = appCtx,
+                    pattern = longArrayOf(0, 500, 300, 500),
+                    repeat = 0,
+                    forAlarmOverride = false
+                )
+                return
+            }
+            RingAudioAction.PLAY_FORCE_MEDIA_FULL_AND_VIBRATE -> {
+                if (am != null) {
+                    try {
+                        val curMusic = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            previousMusicMuted = runCatching { am.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrNull()
+                            runCatching { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+                        }
+                        if (maxMusic > 0) {
+                            previousMusicVolume = curMusic
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, maxMusic, 0)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed raising media fallback volume: ${e.message}")
+                    }
+                }
+            }
+            RingAudioAction.PLAY_RESPECT_RINGTONE_AND_VIBRATE,
+            RingAudioAction.PLAY_FORCE_ALARM_FULL_AND_VIBRATE -> Unit
         }
 
+        val audioUsage = when (action) {
+            RingAudioAction.PLAY_RESPECT_RINGTONE_AND_VIBRATE -> AudioAttributes.USAGE_NOTIFICATION_RINGTONE
+            RingAudioAction.PLAY_FORCE_MEDIA_FULL_AND_VIBRATE -> AudioAttributes.USAGE_MEDIA
+            else -> AudioAttributes.USAGE_ALARM
+        }
+        val audioStreamType = when (action) {
+            RingAudioAction.PLAY_RESPECT_RINGTONE_AND_VIBRATE -> AudioManager.STREAM_RING
+            RingAudioAction.PLAY_FORCE_MEDIA_FULL_AND_VIBRATE -> AudioManager.STREAM_MUSIC
+            else -> AudioManager.STREAM_ALARM
+        }
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(audioUsage)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
+        acquireRingWakeLock(appCtx)
+        requestRingAudioFocus(am, audioAttributes, audioStreamType)
+
+        val candidateUris = collectCandidateRingtoneUris(appCtx)
         var startedPlayer = false
-        if (ringUri != null) {
+
+        for (uri in candidateUris) {
             try {
                 val player = MediaPlayer().apply {
-                    setAudioAttributes(
-                        AudioAttributes.Builder()
-                            .setUsage(audioUsage)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    )
-                    setDataSource(appCtx, ringUri)
+                    setAudioAttributes(audioAttributes)
+                    setWakeMode(appCtx, PowerManager.PARTIAL_WAKE_LOCK)
+                    setDataSource(appCtx, uri)
                     isLooping = true
                     prepare()
+                    if (!respectDeviceMode) {
+                        setVolume(1.0f, 1.0f)
+                    }
                     start()
                 }
                 activeMediaPlayer = player
                 startedPlayer = true
-            } catch (_: Exception) {
+                break
+            } catch (e: Exception) {
+                Log.w(TAG, "MediaPlayer failed for uri=$uri: ${e.message}")
             }
         }
 
-        if (!startedPlayer && ringUri != null) {
-            try {
-                val ringtone = RingtoneManager.getRingtone(appCtx, ringUri)
-                if (ringtone != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        ringtone.isLooping = true
+        if (!startedPlayer) {
+            for (uri in candidateUris) {
+                try {
+                    val ringtone = RingtoneManager.getRingtone(appCtx, uri)
+                    if (ringtone != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            ringtone.isLooping = true
+                        }
+                        ringtone.audioAttributes = audioAttributes
+                        ringtone.play()
+                        activeRingtone = ringtone
+                        startedPlayer = true
+                        break
                     }
-                    ringtone.audioAttributes = AudioAttributes.Builder()
-                        .setUsage(audioUsage)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                    ringtone.play()
-                    activeRingtone = ringtone
+                } catch (e: Exception) {
+                    Log.w(TAG, "Ringtone fallback failed for uri=$uri: ${e.message}")
                 }
-            } catch (_: Exception) {
             }
         }
 
-        triggerVibration(appCtx, longArrayOf(0, 500, 300, 500), 0)
+        triggerVibration(
+            context = appCtx,
+            pattern = longArrayOf(0, 500, 300, 500),
+            repeat = 0,
+            forAlarmOverride = !respectDeviceMode
+        )
+    }
+
+    private fun collectCandidateRingtoneUris(context: Context): List<Uri> {
+        val uris = LinkedHashSet<Uri>()
+        listOf(
+            RingtoneManager.TYPE_RINGTONE,
+            RingtoneManager.TYPE_ALARM,
+            RingtoneManager.TYPE_NOTIFICATION
+        ).forEach { type ->
+            runCatching { RingtoneManager.getActualDefaultRingtoneUri(context, type) }
+                .getOrNull()
+                ?.let { uris.add(it) }
+            runCatching { RingtoneManager.getDefaultUri(type) }
+                .getOrNull()
+                ?.let { uris.add(it) }
+        }
+        return uris.toList()
+    }
+
+    private fun requestRingAudioFocus(
+        am: AudioManager?,
+        audioAttributes: AudioAttributes,
+        streamType: Int
+    ) {
+        if (am == null) return
+        val listener = AudioManager.OnAudioFocusChangeListener { }
+        activeAudioFocusListener = listener
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(audioAttributes)
+                    .setAcceptsDelayedFocusGain(false)
+                    .setOnAudioFocusChangeListener(listener)
+                    .build()
+                activeAudioFocusRequest = focusRequest
+                am.requestAudioFocus(focusRequest)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(listener, streamType, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun abandonRingAudioFocus(am: AudioManager?) {
+        if (am == null) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = activeAudioFocusRequest as? AudioFocusRequest
+                if (req != null) {
+                    am.abandonAudioFocusRequest(req)
+                }
+            } else {
+                val listener = activeAudioFocusListener
+                if (listener != null) {
+                    @Suppress("DEPRECATION")
+                    am.abandonAudioFocus(listener)
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            activeAudioFocusRequest = null
+            activeAudioFocusListener = null
+        }
+    }
+
+    private fun acquireRingWakeLock(context: Context) {
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            if (ringWakeLock?.isHeld == true) return
+            ringWakeLock = pm.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "CopuleConnect:RingWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(130_000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseRingWakeLock() {
+        try {
+            ringWakeLock?.let {
+                if (it.isHeld) it.release()
+            }
+        } catch (_: Exception) {
+        } finally {
+            ringWakeLock = null
+        }
     }
 
     fun stopRingtoneAndVibrate(context: Context) {
@@ -263,11 +523,33 @@ object ActiveAudioController {
         }
 
         val am = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        abandonRingAudioFocus(am)
+        releaseRingWakeLock()
+
+        previousMusicVolume?.let { prevVol ->
+            previousMusicVolume = null
+            try {
+                am?.setStreamVolume(AudioManager.STREAM_MUSIC, prevVol, 0)
+            } catch (_: Exception) {
+            }
+        }
+        previousMusicMuted?.let { wasMuted ->
+            previousMusicMuted = null
+            if (wasMuted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                runCatching { am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0) }
+            }
+        }
         previousAlarmVolume?.let { prevVol ->
             previousAlarmVolume = null
             try {
                 am?.setStreamVolume(AudioManager.STREAM_ALARM, prevVol, 0)
             } catch (_: Exception) {
+            }
+        }
+        previousAlarmMuted?.let { wasMuted ->
+            previousAlarmMuted = null
+            if (wasMuted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                runCatching { am?.adjustStreamVolume(AudioManager.STREAM_ALARM, AudioManager.ADJUST_MUTE, 0) }
             }
         }
         previousRingerMode?.let { prevMode ->
@@ -296,13 +578,13 @@ object ActiveAudioController {
     private var isCallDetectionVibrating: Boolean = false
 
     fun pulseNudgeVibration(context: Context) {
-        triggerVibration(context, longArrayOf(0, 120, 80, 120), -1)
+        triggerVibration(context, longArrayOf(0, 120, 80, 120), -1, forAlarmOverride = false)
     }
 
     fun startCallDetectionVibration(context: Context) {
         isCallDetectionVibrating = true
         if (!isRingSessionActive) {
-            triggerVibration(context.applicationContext, longArrayOf(0, 450, 350, 450, 600), 0)
+            triggerVibration(context.applicationContext, longArrayOf(0, 450, 350, 450, 600), 0, forAlarmOverride = false)
         }
     }
 
@@ -318,11 +600,34 @@ object ActiveAudioController {
 
     fun isCallDetectionVibrationActive(): Boolean = isCallDetectionVibrating
 
-    private fun triggerVibration(context: Context, pattern: LongArray, repeat: Int) {
+    private fun triggerVibration(
+        context: Context,
+        pattern: LongArray,
+        repeat: Int,
+        forAlarmOverride: Boolean
+    ) {
         val vibrator = getVibrator(context) ?: return
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator.vibrate(VibrationEffect.createWaveform(pattern, repeat))
+            val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                VibrationEffect.createWaveform(pattern, repeat)
+            } else {
+                null
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && effect != null) {
+                val usage = if (forAlarmOverride) {
+                    VibrationAttributes.USAGE_ALARM
+                } else {
+                    VibrationAttributes.USAGE_RINGTONE
+                }
+                val attrs = VibrationAttributes.Builder().setUsage(usage).build()
+                vibrator.vibrate(effect, attrs)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && effect != null) {
+                val audioAttrs = AudioAttributes.Builder()
+                    .setUsage(if (forAlarmOverride) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(effect, audioAttrs)
             } else {
                 @Suppress("DEPRECATION")
                 vibrator.vibrate(pattern, repeat)
@@ -468,7 +773,8 @@ class PartnerNotificationHelper(private val context: Context) {
         networkDisconnected: Boolean = false,
         lastScreenOnMillis: Long,
         lastActiveMillis: Long,
-        hidePartnerUsage: Boolean = false
+        hidePartnerUsage: Boolean = false,
+        syncDegraded: Boolean = false
     ): Notification {
         ensureChannels()
         val intent = Intent(context, MainActivity::class.java).apply {
@@ -497,7 +803,11 @@ class PartnerNotificationHelper(private val context: Context) {
         } else {
             "\uD83D\uDD0B $batteryPercent%"
         }
-        val netLabel = if (networkDisconnected) "Network: Disconnected" else "Network: Connected"
+        val netLabel = when {
+            networkDisconnected -> "Network: Disconnected"
+            syncDegraded -> "Sync: Delayed (Reconnecting)"
+            else -> "Network: Connected"
+        }
 
         val title: String
         val body: String
@@ -515,7 +825,7 @@ class PartnerNotificationHelper(private val context: Context) {
             val lastOnRef = if (lastScreenOnMillis > 0L) lastScreenOnMillis else lastActiveMillis
             val screenOffDuration = formatElapsedNoAgo(lastOnRef, now)
             title = "$partnerName • Screen Off"
-            body = if (networkDisconnected) {
+            body = if (networkDisconnected || syncDegraded) {
                 "Screen Off ($screenOffDuration) • Last active ${formatElapsedNoAgo(lastActiveMillis, now)} • $batteryLabel • $netLabel"
             } else {
                 "Screen Off ($screenOffDuration) • $batteryLabel • $netLabel"
@@ -558,7 +868,8 @@ class PartnerNotificationHelper(private val context: Context) {
         networkDisconnected: Boolean = false,
         lastScreenOnMillis: Long,
         lastActiveMillis: Long,
-        hidePartnerUsage: Boolean = false
+        hidePartnerUsage: Boolean = false,
+        syncDegraded: Boolean = false
     ) {
         val notification = buildLivePartnerNotification(
             partnerName = partnerName,
@@ -569,7 +880,8 @@ class PartnerNotificationHelper(private val context: Context) {
             networkDisconnected = networkDisconnected,
             lastScreenOnMillis = lastScreenOnMillis,
             lastActiveMillis = lastActiveMillis,
-            hidePartnerUsage = hidePartnerUsage
+            hidePartnerUsage = hidePartnerUsage,
+            syncDegraded = syncDegraded
         )
         try {
             NotificationManagerCompat.from(context).notify(FOREGROUND_SYNC_NOTIFICATION_ID, notification)
@@ -682,6 +994,8 @@ class PartnerNotificationHelper(private val context: Context) {
             .setContentText("$senderName is ringing your phone!")
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(if (respectDeviceMode) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_ALARM)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setContentIntent(openPi)
             .addAction(0, "Stop Ring", stopPi)
@@ -829,7 +1143,8 @@ class PartnerNotificationHelper(private val context: Context) {
         partnerName: String,
         callerName: String,
         phoneNumber: String,
-        platform: String
+        platform: String,
+        direction: String = "INCOMING"
     ) {
         ensureChannels()
         val openIntent = Intent(context, MainActivity::class.java).apply {
@@ -849,9 +1164,10 @@ class PartnerNotificationHelper(private val context: Context) {
             }
             append(" • ").append(platform)
         }
+        val directionLabel = if (direction.equals("OUTGOING", ignoreCase = true)) "Outgoing" else "Incoming"
         val notification = NotificationCompat.Builder(context, CHANNEL_CALL_DETECTION)
             .setSmallIcon(R.drawable.ic_stat_copule)
-            .setContentTitle("$partnerName: Incoming $platform Call")
+            .setContentTitle("$partnerName: $directionLabel $platform Call")
             .setContentText(details)
             .setStyle(NotificationCompat.BigTextStyle().bigText(details))
             .setPriority(NotificationCompat.PRIORITY_HIGH)

@@ -160,6 +160,7 @@ import com.example.data.LivePartnerStateHub
 import com.example.data.UiState
 import com.example.device.AppForegroundTracker
 import com.example.device.CoupleConnectFcmManager
+import com.example.device.DeviceTelemetryCollector
 import com.example.device.PartnerSyncService
 import com.example.ui.screens.formatShortDateTime
 import com.example.ui.auth.AuthScreen
@@ -453,8 +454,9 @@ fun AppNavigation(
         isBusy = superAdminBusy,
         errorText = superAdminLoginError,
         onDismiss = {
-            showSuperAdminLoginDialog = false
+            superAdminViewModel.cancelLoginAttempt()
             superAdminViewModel.clearLoginError()
+            showSuperAdminLoginDialog = false
         },
         onSubmit = { licenseKey ->
             superAdminViewModel.loginSuperAdmin(licenseKey) {
@@ -616,12 +618,37 @@ private fun CopuleConnectRoot(
     val myBugReports by viewModel.myBugReports.collectAsStateWithLifecycle()
     val partnerProfilesMap by viewModel.partnerProfilesMap.collectAsStateWithLifecycle()
     val serverClockOffsetMs by viewModel.serverClockOffsetMs.collectAsStateWithLifecycle()
+    val syncDiagnostics by viewModel.syncDiagnostics.collectAsStateWithLifecycle()
+    val localReachabilityState by viewModel.localReachabilityState.collectAsStateWithLifecycle()
     val callDetectionEnabled by viewModel.callDetectionEnabled.collectAsStateWithLifecycle()
     val isCallVibrationActive by viewModel.isCallVibrationActive.collectAsStateWithLifecycle()
     val activeDetectedCall by viewModel.activeDetectedCall.collectAsStateWithLifecycle()
     val detectedCallsHistory by viewModel.detectedCallsHistory.collectAsStateWithLifecycle()
     val isEmailVerified by viewModel.isEmailVerified.collectAsStateWithLifecycle()
     var showManualUpdateDialog by rememberSaveable { mutableStateOf(false) }
+    var latestGithubVersionLabel by remember { mutableStateOf<String?>(null) }
+    var manualUpdateReportedAvailable by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(
+        appSettings.latestVersion,
+        appSettings.recommendedVersion,
+        appSettings.minSupportedVersion,
+        appSettings.githubVersionSyncEnabled
+    ) {
+        manualUpdateReportedAvailable = null
+        latestGithubVersionLabel = if (appSettings.githubVersionSyncEnabled) {
+            AppUpdateManager.fetchRemoteVersionComparison().getOrNull()?.second
+        } else {
+            null
+        }
+    }
+    val policyUpdateAvailable = remember(appSettings, latestGithubVersionLabel) {
+        AppUpdateManager.evaluateVersionPolicy(appSettings, latestGithubVersionLabel) != null
+    }
+    val isAppUpdateAvailable = manualUpdateReportedAvailable ?: policyUpdateAvailable
+    var isBatteryUnrestricted by remember {
+        mutableStateOf(DeviceTelemetryCollector.isIgnoringBatteryOptimizations(context))
+    }
+    var startupBatteryPromptDismissed by rememberSaveable { mutableStateOf(false) }
 
     var currentDestination by rememberSaveable { mutableStateOf(CopuleDestination.HOME_DASHBOARD) }
     val navHistory = remember { mutableStateListOf<CopuleDestination>() }
@@ -749,9 +776,13 @@ private fun CopuleConnectRoot(
                 Lifecycle.Event.ON_RESUME -> {
                     AppForegroundTracker.isForeground = true
                     AppForegroundTracker.isMessagesOpen = (currentDestination == CopuleDestination.MESSAGES)
+                    val unrestrictedNow = DeviceTelemetryCollector.isIgnoringBatteryOptimizations(context)
+                    val batteryStateChanged = unrestrictedNow != isBatteryUnrestricted
+                    isBatteryUnrestricted = unrestrictedNow
                     PartnerSyncService.start(context)
                     PartnerSyncService.restoreLiveNotification(context)
-                    viewModel.refreshPermissionsAndHeartbeat(syncToCloud = false)
+                    PartnerSyncService.wakePresenceSync(context)
+                    viewModel.refreshPermissionsAndHeartbeat(syncToCloud = batteryStateChanged)
                 }
                 Lifecycle.Event.ON_PAUSE -> {
                     AppForegroundTracker.isForeground = false
@@ -838,7 +869,10 @@ private fun CopuleConnectRoot(
     ManualUpdateDialog(
         visible = showManualUpdateDialog,
         onDismiss = { showManualUpdateDialog = false },
-        onOpenSuperAdminLogin = onOpenSuperAdminLogin
+        onOpenSuperAdminLogin = onOpenSuperAdminLogin,
+        onUpdateAvailabilityResolved = { available ->
+            manualUpdateReportedAvailable = available
+        }
     )
 
     val profileState = userProfileState
@@ -1082,6 +1116,63 @@ private fun CopuleConnectRoot(
 
     var expandedCategory by rememberSaveable { mutableStateOf<DrawerCategory?>(DrawerCategory.CONNECTIONS) }
 
+    if (!isBatteryUnrestricted && !startupBatteryPromptDismissed && !showManualUpdateDialog) {
+        AlertDialog(
+            onDismissRequest = { startupBatteryPromptDismissed = true },
+            containerColor = BgSurfaceElevated,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            modifier = Modifier.testTag("startup_battery_opt_dialog"),
+            icon = {
+                PremiumIconBadge(
+                    icon = Icons.Rounded.Shield,
+                    contentDescription = "Battery Optimization",
+                    size = 44.dp,
+                    iconSize = 22.dp,
+                    tint = PinkPrimary
+                )
+            },
+            title = {
+                Text(
+                    text = "Allow Unrestricted Battery",
+                    style = MaterialTheme.typography.titleLarge,
+                    textAlign = TextAlign.Center
+                )
+            },
+            text = {
+                Text(
+                    text = "To keep background sync, live foreground app updates, and alerts working reliably—and resume instantly when your screen turns on after Doze mode—allow Unrestricted battery usage for CopuleConnect.\n\nIf you skip now, you can grant it anytime from Permissions.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        startupBatteryPromptDismissed = true
+                        DeviceTelemetryCollector.openBatteryOptimizationSettings(context)
+                    },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = PinkPrimary,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.testTag("startup_battery_allow_btn")
+                ) {
+                    Text("Allow Unrestricted", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { startupBatteryPromptDismissed = true },
+                    modifier = Modifier.testTag("startup_battery_later_btn")
+                ) {
+                    Text("Not Now", color = RoseMuted)
+                }
+            }
+        )
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -1306,15 +1397,17 @@ private fun CopuleConnectRoot(
                                 }
                             },
                             actions = {
-                                IconButton(
-                                    onClick = { showManualUpdateDialog = true },
-                                    modifier = Modifier.testTag("topbar_update_btn")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.SystemUpdate,
-                                        contentDescription = "Check App Update",
-                                        tint = PinkPrimary
-                                    )
+                                if (isAppUpdateAvailable) {
+                                    IconButton(
+                                        onClick = { showManualUpdateDialog = true },
+                                        modifier = Modifier.testTag("topbar_update_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SystemUpdate,
+                                            contentDescription = "Check App Update",
+                                            tint = PinkPrimary
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = { navigateTo(CopuleDestination.NOTIFICATIONS) },
@@ -1800,7 +1893,9 @@ private fun CopuleConnectRoot(
                                 )
 
                                 CopuleDestination.APP_SETTINGS -> SettingsScreen(
-                                    onFeedback = viewModel::notifyMessage
+                                    onFeedback = viewModel::notifyMessage,
+                                    isUpdateAvailable = isAppUpdateAvailable,
+                                    onCheckForUpdates = { showManualUpdateDialog = true }
                                 )
 
                                 CopuleDestination.PERMISSIONS -> PermissionsScreen(
@@ -1844,7 +1939,12 @@ private fun CopuleConnectRoot(
                                         }
                                     },
                                     onLockAdmin = viewModel::lockAdmin,
-                                    onTripleFingerSuperAdmin = onOpenSuperAdminLogin
+                                    onTripleFingerSuperAdmin = onOpenSuperAdminLogin,
+                                    syncDiagnostics = syncDiagnostics,
+                                    localReachabilityState = localReachabilityState,
+                                    onExportDiagnosticsSummary = viewModel::exportSyncDiagnosticsSummary,
+                                    onClearDiagnostics = viewModel::clearSyncDiagnostics,
+                                    onFeedback = viewModel::notifyMessage
                                 )
 
                                 CopuleDestination.ACCOUNT_SETTINGS -> AccountAndSettingsScreen(
@@ -2084,8 +2184,9 @@ private fun CopuleConnectRoot(
                                         tint = PinkPrimary
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
+                                        val dirLabel = if (call.direction.equals("OUTGOING", ignoreCase = true)) "Outgoing" else "Incoming"
                                         Text(
-                                            text = "${call.platform} • ${call.callerName}",
+                                            text = "$dirLabel • ${call.platform} • ${call.callerName}",
                                             style = MaterialTheme.typography.titleMedium,
                                             color = TextPrimary,
                                             maxLines = 1,

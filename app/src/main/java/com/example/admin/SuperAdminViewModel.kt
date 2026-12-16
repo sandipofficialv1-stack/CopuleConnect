@@ -34,7 +34,9 @@ import com.example.data.WalletTransactionRecord
 import com.example.device.CoupleConnectFcmManager
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -97,6 +99,8 @@ class SuperAdminViewModel internal constructor(
 
     private val _loginError = MutableStateFlow<String?>(null)
     val loginError: StateFlow<String?> = _loginError.asStateFlow()
+
+    private var loginJob: Job? = null
 
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val toastEvents = _toastEvents.asSharedFlow()
@@ -360,23 +364,42 @@ class SuperAdminViewModel internal constructor(
             _loginError.value = "Enter your KeyAuth License Key."
             return
         }
-        viewModelScope.launch {
+        loginJob?.cancel()
+        loginJob = viewModelScope.launch {
             _isBusy.value = true
             _loginError.value = null
             try {
-                repo.loginSuperAdmin(appContext, licenseKey)
-                    .onSuccess { sess ->
-                        sessionStore.saveSession(sess)
-                        _authState.value = SuperAdminAuthState.SuperAdminActive(sess)
-                        onSuccess()
-                    }
-                    .onFailure { err ->
-                        _loginError.value = err.localizedMessage ?: "Super Admin verification failed."
-                    }
+                val result = withTimeoutOrNull(25_000L) {
+                    repo.loginSuperAdmin(appContext, licenseKey)
+                }
+                if (result == null) {
+                    _loginError.value = "Verification timed out. Check your internet connection and try again."
+                } else {
+                    result
+                        .onSuccess { sess ->
+                            sessionStore.saveSession(sess)
+                            _authState.value = SuperAdminAuthState.SuperAdminActive(sess)
+                            onSuccess()
+                        }
+                        .onFailure { err ->
+                            _loginError.value = err.localizedMessage ?: "Super Admin verification failed."
+                        }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _loginError.value = t.localizedMessage ?: "Super Admin verification failed."
             } finally {
                 _isBusy.value = false
+                loginJob = null
             }
         }
+    }
+
+    fun cancelLoginAttempt() {
+        loginJob?.cancel()
+        loginJob = null
+        _isBusy.value = false
     }
 
     fun clearLoginError() {
@@ -614,7 +637,7 @@ class SuperAdminViewModel internal constructor(
     }
 
     fun sendUserUpdateNotification(targetUid: String) = withActiveAdmin { sess, repo ->
-        val targetVersion = "v" + appSettings.value.latestVersion.ifBlank { "3.2.1" }
+        val targetVersion = "v" + appSettings.value.latestVersion.ifBlank { "3.5.3" }
         repo.sendUserUpdateNotification(targetUid, targetVersion, sess.adminUid, sess.keyAuthUsername)
             .onSuccess { _toastEvents.tryEmit("Update alert ($targetVersion) sent to user!") }
             .onFailure { _toastEvents.tryEmit(it.localizedMessage ?: "Failed to send update alert.") }

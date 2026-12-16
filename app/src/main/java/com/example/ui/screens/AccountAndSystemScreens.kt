@@ -61,6 +61,8 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
@@ -120,6 +122,7 @@ import com.example.data.ApplicationSettingsConfig
 import com.example.data.BugReportRecord
 import com.example.data.DynamicRewardRule
 import com.example.data.DynamicSubscriptionPackage
+import com.example.data.LivePartnerStateHub
 import com.example.data.PartnerConnection
 import com.example.data.PartnerEvent
 import com.example.data.PaymentRequestRecord
@@ -133,7 +136,11 @@ import com.example.data.SupportTicketRecord
 import com.example.data.UserNotificationRecord
 import com.example.data.UserProfile
 import com.example.data.UserSubscriptionRecord
+import com.example.device.DeviceTelemetryCollector
 import com.example.device.HeartbeatSnapshot
+import com.example.device.NetworkReachabilityState
+import com.example.device.SyncDiagnosticEvent
+import com.example.device.SyncHealthTracker
 import com.example.ui.components.CopuleCard
 import com.example.ui.components.CopuleFilterChip
 import com.example.ui.components.CopuleTextField
@@ -341,19 +348,8 @@ fun PermissionsScreen(
                 }
             }
             PermissionKey.BATTERY_OPTIMIZATION -> {
-                try {
-                    context.startActivity(
-                        Intent(
-                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:${context.packageName}")
-                        )
-                    )
-                } catch (_: Exception) {
-                    try {
-                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                    } catch (_: Exception) {
-                        openAppDetailsSettings()
-                    }
+                if (!DeviceTelemetryCollector.openBatteryOptimizationSettings(context)) {
+                    onFeedback("Unable to open battery optimization settings on this device.")
                 }
             }
             PermissionKey.DND_ACCESS -> {
@@ -963,7 +959,12 @@ fun AdminLoginScreen(
     onOpenDeveloperSupport: () -> Unit,
     onSetupOrLoginAdmin: (String, String) -> Unit,
     onLockAdmin: () -> Unit,
-    onTripleFingerSuperAdmin: () -> Unit = {}
+    onTripleFingerSuperAdmin: () -> Unit = {},
+    syncDiagnostics: List<SyncDiagnosticEvent> = emptyList(),
+    localReachabilityState: NetworkReachabilityState = NetworkReachabilityState.NETWORK_AVAILABLE,
+    onExportDiagnosticsSummary: () -> String = { "" },
+    onClearDiagnostics: () -> Unit = {},
+    onFeedback: (String) -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -983,6 +984,191 @@ fun AdminLoginScreen(
             onLockAdmin = onLockAdmin,
             onTripleFingerSuperAdmin = onTripleFingerSuperAdmin
         )
+
+        if (adminUnlocked) {
+            AdminSyncDiagnosticsCard(
+                syncDiagnostics = syncDiagnostics,
+                localReachabilityState = localReachabilityState,
+                onExportDiagnosticsSummary = onExportDiagnosticsSummary,
+                onClearDiagnostics = onClearDiagnostics,
+                onFeedback = onFeedback
+            )
+        }
+    }
+}
+
+@Composable
+private fun AdminSyncDiagnosticsCard(
+    syncDiagnostics: List<SyncDiagnosticEvent>,
+    localReachabilityState: NetworkReachabilityState,
+    onExportDiagnosticsSummary: () -> String,
+    onClearDiagnostics: () -> Unit,
+    onFeedback: (String) -> Unit
+) {
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    var expanded by rememberSaveable { mutableStateOf(false) }
+
+    val reachTone = when (localReachabilityState) {
+        NetworkReachabilityState.BACKEND_CONNECTED,
+        NetworkReachabilityState.SYNCING -> PillTone.GREEN
+        NetworkReachabilityState.NO_NETWORK,
+        NetworkReachabilityState.OFFLINE,
+        NetworkReachabilityState.BACKEND_UNREACHABLE -> PillTone.RED
+        else -> PillTone.AMBER
+    }
+
+    CopuleCard(
+        borderColor = BorderRose,
+        modifier = Modifier.testTag("admin_sync_diagnostics_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .testTag("admin_sync_diagnostics_toggle"),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                PremiumIconBadge(
+                    icon = Icons.Rounded.BugReport,
+                    tint = PinkPrimary,
+                    containerColor = PinkMutedFill,
+                    borderColor = BorderRose,
+                    size = 38.dp,
+                    iconSize = 19.dp
+                )
+                Column {
+                    Text(
+                        text = "Sync Diagnostics (Redacted)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = "${syncDiagnostics.size} events recorded",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RoseMuted
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                StatusPill(
+                    text = localReachabilityState.label,
+                    tone = reachTone
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = if (expanded) "Collapse diagnostics" else "Expand diagnostics",
+                    tint = RoseMuted
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                HorizontalDivider(color = DividerWine)
+
+                val clockOffset = LivePartnerStateHub.serverClockOffsetMs.value
+                InfoKeyValueRow("Reachability", localReachabilityState.label)
+                InfoKeyValueRow("Backend Failures", "${SyncHealthTracker.getConsecutiveFailures()}")
+                InfoKeyValueRow("Last Server Ack", formatRelativeLastActive(SyncHealthTracker.getLastServerAckMs()))
+                InfoKeyValueRow("Foreground App Sync", formatRelativeLastActive(SyncHealthTracker.getLastForegroundAppSyncedMs()))
+                InfoKeyValueRow("Server Clock Offset", clockOffset?.let { "${it}ms" } ?: "Estimating")
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedRoseButton(
+                        text = "Copy Report",
+                        icon = Icons.Rounded.ContentCopy,
+                        onClick = {
+                            val summary = onExportDiagnosticsSummary()
+                            clipboard.setText(AnnotatedString(summary))
+                            onFeedback("Redacted sync diagnostics copied.")
+                        },
+                        modifier = Modifier.weight(1f),
+                        testTag = "admin_copy_diagnostics_btn"
+                    )
+                    OutlinedRoseButton(
+                        text = "Clear Log",
+                        icon = Icons.Rounded.DeleteOutline,
+                        onClick = {
+                            onClearDiagnostics()
+                            onFeedback("Sync diagnostics cleared.")
+                        },
+                        modifier = Modifier.weight(1f),
+                        testTag = "admin_clear_diagnostics_btn"
+                    )
+                }
+
+                val recentEvents = syncDiagnostics.takeLast(12).asReversed()
+                if (recentEvents.isEmpty()) {
+                    Text(
+                        text = "No diagnostic events logged yet in this session.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = BgSurface,
+                        border = BorderStroke(1.dp, DividerWine),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            recentEvents.forEachIndexed { idx, evt ->
+                                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = "${evt.component.name} • ${evt.eventType.name}" +
+                                            if (evt.success) "" else " (FAIL)",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (evt.success) PinkPrimary else RedAlert,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val desc = listOfNotNull(
+                                        evt.stage.takeIf { it.isNotBlank() },
+                                        evt.errorCategory.takeIf { it.isNotBlank() },
+                                        evt.detail.takeIf { it.isNotBlank() }
+                                    ).joinToString(" • ").ifBlank { if (evt.success) "OK" else "Failed" }
+                                    Text(
+                                        text = desc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = TextSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (idx < recentEvents.lastIndex) {
+                                    HorizontalDivider(color = DividerWine.copy(alpha = 0.6f))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

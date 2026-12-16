@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -79,6 +80,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -110,6 +112,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.material.icons.rounded.Refresh
 import com.example.data.CallDetectionEntry
+import com.example.data.LivePartnerStateHub
 import com.example.data.PartnerConnection
 import com.example.data.PartnerEvent
 import com.example.data.PartnerMessage
@@ -1452,10 +1455,16 @@ fun RingPartnerScreen(
     eventHistory: List<PartnerEvent> = emptyList(),
     serverClockOffsetMs: Long? = null
 ) {
+    val context = LocalContext.current
+    val ringPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences("copule_ring_prefs", Context.MODE_PRIVATE)
+    }
     val myPointsOk = myProfile?.hasActiveLovePoints() == true
     val partnerPointsOk = partnerProfile?.hasActiveLovePoints() == true
     val partnerName = activeConnection?.partnerDisplayNameFor(currentUserId)
-    var respectPartnerMode by rememberSaveable { mutableStateOf(true) }
+    var respectPartnerMode by rememberSaveable {
+        mutableStateOf(ringPrefs.getBoolean("respect_partner_mode", true))
+    }
     val lifecycleOwner = LocalLifecycleOwner.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(activeConnection?.id, lifecycleOwner) {
@@ -1516,9 +1525,9 @@ fun RingPartnerScreen(
 
                 Text(
                     text = if (respectPartnerMode) {
-                        "Follows your partner's Silent, Vibrate, and Do Not Disturb settings while ringing. Automatically stops after 2 minutes unless stopped earlier by either device."
+                        "Follows your partner's sound settings: rings + vibrates in Normal mode, vibrates in Vibrate mode, and stays silent in Silent or DND mode. Automatically stops after 2 minutes."
                     } else {
-                        "Force Attention Mode: plays your partner's phone ringtone at full volume even in Silent, Vibrate, or Do Not Disturb mode across any app. Automatically stops after 2 minutes unless stopped earlier."
+                        "Force Full Volume: plays your partner's ringtone at 100% full volume + vibrates even if their phone is in Silent, Vibrate, or Do Not Disturb mode. Automatically stops after 2 minutes."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = RoseMuted
@@ -1548,9 +1557,9 @@ fun RingPartnerScreen(
                             )
                             Text(
                                 text = if (respectPartnerMode) {
-                                    "ON — Respects partner sound & DND mode"
+                                    "ON — Rings normally & follows Silent / Vibrate"
                                 } else {
-                                    "OFF — Forces ring at full volume anytime"
+                                    "OFF — Full volume ring in Silent / Vibrate / any mode"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = RoseMuted
@@ -1559,7 +1568,10 @@ fun RingPartnerScreen(
                         Spacer(Modifier.width(12.dp))
                         Switch(
                             checked = respectPartnerMode,
-                            onCheckedChange = { respectPartnerMode = it },
+                            onCheckedChange = { enabled ->
+                                respectPartnerMode = enabled
+                                ringPrefs.edit().putBoolean("respect_partner_mode", enabled).apply()
+                            },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = BgDeep,
                                 checkedTrackColor = PinkPrimary,
@@ -1807,11 +1819,17 @@ fun MessagesScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val serverClockOffsetMs by LivePartnerStateHub.serverClockOffsetMs.collectAsState()
+                val isPartnerOnline = partnerProfile?.resolvePresenceState(
+                    nowMillis = System.currentTimeMillis(),
+                    observerProfile = myProfile,
+                    serverClockOffsetMs = serverClockOffsetMs
+                ) != com.example.device.PresenceState.OFFLINE
                 PremiumAvatarCircle(
                     size = 38.dp,
                     avatarBase64 = partnerProfile?.avatarBase64.orEmpty(),
                     showOnlineDot = true,
-                    isOnline = partnerProfile?.onlineStatus == "ONLINE",
+                    isOnline = isPartnerOnline,
                     contentDescription = partnerName
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2180,7 +2198,11 @@ fun CallDetectionScreen(
                     }
                     StatusPill(
                         text = when {
-                            isVibrationActive -> "Incoming Call"
+                            isVibrationActive -> if (activeCall?.direction.equals("OUTGOING", ignoreCase = true)) {
+                                "Outgoing Call"
+                            } else {
+                                "Incoming Call"
+                            }
                             callDetectionEnabled -> "Active"
                             else -> "Paused"
                         },
@@ -2193,7 +2215,7 @@ fun CallDetectionScreen(
                 }
 
                 Text(
-                    text = "When enabled, any incoming call on ${partnerName ?: "your partner"}'s phone (Phone Call, WhatsApp, Messenger, Telegram, IMO, Instagram, Meet, Discord, etc.) triggers vibration-only alerts on your device and logs caller details below.",
+                    text = "When enabled, any incoming or outgoing call on ${partnerName ?: "your partner"}'s phone (Phone Call, WhatsApp, Messenger, Telegram, IMO, Instagram, Meet, Discord, etc.) triggers vibration-only alerts on your device and logs call details below.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
@@ -2222,7 +2244,7 @@ fun CallDetectionScreen(
                             )
                             Text(
                                 text = if (callDetectionEnabled) {
-                                    "ON — Vibrates & records live incoming calls"
+                                    "ON — Vibrates & records live incoming & outgoing calls"
                                 } else {
                                     "OFF — Call alerts and vibration are paused"
                                 },
@@ -2289,14 +2311,19 @@ fun CallDetectionScreen(
                                 containerColor = PinkMutedFill,
                                 borderColor = PinkPrimary.copy(alpha = 0.6f)
                             )
+                            val isOutgoingActive = activeCall.direction.equals("OUTGOING", ignoreCase = true)
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "Live Incoming Call",
+                                    text = if (isOutgoingActive) "Live Outgoing Call" else "Live Incoming Call",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = PinkPrimary
                                 )
                                 Text(
-                                    text = "${partnerName ?: "Partner"}'s device is ringing",
+                                    text = if (isOutgoingActive) {
+                                        "${partnerName ?: "Partner"} is calling"
+                                    } else {
+                                        "${partnerName ?: "Partner"}'s device is ringing"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = RoseMuted
                                 )
@@ -2381,13 +2408,15 @@ fun CallDetectionScreen(
 
                 if (detectedCallsHistory.isEmpty()) {
                     Text(
-                        text = "Incoming SIM and messaging app calls detected on ${partnerName ?: "your partner"}'s phone will show caller name, number, and platform here.",
+                        text = "Incoming and outgoing SIM and messaging app calls detected on ${partnerName ?: "your partner"}'s phone will show caller name, number, and platform here.",
                         style = MaterialTheme.typography.bodySmall,
                         color = RoseMuted
                     )
                 } else {
                     detectedCallsHistory.forEach { call ->
                         val isRinging = call.status.equals("RINGING", ignoreCase = true)
+                        val isOutgoing = call.direction.equals("OUTGOING", ignoreCase = true)
+                        val dirLabel = if (isOutgoing) "Outgoing" else "Incoming"
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = BgSurfaceElevated,
@@ -2413,7 +2442,7 @@ fun CallDetectionScreen(
                                     )
                                     Spacer(Modifier.width(8.dp))
                                     StatusPill(
-                                        text = if (isRinging) "Ringing" else "Ended",
+                                        text = "$dirLabel • ${if (isRinging) "Ringing" else "Ended"}",
                                         tone = if (isRinging) PillTone.AMBER else PillTone.GREEN,
                                         showDot = isRinging
                                     )

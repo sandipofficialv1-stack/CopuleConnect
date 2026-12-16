@@ -9,13 +9,18 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -28,6 +33,7 @@ class WalletAndRewardsRepository(
     private val db: FirebaseFirestore,
     private val authProvider: () -> String?
 ) {
+    private val alertScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
      * Atomically assigns an immutable sequential numeric UID (starting from 100001)
@@ -216,14 +222,17 @@ class WalletAndRewardsRepository(
                             existingWallet.appVersion != BuildConfig.VERSION_NAME ||
                             existingWallet.versionCode != BuildConfig.VERSION_CODE.toLong()
                         ) {
-                            tx.update(
+                            tx.set(
                                 walletRef,
                                 mapOf(
+                                    "userId" to uid,
+                                    "balance" to existingWallet.balance.coerceAtLeast(0),
                                     "migratedFromLocal" to true,
                                     "appVersion" to BuildConfig.VERSION_NAME,
                                     "versionCode" to BuildConfig.VERSION_CODE.toLong(),
                                     "updatedAt" to now
-                                )
+                                ),
+                                SetOptions.merge()
                             )
                         }
                         existingWallet
@@ -610,25 +619,27 @@ class WalletAndRewardsRepository(
                 return Result.failure(IllegalArgumentException("Both sender number and Transaction ID are required."))
             }
             val ref = db.collection("paymentRequests").document("pay_${UUID.randomUUID().toString().replace("-", "").take(16)}")
-            ref.set(
-                hashMapOf<String, Any?>(
-                    "userId" to uid,
-                    "userEmail" to userEmail.take(140),
-                    "uidNumber" to uidNumber,
-                    "packageId" to tier.name.lowercase().replace(" ", "_"),
-                    "tierName" to tier.name,
-                    "amountBdt" to numericPrice,
-                    "lovePoints" to tier.lovePoints,
-                    "durationDays" to durationDays,
-                    "paymentMethod" to normalizedMethod,
-                    "transactionRef" to cleanRef.take(80),
-                    "senderPhone" to cleanPhone.take(30),
-                    "status" to "PENDING",
-                    "adminNote" to "",
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            withTimeout(20_000L) {
+                ref.set(
+                    hashMapOf<String, Any?>(
+                        "userId" to uid,
+                        "userEmail" to userEmail.take(140),
+                        "uidNumber" to uidNumber,
+                        "packageId" to tier.name.lowercase().replace(" ", "_"),
+                        "tierName" to tier.name,
+                        "amountBdt" to numericPrice,
+                        "lovePoints" to tier.lovePoints,
+                        "durationDays" to durationDays,
+                        "paymentMethod" to normalizedMethod,
+                        "transactionRef" to cleanRef.take(80),
+                        "senderPhone" to cleanPhone.take(30),
+                        "status" to "PENDING",
+                        "adminNote" to "",
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
             emitAdminAlert(
                 category = "PAYMENTS",
                 title = "New ${tier.name} Payment ($normalizedMethod)",
@@ -766,7 +777,9 @@ class WalletAndRewardsRepository(
                     "createdAt" to FieldValue.serverTimestamp()
                 )
             )
-            batch.commit().await()
+            withTimeout(20_000L) {
+                batch.commit().await()
+            }
             emitAdminAlert(
                 category = "SUPPORT",
                 title = "New Support Ticket: ${subject.trim().take(60)}",
@@ -814,7 +827,9 @@ class WalletAndRewardsRepository(
                 ),
                 SetOptions.merge()
             )
-            batch.commit().await()
+            withTimeout(20_000L) {
+                batch.commit().await()
+            }
             emitAdminAlert(
                 category = "SUPPORT",
                 title = "Support Reply from ${senderName.trim().ifBlank { "User" }.take(40)}",
@@ -853,7 +868,9 @@ class WalletAndRewardsRepository(
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             }
-            db.collection("supportTickets").document(ticketId).set(payload, SetOptions.merge()).await()
+            withTimeout(20_000L) {
+                db.collection("supportTickets").document(ticketId).set(payload, SetOptions.merge()).await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -897,21 +914,23 @@ class WalletAndRewardsRepository(
                 return Result.failure(IllegalArgumentException("Please enter both bug title and description."))
             }
             val ref = db.collection("bugReports").document("bug_${UUID.randomUUID().toString().replace("-", "").take(16)}")
-            ref.set(
-                hashMapOf<String, Any?>(
-                    "userId" to uid,
-                    "userEmail" to userEmail.take(140),
-                    "uidNumber" to uidNumber,
-                    "appVersion" to BuildConfig.VERSION_NAME,
-                    "title" to cleanTitle,
-                    "description" to cleanDesc,
-                    "status" to "OPEN",
-                    "adminNote" to "",
-                    "rewardCoinsGranted" to 0,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            withTimeout(20_000L) {
+                ref.set(
+                    hashMapOf<String, Any?>(
+                        "userId" to uid,
+                        "userEmail" to userEmail.take(140),
+                        "uidNumber" to uidNumber,
+                        "appVersion" to BuildConfig.VERSION_NAME,
+                        "title" to cleanTitle,
+                        "description" to cleanDesc,
+                        "status" to "OPEN",
+                        "adminNote" to "",
+                        "rewardCoinsGranted" to 0,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
             emitAdminAlert(
                 category = "SYSTEM",
                 title = "New Bug Report: ${cleanTitle.take(60)}",
@@ -965,32 +984,36 @@ class WalletAndRewardsRepository(
         }
     }
 
-    private suspend fun emitAdminAlert(
+    private fun emitAdminAlert(
         category: String,
         title: String,
         body: String,
         adminSection: String,
         targetId: String
     ) {
-        try {
-            val notifId = "an_${UUID.randomUUID().toString().replace("-", "").take(16)}"
-            db.collection("adminNotifications").document(notifId).set(
-                mapOf(
-                    "category" to category,
-                    "title" to title.trim().take(150).ifBlank { "System Activity" },
-                    "body" to body.trim().take(550),
-                    "adminSection" to adminSection,
-                    "targetId" to targetId,
-                    "priority" to "HIGH",
-                    "read" to false,
-                    "createdAtMillis" to System.currentTimeMillis(),
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Exception) {
-            // Best-effort live admin notification; never interrupt primary user flow
+        alertScope.launch {
+            try {
+                val notifId = "an_${UUID.randomUUID().toString().replace("-", "").take(16)}"
+                withTimeoutOrNull(4_000L) {
+                    db.collection("adminNotifications").document(notifId).set(
+                        mapOf(
+                            "category" to category,
+                            "title" to title.trim().take(150).ifBlank { "System Activity" },
+                            "body" to body.trim().take(550),
+                            "adminSection" to adminSection,
+                            "targetId" to targetId,
+                            "priority" to "HIGH",
+                            "read" to false,
+                            "createdAtMillis" to System.currentTimeMillis(),
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Best-effort live admin notification; never interrupt primary user flow
+            }
         }
     }
 }

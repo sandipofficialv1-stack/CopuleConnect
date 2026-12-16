@@ -910,8 +910,6 @@ fun AuthScreen(
                                 )
                             }
                         }
-
-                        StatusPill(text = "CopuleConnect", tone = PillTone.ROSE)
                     }
                 }
 
@@ -927,8 +925,6 @@ fun AuthScreen(
                             .fillMaxWidth()
                             .padding(top = 8.dp, bottom = 10.dp)
                     ) {
-                        StatusPill(text = "COPULECONNECT", tone = PillTone.ROSE)
-                        Spacer(Modifier.height(10.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
@@ -1294,10 +1290,12 @@ fun AuthScreen(
                                             )
                                         }
                                     }
-                                    StatusPill(
-                                        text = if (isCreate) "New Couple" else "Encrypted",
-                                        tone = if (isCreate) PillTone.ROSE else PillTone.GREEN
-                                    )
+                                    if (isCreate) {
+                                        StatusPill(
+                                            text = "New Couple",
+                                            tone = PillTone.ROSE
+                                        )
+                                    }
                                 }
 
                                 AnimatedVisibility(visible = errorMessage != null) {
